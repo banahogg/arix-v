@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "grammar_tables.h"
+#include "opcode_static_tables.h"
 #include "platform.h"
 #include "prob.h"
 #include "range_coder.h"
@@ -26,7 +27,6 @@ namespace {
 
 constexpr uint32_t kSpirvMagic = 0x07230203u;
 constexpr uint32_t kSpirvMagicSwapped = 0x03022307u;
-constexpr uint32_t kOpcodeOrder1MinCount = 64;
 constexpr size_t kInlineInstructionWords = 256;
 constexpr size_t kInlineOperandWords = 8;
 
@@ -107,6 +107,13 @@ class SingleWordStager {
   bool& has_direct_word_;
 };
 
+#ifdef ARIXV_DUMP_OPCODES
+FILE* OpcodeDumpFile() {
+  static FILE* dump = std::fopen(std::getenv("ARIXV_DUMP_OPCODES"), "w");
+  return dump;
+}
+#endif
+
 uint32_t LoadLe32(const uint8_t* p) {
   return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
          (static_cast<uint32_t>(p[2]) << 16) |
@@ -137,12 +144,6 @@ struct CountModel {
   Prob consistent;
   Prob same_as_last;
   UintModel extra;
-};
-
-struct OpcodeCtx {
-  uint32_t stamp = 0;
-  uint32_t count = 0;
-  std::unique_ptr<BitTree<10>> tree;
 };
 
 struct ValueEnumModel {
@@ -272,12 +273,7 @@ void DumpStats() {
 
 struct ModelState {
   ModelState()
-      : opcode_index_trees(
-            static_cast<size_t>(Section::kCount) *
-            (static_cast<size_t>(NumInstructionClasses()) + 1)),
-        opcode_index_tree_stamp(opcode_index_trees.size()),
-        opcode_contexts(NumCoreInstructions() + 1),
-        count_models(NumCoreInstructions()),
+      : count_models(NumCoreInstructions()),
         count_model_stamp(count_models.size()),
         last_word_count(NumCoreInstructions()),
         inst_group_stamp(NumCoreInstructions()),
@@ -386,11 +382,8 @@ struct ModelState {
   Prob bound_matches;
 
   std::array<Prob, static_cast<size_t>(Section::kCount) * 2> known_opcode{};
-  std::vector<std::unique_ptr<BitTree<10>>> opcode_index_trees;
-  std::vector<uint32_t> opcode_index_tree_stamp;
   std::unique_ptr<BitTree<16>> unknown_opcode_tree;
   uint32_t unknown_opcode_tree_stamp = 0;
-  std::vector<OpcodeCtx> opcode_contexts;
   std::vector<std::unique_ptr<CountModel>> count_models;
   std::vector<uint32_t> count_model_stamp;
   UninitArray<uint32_t> last_word_count;
@@ -457,11 +450,7 @@ struct ModelState {
       return;
     }
     generation = 1;
-    opcode_index_tree_stamp.assign(opcode_index_tree_stamp.size(), 0);
     unknown_opcode_tree_stamp = 0;
-    for (OpcodeCtx& ctx : opcode_contexts) {
-      ctx.stamp = 0;
-    }
     count_model_stamp.assign(count_model_stamp.size(), 0);
     inst_group_stamp.assign(inst_group_stamp.size(), 0);
     value_enum_stamp.assign(value_enum_stamp.size(), 0);
@@ -560,6 +549,13 @@ class RawResidualEncoder {
     return bit;
   }
 
+  // Unreachable (the raw path codes opcode indices directly) but required so
+  // shared model code instantiates.
+  bool CodeBitStatic(uint8_t, bool bit) {
+    CodeBitsDirect(bit ? 1u : 0u, 1);
+    return bit;
+  }
+
   uint32_t CodeBitsDirect(uint32_t value, int nbits) {
     const int original_nbits = nbits;
     while (nbits > 0) {
@@ -611,6 +607,9 @@ class RawResidualDecoder {
   bool CodeBit(Prob&, bool) {
     return CodeBitsDirect(0, 1) != 0;
   }
+
+  // Unreachable mirror of RawResidualEncoder::CodeBitStatic.
+  bool CodeBitStatic(uint8_t, bool) { return CodeBitsDirect(0, 1) != 0; }
 
   uint32_t CodeBitsDirect(uint32_t, int nbits) {
     uint32_t value = 0;
@@ -883,18 +882,20 @@ uint32_t CodeRankedId(Bits& bits, Prob& flag, BitTree<6>& tree,
   return CodeDelta(bits, EnsureUint(escape), hint, base);
 }
 
-void TrainProb(Prob& p, bool bit) {
-  p.UpdateSteady(bit);
-}
-
-template <int kBits>
-void TrainBitTree(BitTree<kBits>& tree, uint32_t value) {
+// BitTree<10>-shaped coding against a generated static probability table
+// (see opcode_static_tables.h): no update, no per-context state.
+template <class Bits>
+uint32_t CodeStaticTree10(Bits& bits, const uint8_t* probs, uint32_t value) {
+  static_assert(kProbBits >= 8, "static tables assume >= 8-bit probabilities");
   uint32_t node = 1;
-  for (int bit_index = kBits - 1; bit_index >= 0; --bit_index) {
-    const bool bit = ((value >> bit_index) & 1u) != 0;
-    TrainProb(tree.probs[node - 1], bit);
+  uint32_t out = 0;
+  for (int bit_index = 9; bit_index >= 0; --bit_index) {
+    const bool hint = ((value >> bit_index) & 1u) != 0;
+    const bool bit = bits.CodeBitStatic(probs[node - 1], hint);
+    out = (out << 1) | static_cast<uint32_t>(bit);
     node = (node << 1) | static_cast<uint32_t>(bit);
   }
+  return Bits::kEncoding ? value : out;
 }
 
 template <class Bits>
@@ -1267,47 +1268,33 @@ uint16_t CodeOpcode(ModelState& model, Bits& bits, uint16_t hint,
       *inst_index_out = inst_index;
       return opcode;
     }
+    // Known-opcode indices are coded against GENERATED corpus-trained static
+    // trees (no per-file adaptation): the same context inputs the adaptive
+    // coder used select a table trained offline, so the decoder pays no
+    // probability update, no per-context tree allocation or reset, and no
+    // shadow training. Measured on the corpus this is both smaller (per-file
+    // adaptive trees never earn back their warm-up on small modules) and
+    // substantially faster; see docs/development/performance.md item 3.
     const uint8_t prev_class =
         prev_known ? model.tracker.prev_opcode_class()
                    : NumInstructionClasses();
-    const size_t tree_ctx =
-        static_cast<size_t>(section) *
-            (static_cast<size_t>(NumInstructionClasses()) + 1) +
-        prev_class;
-    BitTree<10>& tree =
-        EnsureStampedTree(model.opcode_index_trees[tree_ctx],
-                          model.opcode_index_tree_stamp[tree_ctx],
-                          model.generation);
     const uint16_t prev_key = PreviousOpcodeKey(model.tracker);
-    OpcodeCtx& order1 = model.opcode_contexts[prev_key];
-    if (order1.stamp != model.generation) {
-      order1.count = 0;
-      if (order1.tree) {
-        *order1.tree = BitTree<10>{};
-      }
-      order1.stamp = model.generation;
-    }
     uint32_t index = 0;
     if (Bits::kEncoding) {
       const int found = FindInstructionIndex(hint);
       assert(found >= 0);
       index = static_cast<uint32_t>(found);
     }
-    if (order1.count < kOpcodeOrder1MinCount) {
-      index = tree.CodeValue(bits, index);
-      if (!order1.tree) {
-        order1.tree = std::make_unique<BitTree<10>>();
-      }
-      TrainBitTree(*order1.tree, index);
-    } else {
-      if (!order1.tree) {
-        order1.tree = std::make_unique<BitTree<10>>();
-      }
-      index = order1.tree->CodeValue(bits, index);
+#ifdef ARIXV_DUMP_OPCODES
+    if (Bits::kEncoding) {
+      std::fprintf(OpcodeDumpFile(), "%d %d %d %u\n", static_cast<int>(section),
+                   static_cast<int>(prev_class), static_cast<int>(prev_key),
+                   index);
     }
-    if (order1.count != 0xffffffffu) {
-      ++order1.count;
-    }
+#endif
+    const uint8_t* static_tree = FindOpcodeStaticTable(
+        static_cast<uint8_t>(section), prev_class, prev_key);
+    index = CodeStaticTree10(bits, static_tree, index);
     if (index >= NumCoreInstructions()) {
       index = NumCoreInstructions() - 1;
     }
@@ -1724,6 +1711,9 @@ bool IsSpirvModelEligible(const uint8_t* data, size_t size) {
 
 void EncodeModule(const uint8_t* data, size_t size,
                   std::vector<uint8_t>& out_payload) {
+#ifdef ARIXV_DUMP_OPCODES
+  std::fprintf(OpcodeDumpFile(), "B\n");
+#endif
   ModelState model;
   RangeEncoder range(out_payload);
   BitEncoder bits(range);

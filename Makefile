@@ -13,7 +13,7 @@ ASAN_RUN ?=
 BUILD_DIR := build
 
 # The ARIX-V library: compile these (with -Isrc) into a target application.
-LIB_SRCS := src/arixv.cpp src/model.cpp src/tracker.cpp src/operand_cursor.cpp src/grammar_tables.cpp
+LIB_SRCS := src/arixv.cpp src/model.cpp src/tracker.cpp src/operand_cursor.cpp src/grammar_tables.cpp src/opcode_static_tables.cpp
 LIB_HDRS := $(wildcard src/*.h)
 
 CLI_SRCS := cli/main.cpp $(LIB_SRCS)

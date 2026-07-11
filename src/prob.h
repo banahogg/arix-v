@@ -31,6 +31,18 @@ class BitEncoder {
     return bit_for_encoder;
   }
 
+  // Codes one bit against an 8-bit quantized static probability
+  // (P(bit == 0) = prob_q / 256); the model is never updated.
+  bool CodeBitStatic(uint8_t prob_q, bool bit_for_encoder) {
+    const uint16_t p = static_cast<uint16_t>(prob_q) << (kProbBits - 8);
+    if (cost_sink_ != nullptr) {
+      const double p0 = static_cast<double>(p) / kProbScale;
+      *cost_sink_ -= std::log2(bit_for_encoder ? 1.0 - p0 : p0);
+    }
+    enc_.EncodeBitStatic(p, bit_for_encoder ? 1 : 0);
+    return bit_for_encoder;
+  }
+
   uint32_t CodeBitsDirect(uint32_t value, int nbits) {
     if (cost_sink_ != nullptr) {
       *cost_sink_ += nbits;
@@ -63,6 +75,11 @@ class BitDecoder {
 
   bool CodeBit(Prob& p, bool /*bit_for_encoder*/) {
     return dec_.DecodeBit(p) != 0;
+  }
+
+  bool CodeBitStatic(uint8_t prob_q, bool /*bit_for_encoder*/) {
+    return dec_.DecodeBitStatic(static_cast<uint16_t>(prob_q)
+                                << (kProbBits - 8)) != 0;
   }
 
   uint32_t CodeBitsDirect(uint32_t /*value*/, int nbits) {

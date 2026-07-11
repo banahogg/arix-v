@@ -55,17 +55,6 @@ struct Prob {
     }
     state = static_cast<uint16_t>((count << kProbBits) | v);
   }
-
-  void UpdateSteady(int bit) {
-    const uint16_t old_state = state;
-    uint16_t v = old_state & kValueMask;
-    if (bit == 0) {
-      v = static_cast<uint16_t>(v + ((kProbScale - v) >> kProbShift));
-    } else {
-      v = static_cast<uint16_t>(v - (v >> kProbShift));
-    }
-    state = static_cast<uint16_t>((old_state & ~kValueMask) | v);
-  }
 };
 
 static_assert(sizeof(Prob) == sizeof(uint16_t),
@@ -109,14 +98,6 @@ struct Prob {
   }
 
   void UpdateFromRaw(uint16_t, int bit) { Update(bit); }
-
-  void UpdateSteady(int bit) {
-    if (bit == 0) {
-      v = static_cast<uint16_t>(v + ((kProbScale - v) >> kProbShift));
-    } else {
-      v = static_cast<uint16_t>(v - (v >> kProbShift));
-    }
-  }
 };
 
 #endif
@@ -135,6 +116,19 @@ class RangeEncoder {
       range_ -= bound;
     }
     p.UpdateFromRaw(raw, bit);
+    Normalize();
+  }
+
+  // Static probability (12-bit scale): identical split to EncodeBit but with
+  // no model update — the probability is a table constant on both sides.
+  void EncodeBitStatic(uint16_t prob, int bit) {
+    const uint32_t bound = (range_ >> kProbBits) * prob;
+    if (bit == 0) {
+      range_ = bound;
+    } else {
+      low_ += bound;
+      range_ -= bound;
+    }
     Normalize();
   }
 
@@ -203,6 +197,21 @@ class RangeDecoder {
       bit = 1;
     }
     p.UpdateFromRaw(raw, bit);
+    Normalize();
+    return bit;
+  }
+
+  // Static-probability mirror of DecodeBit: no model update.
+  int DecodeBitStatic(uint16_t prob) {
+    const uint32_t bound = (range_ >> kProbBits) * prob;
+    int bit = 0;
+    if (code_ < bound) {
+      range_ = bound;
+    } else {
+      code_ -= bound;
+      range_ -= bound;
+      bit = 1;
+    }
     Normalize();
     return bit;
   }
