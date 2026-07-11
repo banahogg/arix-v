@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -237,6 +238,201 @@ BitTree<kBits>& EnsureStampedTree(std::unique_ptr<BitTree<kBits>>& tree,
   return *tree;
 }
 
+void TrainProb(Prob& p, bool bit) {
+  p.UpdateSteady(bit);
+}
+
+template <int kBits>
+void TrainBitTree(BitTree<kBits>& tree, uint32_t value) {
+  uint32_t node = 1;
+  for (int bit_index = kBits - 1; bit_index >= 0; --bit_index) {
+    const bool bit = ((value >> bit_index) & 1u) != 0;
+    TrainProb(tree.probs[node - 1], bit);
+    node = (node << 1) | static_cast<uint32_t>(bit);
+  }
+}
+
+// --- Structural opcode state machine (grammar-derived; no corpus data) ----
+//
+// The per-module adaptive opcode fallback codes indices against successor
+// states and alphabets that follow from the SPIR-V logical layout: a block
+// terminator is followed only by OpLabel/OpFunctionEnd; OpFunction and
+// OpFunctionParameter only by OpFunctionParameter/OpLabel/OpFunctionEnd;
+// outside function bodies only declarative/section instructions appear, and
+// inside bodies only executable ones. Each state carries a coded escape so
+// arbitrary (malformed) modules stay decodable.
+
+constexpr uint32_t kOpcodeOrder1MinCount = 64;
+constexpr int kModuleAlphabetBits = 7;
+constexpr int kBodyAlphabetBits = 10;
+
+struct StructuralOpcodeTables {
+  std::vector<int16_t> module_rank;  // instruction index -> rank, or -1
+  std::vector<int16_t> body_rank;
+  std::vector<uint16_t> module_sym;  // rank -> instruction index
+  std::vector<uint16_t> body_sym;
+  uint16_t label_index = 0xffff;
+  uint16_t function_end_index = 0xffff;
+  uint16_t function_param_index = 0xffff;
+  bool has_hard_states = false;
+};
+
+StructuralOpcodeTables BuildStructuralOpcodeTables() {
+  StructuralOpcodeTables t;
+  const uint16_t n = NumCoreInstructions();
+  t.module_rank.assign(n, -1);
+  t.body_rank.assign(n, -1);
+  // Classes whose instructions belong to the module-level sections of the
+  // spec's logical layout (2.4); everything else is executable and legal
+  // only inside a function body.
+  std::vector<bool> module_class(NumInstructionClasses() + 1u, false);
+  for (uint8_t c = 0; c < NumInstructionClasses(); ++c) {
+    const char* name = InstructionClassName(c);
+    module_class[c] =
+        name != nullptr &&
+        (std::strcmp(name, "Annotation") == 0 ||
+         std::strcmp(name, "Constant-Creation") == 0 ||
+         std::strcmp(name, "Debug") == 0 ||
+         std::strcmp(name, "Extension") == 0 ||
+         std::strcmp(name, "Mode-Setting") == 0 ||
+         std::strcmp(name, "Type-Declaration") == 0 ||
+         std::strcmp(name, "Function") == 0);
+  }
+  // Instructions the layout admits on both sides: OpNop, OpUndef, OpString,
+  // OpLine, OpExtInst, OpVariable, OpNoLine, OpExtInstWithForwardRefsKHR.
+  const auto is_dual = [](uint32_t opcode) {
+    switch (opcode) {
+      case 0: case 1: case 7: case 8: case 12: case 59: case 317: case 4433:
+        return true;
+      default:
+        return false;
+    }
+  };
+  for (uint16_t i = 0; i < n; ++i) {
+    const InstructionDesc& d = GetCoreInstruction(i);
+    const bool dual = is_dual(d.opcode);
+    if (module_class[d.instruction_class] || dual ||
+        SectionOfOpcode(d.opcode, &d) != Section::kCapabilities) {
+      t.module_rank[i] = static_cast<int16_t>(t.module_sym.size());
+      t.module_sym.push_back(i);
+    }
+    if (!module_class[d.instruction_class] || dual) {
+      t.body_rank[i] = static_cast<int16_t>(t.body_sym.size());
+      t.body_sym.push_back(i);
+    }
+    if ((d.flags & kInstLabel) != 0) {
+      t.label_index = i;
+    }
+    if ((d.flags & kInstFunctionEnd) != 0) {
+      t.function_end_index = i;
+    }
+    if (d.opcode == 55) {  // OpFunctionParameter
+      t.function_param_index = i;
+    }
+  }
+  t.has_hard_states = t.label_index != 0xffff &&
+                      t.function_end_index != 0xffff &&
+                      t.function_param_index != 0xffff;
+  return t;
+}
+
+const StructuralOpcodeTables& GetStructuralOpcodeTables() {
+  static const StructuralOpcodeTables tables = BuildStructuralOpcodeTables();
+  return tables;
+}
+
+// One alphabet's adaptive coder: order-0 trees per (section, prev-class)
+// context plus order-1 trees per previous instruction, shadow-trained until
+// they have enough evidence — the same scheme the pre-static coder used,
+// over rank-compacted structural alphabets.
+template <int kBits>
+struct AdaptiveOpcodeLane {
+  static constexpr uint32_t kEscape = (1u << kBits) - 1u;
+
+  std::vector<std::unique_ptr<BitTree<kBits>>> order0;
+  std::vector<uint32_t> order0_stamp;
+  struct Order1 {
+    uint32_t stamp = 0;
+    uint32_t count = 0;
+    std::unique_ptr<BitTree<kBits>> tree;
+  };
+  std::vector<Order1> order1;
+
+  AdaptiveOpcodeLane(size_t order0_contexts, size_t order1_contexts)
+      : order0(order0_contexts),
+        order0_stamp(order0_contexts),
+        order1(order1_contexts) {}
+
+  template <class Bits>
+  uint32_t Code(Bits& bits, uint32_t generation, size_t order0_ctx,
+                uint16_t prev_key, uint32_t val) {
+    BitTree<kBits>& tree =
+        EnsureStampedTree(order0[order0_ctx], order0_stamp[order0_ctx],
+                          generation);
+    Order1& o1 = order1[prev_key];
+    if (o1.stamp != generation) {
+      o1.count = 0;
+      if (o1.tree) {
+        *o1.tree = BitTree<kBits>{};
+      }
+      o1.stamp = generation;
+    }
+    if (o1.count < kOpcodeOrder1MinCount) {
+      val = tree.CodeValue(bits, val);
+      if (!o1.tree) {
+        o1.tree = std::make_unique<BitTree<kBits>>();
+      }
+      TrainBitTree(*o1.tree, val);
+    } else {
+      if (!o1.tree) {
+        o1.tree = std::make_unique<BitTree<kBits>>();
+      }
+      val = o1.tree->CodeValue(bits, val);
+    }
+    if (o1.count != 0xffffffffu) {
+      ++o1.count;
+    }
+    return val;
+  }
+
+  void ResetStampsOnWrap() {
+    std::fill(order0_stamp.begin(), order0_stamp.end(), 0u);
+    for (Order1& ctx : order1) {
+      ctx.stamp = 0;
+    }
+  }
+};
+
+// Allocated only for modules whose flag selects the adaptive opcode coder,
+// so the common static-table path pays one pointer test.
+struct AdaptiveOpcodeModels {
+  BitTree<2> after_terminator;
+  BitTree<2> after_function;
+  std::unique_ptr<BitTree<kBodyAlphabetBits>> escape_tree;
+  uint32_t escape_stamp = 0;
+  AdaptiveOpcodeLane<kModuleAlphabetBits> module_lane;
+  AdaptiveOpcodeLane<kBodyAlphabetBits> body_lane;
+
+  AdaptiveOpcodeModels()
+      : module_lane(static_cast<size_t>(Section::kCount) *
+                        (static_cast<size_t>(NumInstructionClasses()) + 1u),
+                    NumCoreInstructions() + 1u),
+        body_lane(static_cast<size_t>(Section::kCount) *
+                      (static_cast<size_t>(NumInstructionClasses()) + 1u),
+                  NumCoreInstructions() + 1u) {}
+
+  void BeginModule() {
+    after_terminator = BitTree<2>{};
+    after_function = BitTree<2>{};
+  }
+
+  void ResetStampsOnWrap() {
+    escape_stamp = 0;
+    module_lane.ResetStampsOnWrap();
+    body_lane.ResetStampsOnWrap();
+  }
+};
+
 // ARIXV_STATS=1: entropy cost per field category, accumulated process-wide
 // across Encode calls and dumped to stderr at exit (bench/diagnostics only).
 enum StatCat {
@@ -382,6 +578,10 @@ struct ModelState {
   Prob bound_matches;
 
   std::array<Prob, static_cast<size_t>(Section::kCount) * 2> known_opcode{};
+  // Structural adaptive fallback for the per-module opcode-coder flag
+  // (CodeModule's kAdaptiveOpcodes); allocated only when a module selects
+  // it, so the common static-table path pays nothing.
+  std::unique_ptr<AdaptiveOpcodeModels> adaptive_opcode;
   std::unique_ptr<BitTree<16>> unknown_opcode_tree;
   uint32_t unknown_opcode_tree_stamp = 0;
   std::vector<std::unique_ptr<CountModel>> count_models;
@@ -451,6 +651,9 @@ struct ModelState {
     }
     generation = 1;
     unknown_opcode_tree_stamp = 0;
+    if (adaptive_opcode) {
+      adaptive_opcode->ResetStampsOnWrap();
+    }
     count_model_stamp.assign(count_model_stamp.size(), 0);
     inst_group_stamp.assign(inst_group_stamp.size(), 0);
     value_enum_stamp.assign(value_enum_stamp.size(), 0);
@@ -882,6 +1085,103 @@ uint32_t CodeRankedId(Bits& bits, Prob& flag, BitTree<6>& tree,
   return CodeDelta(bits, EnsureUint(escape), hint, base);
 }
 
+// Adaptive fallback for the known-opcode index: hard successor states, then
+// rank coding within the structural module/body alphabet. Returns a valid
+// instruction index on decode. Requires model.adaptive_opcode.
+template <class Bits>
+uint32_t CodeAdaptiveOpcodeIndex(ModelState& model, Bits& bits,
+                                 Section section, uint8_t prev_class,
+                                 uint16_t prev_key, uint32_t hint_index) {
+  AdaptiveOpcodeModels& am = *model.adaptive_opcode;
+  const StructuralOpcodeTables& st = GetStructuralOpcodeTables();
+  const InstructionDesc* prev =
+      prev_key < NumCoreInstructions() ? &GetCoreInstruction(prev_key)
+                                       : nullptr;
+
+  const auto code_escape = [&](uint32_t escape_hint) -> uint32_t {
+    BitTree<kBodyAlphabetBits>& tree = EnsureStampedTree(
+        am.escape_tree, am.escape_stamp, model.generation);
+    uint32_t index = tree.CodeValue(bits, escape_hint);
+    if (index >= NumCoreInstructions()) {
+      index = NumCoreInstructions() - 1u;
+    }
+    return index;
+  };
+
+  if (st.has_hard_states && prev != nullptr) {
+    if ((prev->flags & kInstTerminator) != 0) {
+      uint32_t val = 2;
+      if (Bits::kEncoding) {
+        val = hint_index == st.label_index          ? 0u
+              : hint_index == st.function_end_index ? 1u
+                                                    : 2u;
+      }
+      val = am.after_terminator.CodeValue(bits, val);
+      if (val == 0) {
+        return st.label_index;
+      }
+      if (val == 1) {
+        return st.function_end_index;
+      }
+      return code_escape(hint_index);
+    }
+    if ((prev->flags & kInstFunction) != 0 ||
+        prev_key == st.function_param_index) {
+      uint32_t val = 3;
+      if (Bits::kEncoding) {
+        val = hint_index == st.function_param_index ? 0u
+              : hint_index == st.label_index        ? 1u
+              : hint_index == st.function_end_index ? 2u
+                                                    : 3u;
+      }
+      val = am.after_function.CodeValue(bits, val);
+      if (val == 0) {
+        return st.function_param_index;
+      }
+      if (val == 1) {
+        return st.label_index;
+      }
+      if (val == 2) {
+        return st.function_end_index;
+      }
+      return code_escape(hint_index);
+    }
+  }
+
+  const size_t order0_ctx =
+      static_cast<size_t>(section) *
+          (static_cast<size_t>(NumInstructionClasses()) + 1u) +
+      prev_class;
+  if (model.tracker.in_function()) {
+    constexpr uint32_t kEscape = AdaptiveOpcodeLane<kBodyAlphabetBits>::kEscape;
+    uint32_t val = kEscape;
+    if (Bits::kEncoding) {
+      const int16_t rank = st.body_rank[hint_index];
+      if (rank >= 0 && static_cast<uint32_t>(rank) < kEscape) {
+        val = static_cast<uint32_t>(rank);
+      }
+    }
+    val = am.body_lane.Code(bits, model.generation, order0_ctx, prev_key, val);
+    if (val == kEscape) {
+      return code_escape(hint_index);
+    }
+    return val < st.body_sym.size() ? st.body_sym[val] : st.body_sym.back();
+  }
+  constexpr uint32_t kEscape = AdaptiveOpcodeLane<kModuleAlphabetBits>::kEscape;
+  uint32_t val = kEscape;
+  if (Bits::kEncoding) {
+    const int16_t rank = st.module_rank[hint_index];
+    if (rank >= 0 && static_cast<uint32_t>(rank) < kEscape) {
+      val = static_cast<uint32_t>(rank);
+    }
+  }
+  val = am.module_lane.Code(bits, model.generation, order0_ctx, prev_key, val);
+  if (val == kEscape) {
+    return code_escape(hint_index);
+  }
+  return val < st.module_sym.size() ? st.module_sym[val] : st.module_sym.back();
+}
+
 // BitTree<10>-shaped coding against a generated static probability table
 // (see opcode_static_tables.h): no update, no per-context state.
 template <class Bits>
@@ -1236,7 +1536,7 @@ void CodeString(Bits& bits, ModelState& model, const uint32_t* hint_words,
   TouchString(model, raw);
 }
 
-template <class Bits>
+template <bool kAdaptiveOpcodes, class Bits>
 uint16_t CodeOpcode(ModelState& model, Bits& bits, uint16_t hint,
                     const InstructionDesc** desc_out,
                     uint16_t* inst_index_out) {
@@ -1286,15 +1586,22 @@ uint16_t CodeOpcode(ModelState& model, Bits& bits, uint16_t hint,
       index = static_cast<uint32_t>(found);
     }
 #ifdef ARIXV_DUMP_OPCODES
-    if (Bits::kEncoding) {
+    // Dump once per file: run the encoder with ARIXV_OPCODE_MODE=static so
+    // the dual-candidate encode does not emit duplicate events.
+    if constexpr (Bits::kEncoding && !kAdaptiveOpcodes) {
       std::fprintf(OpcodeDumpFile(), "%d %d %d %u\n", static_cast<int>(section),
                    static_cast<int>(prev_class), static_cast<int>(prev_key),
                    index);
     }
 #endif
-    const uint8_t* static_tree = FindOpcodeStaticTable(
-        static_cast<uint8_t>(section), prev_class, prev_key);
-    index = CodeStaticTree10(bits, static_tree, index);
+    if constexpr (kAdaptiveOpcodes) {
+      index = CodeAdaptiveOpcodeIndex(model, bits, section, prev_class,
+                                      prev_key, index);
+    } else {
+      const uint8_t* static_tree = FindOpcodeStaticTable(
+          static_cast<uint8_t>(section), prev_class, prev_key);
+      index = CodeStaticTree10(bits, static_tree, index);
+    }
     if (index >= NumCoreInstructions()) {
       index = NumCoreInstructions() - 1;
     }
@@ -1388,15 +1695,31 @@ uint32_t CodeWordCount(ModelState& model, Bits& bits, uint16_t inst_index,
   return count;
 }
 
-template <class Bits, class IO>
-Status CodeModule(ModelState& model, Bits& bits, IO& io, size_t word_count) {
+// kAdaptiveOpcodes mirrors the per-module opcode-coder flag at compile time:
+// the caller codes the flag bit (see EncodeModuleWith / ModuleDecoder) and
+// dispatches, so the common static-table instantiation contains no adaptive
+// fallback code in its hot path. Raw-residual coders predate the flag and
+// always instantiate the static shape.
+template <bool kAdaptiveOpcodes, class Bits, class IO>
+Status CodeModule(ModelState& model, Bits& bits, IO& io, size_t word_count,
+                  bool collect_stats = true) {
+  static_assert(!(kAdaptiveOpcodes && Bits::kRawResidual),
+                "the raw-residual experiment has no adaptive-opcode mode");
   model.tracker.Reserve(word_count);
   // Stats tagging: encoder accumulates entropy per category; decoder no-op.
-  const bool stats = StatsEnabled();
+  // Candidate encodes pass collect_stats=false so the flag's dual encoding
+  // does not double-count.
+  const bool stats = collect_stats && StatsEnabled();
   const auto stat = [&bits, stats](StatCat cat) {
     bits.SetCostSink(stats ? &g_stat_bits[cat] : nullptr);
   };
   stat(kStatHeader);
+  if constexpr (kAdaptiveOpcodes) {
+    if (!model.adaptive_opcode) {
+      model.adaptive_opcode = std::make_unique<AdaptiveOpcodeModels>();
+    }
+    model.adaptive_opcode->BeginModule();
+  }
   const bool swapped = bits.CodeBit(model.swapped_flag, io.SwappedHint());
   if constexpr (!Bits::kEncoding) {
     io.SetSwapped(swapped);
@@ -1452,7 +1775,8 @@ Status CodeModule(ModelState& model, Bits& bits, IO& io, size_t word_count) {
     uint16_t inst_index = NumCoreInstructions();
     stat(kStatOpcode);
     const uint16_t opcode =
-        CodeOpcode(model, bits, opcode_hint, &desc, &inst_index);
+        CodeOpcode<kAdaptiveOpcodes>(model, bits, opcode_hint, &desc,
+                                     &inst_index);
     if (desc != nullptr) {
       model.EnsureInstGroup(inst_index);
     }
@@ -1709,18 +2033,83 @@ bool IsSpirvModelEligible(const uint8_t* data, size_t size) {
   return magic == kSpirvMagic || magic == kSpirvMagicSwapped;
 }
 
+namespace {
+
+// Benchmark/diagnostics hook: ARIXV_OPCODE_MODE=static|adaptive pins the
+// per-module opcode-coder flag instead of letting the encoder pick the
+// smaller payload. Unset (or any other value) keeps the default behavior.
+int ForcedOpcodeMode() {
+  static const int forced = [] {
+    const char* mode = std::getenv("ARIXV_OPCODE_MODE");
+    if (mode == nullptr) {
+      return -1;
+    }
+    if (std::strcmp(mode, "static") == 0) {
+      return 0;
+    }
+    if (std::strcmp(mode, "adaptive") == 0) {
+      return 1;
+    }
+    return -1;
+  }();
+  return forced;
+}
+
+void EncodeModuleWith(const uint8_t* data, size_t size, bool adaptive_opcodes,
+                      bool collect_stats, std::vector<uint8_t>& payload) {
+  ModelState model;
+  RangeEncoder range(payload);
+  BitEncoder bits(range);
+  EncodeIO io(data, size);
+  // Opcode-coder flag, one direct bit per module: 0 = static tables,
+  // 1 = structural adaptive fallback. Coded here (and read back in
+  // ModuleDecoder::Decode) so both sides can dispatch to a CodeModule
+  // instantiation specialized for the mode.
+  bits.SetCostSink(collect_stats && StatsEnabled() ? &g_stat_bits[kStatHeader]
+                                                   : nullptr);
+  bits.CodeBitsDirect(adaptive_opcodes ? 1u : 0u, 1);
+  bits.SetCostSink(nullptr);
+  const Status status =
+      adaptive_opcodes
+          ? CodeModule<true>(model, bits, io, size / 4, collect_stats)
+          : CodeModule<false>(model, bits, io, size / 4, collect_stats);
+  (void)status;
+  bits.Flush();
+}
+
+}  // namespace
+
 void EncodeModule(const uint8_t* data, size_t size,
                   std::vector<uint8_t>& out_payload) {
 #ifdef ARIXV_DUMP_OPCODES
   std::fprintf(OpcodeDumpFile(), "B\n");
 #endif
-  ModelState model;
-  RangeEncoder range(out_payload);
-  BitEncoder bits(range);
-  EncodeIO io(data, size);
-  const Status status = CodeModule(model, bits, io, size / 4);
-  (void)status;
-  bits.Flush();
+  const int forced = ForcedOpcodeMode();
+  if (forced >= 0) {
+    EncodeModuleWith(data, size, forced == 1, /*collect_stats=*/true,
+                     out_payload);
+    return;
+  }
+  // Encode both opcode-coder candidates and keep the smaller payload (ties
+  // prefer the static tables, which decode faster). Encoding is the offline
+  // side of the design, so the second pass is an acceptable cost.
+  std::vector<uint8_t> static_payload;
+  std::vector<uint8_t> adaptive_payload;
+  EncodeModuleWith(data, size, false, /*collect_stats=*/false, static_payload);
+  EncodeModuleWith(data, size, true, /*collect_stats=*/false,
+                   adaptive_payload);
+  const bool pick_adaptive = adaptive_payload.size() < static_payload.size();
+  if (StatsEnabled()) {
+    // Re-encode the winner so ARIXV_STATS counts each module exactly once.
+    std::vector<uint8_t> counted;
+    EncodeModuleWith(data, size, pick_adaptive, /*collect_stats=*/true,
+                     counted);
+    out_payload.insert(out_payload.end(), counted.begin(), counted.end());
+    return;
+  }
+  const std::vector<uint8_t>& chosen =
+      pick_adaptive ? adaptive_payload : static_payload;
+  out_payload.insert(out_payload.end(), chosen.begin(), chosen.end());
 }
 
 void EncodeModuleRawResidual(const uint8_t* data, size_t size,
@@ -1728,7 +2117,7 @@ void EncodeModuleRawResidual(const uint8_t* data, size_t size,
   ModelState model;
   RawResidualEncoder bits(out_payload);
   EncodeIO io(data, size);
-  const Status status = CodeModule(model, bits, io, size / 4);
+  const Status status = CodeModule<false>(model, bits, io, size / 4);
   (void)status;
   bits.Flush();
 }
@@ -1754,8 +2143,15 @@ Status ModuleDecoder::Decode(const uint8_t* payload, size_t payload_size,
   RangeDecoder range(payload, payload_size);
   BitDecoder bits(range);
   DecodeIO io(out);
+  // Per-module opcode-coder flag; see EncodeModuleWith. Dispatching here
+  // keeps the adaptive fallback out of the static instantiation's hot path.
+  const bool adaptive_opcodes = bits.CodeBitsDirect(0, 1) != 0;
   const Status status =
-      CodeModule(state_->model, bits, io, expected_original_size / 4);
+      adaptive_opcodes
+          ? CodeModule<true>(state_->model, bits, io,
+                             expected_original_size / 4)
+          : CodeModule<false>(state_->model, bits, io,
+                              expected_original_size / 4);
   if (status != Status::kOk) {
     out.clear();
     return status;
@@ -1802,7 +2198,7 @@ Status RawResidualModuleDecoder::Decode(const uint8_t* payload,
   RawResidualDecoder bits(payload, payload_size);
   DecodeIO io(out);
   const Status status =
-      CodeModule(state_->model, bits, io, expected_original_size / 4);
+      CodeModule<false>(state_->model, bits, io, expected_original_size / 4);
   if (status != Status::kOk) {
     out.clear();
     return status;

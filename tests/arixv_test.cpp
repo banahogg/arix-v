@@ -64,14 +64,16 @@ void BasicRoundTrips() {
 void GoldenSpirvEncoding() {
   // Minimal little-endian SPIR-V module: header only, version 1.3, bound 1.
   // This is an exact ARX1 format vector. Any byte-format change must use a
-  // new magic and update this vector for that format.
+  // new magic and update this vector for that format. (Pre-release format
+  // change 2026-07-11, magic kept: the M2 payload now starts with the
+  // per-module opcode-coder flag bit.)
   const std::vector<uint8_t> input = {
       0x03, 0x02, 0x23, 0x07, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
   };
   const std::vector<uint8_t> expected = {
       0x41, 0x52, 0x58, 0x31, 0x02, 0x14, 0x00,
-      0x44, 0xbf, 0xf8, 0x45, 0x76, 0xe8, 0x00,
+      0x22, 0x5f, 0xf8, 0x22, 0xbd, 0xe8, 0x00,
   };
   arixv::EncodeOptions options;
   options.force_coded = true;
