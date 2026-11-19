@@ -1251,23 +1251,14 @@ uint16_t CodeOpcode(ModelState& model, Bits& bits, uint16_t hint,
     OpcodeTree& tree =
         EnsureContext(model.arena, model.opcode_index_trees[tree_ctx]);
     const uint16_t prev_key = PreviousOpcodeKey(model.tracker);
-    OpcodeCtx& order1 =
-        EnsureContext(model.arena, model.opcode_contexts[prev_key]);
     uint32_t index = 0;
     if (Bits::kEncoding) {
       const int found = FindInstructionIndex(hint);
       assert(found >= 0);
       index = static_cast<uint32_t>(found);
     }
-    if (order1.count < kOpcodeOrder1MinCount) {
-      index = tree.CodeValue(bits, model.arena, index);
-      order1.tree.Train(model.arena, index);
-    } else {
-      index = order1.tree.CodeValue(bits, model.arena, index);
-    }
-    if (order1.count != 0xffffffffu) {
-      ++order1.count;
-    }
+    (void)prev_key;
+    index = tree.CodeValue(bits, model.arena, index);
     if (index >= NumCoreInstructions()) {
       index = NumCoreInstructions() - 1;
     }
