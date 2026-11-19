@@ -323,10 +323,10 @@ void DumpStats() {
 // 16 operand slots (each guarded by a valid flag) and the last word count.
 // InstGroup{} is the first-touch state.
 struct InstGroup {
-  uint32_t last_id[16];
-  uint32_t last_literal[16];
-  uint8_t last_id_valid[16];
-  uint8_t last_literal_valid[16];
+  uint32_t last_id[8];
+  uint32_t last_literal[8];
+  uint8_t last_id_valid[8];
+  uint8_t last_literal_valid[8];
   uint32_t last_word_count;
 };
 
@@ -920,7 +920,7 @@ uint32_t CodeIdRef(Bits& bits, ModelState& model, uint16_t inst_index,
   const int bucket = IdCategoryBucket(field.category);
   const uint32_t slot = Slot8(field.slot);
   InstGroup& group = model.inst_group(inst_index);
-  const size_t key = Slot16(field.slot);
+  const size_t key = field.slot < 7 ? field.slot : 7;
   const uint32_t base =
       group.last_id_valid[key] != 0 ? group.last_id[key]
                                     : model.prev_result_id;
@@ -1034,7 +1034,7 @@ uint32_t CodeLiteralInteger(Bits& bits, ModelState& model,
                             const OperandCursor::Field& field,
                             uint16_t inst_index, uint32_t hint) {
   InstGroup& group = model.inst_group(inst_index);
-  const size_t key = Slot16(field.slot);
+  const size_t key = field.slot < 7 ? field.slot : 7;
   if (group.last_literal_valid[key] == 0) {
     group.last_literal[key] = 0;
     group.last_literal_valid[key] = 1;
