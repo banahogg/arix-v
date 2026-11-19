@@ -185,3 +185,30 @@ decode 159 → 172 KB (one list per used type), arena unchanged at ~86 KB. The
 Checks: `make all`, `make test`, `make asan`, 3000-iteration fuzz, valgrind
 memcheck with full leak checking (corpus decodes, `arixv_test`, 120
 mutated/truncated/overwritten blobs), scalar/SIMD cross-check.
+
+### 6. 31-entry global ID list — saved as a tradeoff branch (2026-11-18)
+
+Branch `ratio/tradeoff-id-list-31`, not merged. `RecencyList` became a
+template on 16 or 32 slots (SSE2 search and shift loop over 4-lane vectors);
+only the global ID list uses 32 slots (cap 31: 32-bit match masks), ranked
+with a 5-bit tree (a binary "upper half" symbol, then a nibble).
+
+| variant (vs item 2, 973,376 B, 312.5M Ir) | corpus bytes | Δ | train / holdout total | decode Ir | heap/decode |
+|---|---|---|---|---|---|
+| **global list 31 (branch)** | **968,278** | **−0.52%** | 0.15465 / 0.16481 | 321.4M (+2.9%) | 173.9 KB |
+| + global list touched on typed hits | 967,440 | −0.61% | 0.15458 / 0.16461 | 325.8M (+4.3%) | 173.8 KB |
+| + typed lists 31 | 966,565 | −0.70% | 0.15449 / 0.16441 | 336.4M (+7.6%) | 178.4 KB |
+| forward-ref list 31 (on top of the branch) | 968,698 | −0.48% | | | |
+
+The −0.77% estimate in item 2's log came from a build where one cap constant
+also sized the forward-ref and typed lists; it does not reproduce. Not
+landed: 0.18% size per 1% instructions, against 0.48% for item 2. The cost
+is mostly `Touch` (149M → 175M Ir: inserting a new ID shifts 31 entries),
+then ~12M for the extra rank symbol. Fewer escapes save ~9M. A cheaper
+insert (e.g. a ring buffer with rank = head distance) is what would make it
+worth revisiting. Wall time not measured (loaded host). The golden module
+vector grows 88 → 90 bytes.
+
+Checks: `make test`, `make asan`, 3000-iteration fuzz, valgrind memcheck
+(corpus decodes, 120 mutated/truncated/overwritten blobs), scalar/SIMD
+cross-check on 108 files.

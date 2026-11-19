@@ -168,34 +168,36 @@ void Tracker::IdMap::Rehash(size_t slot_count) {
   }
 }
 
-uint32_t RecencyList::MatchMask(uint32_t id) const {
+template <int kStorage>
+uint32_t RecencyList<kStorage>::MatchMask(uint32_t id) const {
   // Fixed-width compare over the whole storage (no early-exit branch);
   // entries past size_ are stale and masked off.
   uint32_t mask = 0;
 #if ARIXV_RECENCY_SSE2
   const __m128i key = _mm_set1_epi32(static_cast<int>(id));
   const __m128i* v = reinterpret_cast<const __m128i*>(items_.data());
-  const __m128i e0 = _mm_cmpeq_epi32(_mm_load_si128(v + 0), key);
-  const __m128i e1 = _mm_cmpeq_epi32(_mm_load_si128(v + 1), key);
-  const __m128i e2 = _mm_cmpeq_epi32(_mm_load_si128(v + 2), key);
-  const __m128i e3 = _mm_cmpeq_epi32(_mm_load_si128(v + 3), key);
-  const __m128i lo = _mm_packs_epi32(e0, e1);
-  const __m128i hi = _mm_packs_epi32(e2, e3);
-  mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_packs_epi16(lo, hi)));
+  for (int g = 0; g < kVecs / 4; ++g) {
+    const __m128i* q = v + 4 * g;
+    const __m128i e0 = _mm_cmpeq_epi32(_mm_load_si128(q + 0), key);
+    const __m128i e1 = _mm_cmpeq_epi32(_mm_load_si128(q + 1), key);
+    const __m128i e2 = _mm_cmpeq_epi32(_mm_load_si128(q + 2), key);
+    const __m128i e3 = _mm_cmpeq_epi32(_mm_load_si128(q + 3), key);
+    const __m128i lo = _mm_packs_epi32(e0, e1);
+    const __m128i hi = _mm_packs_epi32(e2, e3);
+    mask |= static_cast<uint32_t>(
+                _mm_movemask_epi8(_mm_packs_epi16(lo, hi)))
+            << (16 * g);
+  }
 #else
-  for (int i = 0; i < kRecencyListStorageCap; ++i) {
+  for (int i = 0; i < kStorage; ++i) {
     mask |= static_cast<uint32_t>(items_[static_cast<size_t>(i)] == id) << i;
   }
 #endif
   return mask & ((1u << size_) - 1u);
 }
 
-int RecencyList::Find(uint32_t id) const {
-  const uint32_t mask = MatchMask(id);
-  return mask != 0 ? __builtin_ctz(mask) : -1;
-}
-
-void RecencyList::Touch(uint32_t id) {
+template <int kStorage>
+void RecencyList<kStorage>::Touch(uint32_t id) {
   if (cap_ <= 0) {
     return;
   }
@@ -218,39 +220,36 @@ void RecencyList::Touch(uint32_t id) {
   // variable-length memmove call; slots past `last` keep their value.
 #if ARIXV_RECENCY_SSE2
   __m128i* v = reinterpret_cast<__m128i*>(items_.data());
-  const __m128i v0 = _mm_load_si128(v + 0);
-  const __m128i v1 = _mm_load_si128(v + 1);
-  const __m128i v2 = _mm_load_si128(v + 2);
-  const __m128i v3 = _mm_load_si128(v + 3);
-  // Whole list moved up one lane, id entering at lane 0.
-  const __m128i s0 = _mm_or_si128(_mm_slli_si128(v0, 4),
-                                  _mm_cvtsi32_si128(static_cast<int>(id)));
-  const __m128i s1 = _mm_or_si128(_mm_slli_si128(v1, 4), _mm_srli_si128(v0, 12));
-  const __m128i s2 = _mm_or_si128(_mm_slli_si128(v2, 4), _mm_srli_si128(v1, 12));
-  const __m128i s3 = _mm_or_si128(_mm_slli_si128(v3, 4), _mm_srli_si128(v2, 12));
-  // Lane i takes the shifted value iff i <= last.
+  // Only vectors that hold a slot <= last change.
+  const int touched = last / 4 + 1;
   const __m128i limit = _mm_set1_epi32(last + 1);
-  const auto blend = [&limit](__m128i shifted, __m128i orig, int base) {
-    const __m128i lane = _mm_setr_epi32(base, base + 1, base + 2, base + 3);
+  __m128i carry = _mm_cvtsi32_si128(static_cast<int>(id));
+  for (int k = 0; k < kVecs; ++k) {
+    if (k >= touched) {
+      break;
+    }
+    const __m128i orig = _mm_load_si128(v + k);
+    // This vector moved up one lane, the previous vector's top lane (or id)
+    // entering at lane 0.
+    const __m128i shifted = _mm_or_si128(_mm_slli_si128(orig, 4), carry);
+    carry = _mm_srli_si128(orig, 12);
+    // Lane i takes the shifted value iff i <= last.
+    const __m128i lane =
+        _mm_setr_epi32(4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3);
     const __m128i take = _mm_cmpgt_epi32(limit, lane);
-    return _mm_or_si128(_mm_and_si128(take, shifted),
-                        _mm_andnot_si128(take, orig));
-  };
-  _mm_store_si128(v + 0, blend(s0, v0, 0));
-  _mm_store_si128(v + 1, blend(s1, v1, 4));
-  _mm_store_si128(v + 2, blend(s2, v2, 8));
-  _mm_store_si128(v + 3, blend(s3, v3, 12));
+    _mm_store_si128(v + k, _mm_or_si128(_mm_and_si128(take, shifted),
+                                        _mm_andnot_si128(take, orig)));
+  }
 #else
-  const std::array<uint32_t, kRecencyListStorageCap> old = items_;
-  for (int i = 1; i < kRecencyListStorageCap; ++i) {
-    const size_t u = static_cast<size_t>(i);
-    items_[u] = i <= last ? old[u - 1] : old[u];
+  for (int i = last; i > 0; --i) {
+    items_[static_cast<size_t>(i)] = items_[static_cast<size_t>(i - 1)];
   }
   items_[0] = id;
 #endif
 }
 
-void RecencyList::Remove(uint32_t id) {
+template <int kStorage>
+void RecencyList<kStorage>::Remove(uint32_t id) {
   const int rank = Find(id);
   if (rank >= 0) {
     const int move_count = size_ - rank - 1;
@@ -261,6 +260,9 @@ void RecencyList::Remove(uint32_t id) {
     --size_;
   }
 }
+
+template class RecencyList<16>;
+template class RecencyList<32>;
 
 Tracker::Tracker() { Reset(); }
 
@@ -310,7 +312,7 @@ uint32_t Tracker::ValuesListFor(uint32_t type) {
     return 0;
   }
   if (type_info->values_list == 0) {
-    typed_lists_.emplace_back(kRankListCapIds);
+    typed_lists_.emplace_back(kRankListCap);
     type_info->values_list = static_cast<uint32_t>(typed_lists_.size());
   }
   return type_info->values_list;

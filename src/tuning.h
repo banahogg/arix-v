@@ -53,7 +53,7 @@
 #define ARIXV_KRANK_LIST_CAP 16
 #endif
 #ifndef ARIXV_KRANK_LIST_CAP_IDS
-#define ARIXV_KRANK_LIST_CAP_IDS 16
+#define ARIXV_KRANK_LIST_CAP_IDS 31
 #endif
 #ifndef ARIXV_KRANK_LIST_CAP_TYPES
 #define ARIXV_KRANK_LIST_CAP_TYPES 16
@@ -155,12 +155,14 @@ constexpr int kRankListCapTypes = ARIXV_KRANK_LIST_CAP_TYPES;
 constexpr int kSymbolRateCap = 5;
 constexpr int kByteSymbolRateCap = 7;
 
-// Depth of the rank-coding bit trees for the ID/type/forward-ref recency
-// lists. Must cover every list position, so it tracks the largest cap.
+// Depth of the rank-coding bit trees for the recency lists; each must
+// cover every position of its list. The global ID list is longer (its rank
+// is a binary "upper half" symbol, then a nibble).
 constexpr int kRankTreeBits = 4;
+constexpr int kRankTreeBitsIds = 5;
 static_assert((1 << kRankTreeBits) >= kRankListCap &&
-                  (1 << kRankTreeBits) >= kRankListCapIds &&
-                  (1 << kRankTreeBits) >= kRankListCapTypes,
+                  (1 << kRankTreeBits) >= kRankListCapTypes &&
+                  (1 << kRankTreeBitsIds) >= kRankListCapIds,
               "rank trees must address every recency-list position");
 
 // See ARIXV_KMAX_RESERVE_WORDS above.

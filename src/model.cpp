@@ -431,7 +431,7 @@ struct ModelState {
   // (instruction, slot) took last time (see CodeIdRef).
   std::array<std::array<Prob, 9>, 3> id_in_typed{};
   std::array<std::array<BitTree<kRankTreeBits>, 9>, 3> id_typed_rank{};
-  std::array<std::array<BitTree<kRankTreeBits>, 9>, 3> id_rank{};
+  std::array<std::array<BitTree<kRankTreeBitsIds>, 9>, 3> id_rank{};
   std::array<std::array<ArenaPtr<UintModel>, 9>, 3> id_escape{};
 
   // Value-enum contexts are indexed by (value-enum ordinal, slot): only 56 of
@@ -874,12 +874,12 @@ void TouchString(ModelState& model, const std::string& raw) {
   }
 }
 
-template <class Bits>
-uint32_t CodeRankedId(Bits& bits, Prob& flag, BitTree<kRankTreeBits>& tree,
+template <class Bits, int kTreeBits, class List>
+uint32_t CodeRankedId(Bits& bits, Prob& flag, BitTree<kTreeBits>& tree,
                       Arena& arena, ArenaPtr<UintModel>& escape,
-                      const RecencyList& list, uint32_t hint, uint32_t base) {
+                      const List& list, uint32_t hint, uint32_t base) {
   const int rank = Bits::kEncoding ? list.Find(hint) : -1;
-  const bool in_list = rank >= 0 && rank < (1 << kRankTreeBits);
+  const bool in_list = rank >= 0 && rank < (1 << kTreeBits);
   if (bits.CodeBit(flag, in_list)) {
     const uint32_t coded_rank =
         tree.CodeValue(bits, in_list ? static_cast<uint32_t>(rank) : 0);
@@ -905,9 +905,9 @@ uint32_t CodeResultId(Bits& bits, ModelState& model,
   const size_t ctx = model.tracker.in_function() ? 1u : 0u;
   uint32_t id = predicted;
   if (!bits.CodeBit(model.result_next[ctx], sequential)) {
-    const RecencyList& fwd = model.tracker.forward_refs();
+    const RecencyList16& fwd = model.tracker.forward_refs();
     const int rank = Bits::kEncoding ? fwd.Find(hint) : -1;
-    const bool in_fwd = rank >= 0 && rank < (1 << kRankTreeBits);
+    const bool in_fwd = rank >= 0;
     if (bits.CodeBit(model.result_in_fwd, in_fwd)) {
       const uint32_t coded_rank =
           model.result_fwd_rank.CodeValue(bits,
@@ -1019,7 +1019,7 @@ uint32_t CodeIdRef(Bits& bits, ModelState& model, uint16_t inst_index,
   // (corpus oracle: ~24% fewer escapes). On a miss, the global path below.
   uint32_t id = 0;
   bool coded = false;
-  const RecencyList* typed =
+  const RecencyList16* typed =
       have_last ? model.tracker.TypedList(group.last_id_list[key]) : nullptr;
   if (typed != nullptr && typed->size() > 0) {
     const int rank = Bits::kEncoding ? typed->Find(hint) : -1;

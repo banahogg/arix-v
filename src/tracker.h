@@ -45,30 +45,30 @@ enum class Section : uint8_t {
   kCount,
 };
 
-constexpr int MaxRecencyListCap(int a, int b) { return a > b ? a : b; }
-constexpr int kRecencyListStorageCap =
-    MaxRecencyListCap(MaxRecencyListCap(kRankListCap, kRankListCapIds),
-                      kRankListCapTypes);
-static_assert(kRecencyListStorageCap <= 31,
-              "RecencyList match masks are 32-bit");
-
-// SSE2 (baseline on x86-64) fast path for the 16-entry recency lists.
+// SSE2 (baseline on x86-64) fast path for the recency lists.
 #if defined(__SSE2__) && !defined(ARIXV_NO_SIMD)
 #define ARIXV_RECENCY_SSE2 1
 #else
 #define ARIXV_RECENCY_SSE2 0
 #endif
-#if ARIXV_RECENCY_SSE2
-static_assert(kRecencyListStorageCap == 16,
-              "SSE2 recency path handles exactly four 4-lane vectors");
-#endif
 
-// Fixed-capacity move-to-front recency list for rank coding.
+// Fixed-capacity move-to-front recency list for rank coding, kStorage
+// slots (16 or 32, whole 4-lane vectors) holding up to `cap` live entries.
+template <int kStorage>
 class RecencyList {
+  static_assert(kStorage == 16 || kStorage == 32,
+                "recency storage is one or two groups of four SSE2 vectors");
+
  public:
-  explicit RecencyList(int cap = kRankListCap) : cap_(cap) {}
+  // Match masks are 32-bit and `(1u << size_) - 1` must not overflow.
+  static constexpr int kMaxCap = kStorage < 32 ? kStorage : 31;
+
+  explicit RecencyList(int cap = kMaxCap) : cap_(cap) {}
   // Rank of id (0 = most recent), or -1 if absent.
-  int Find(uint32_t id) const;
+  int Find(uint32_t id) const {
+    const uint32_t mask = MatchMask(id);
+    return mask != 0 ? __builtin_ctz(mask) : -1;
+  }
   // Move-to-front (inserting if absent, evicting the oldest past cap).
   void Touch(uint32_t id);
   void Remove(uint32_t id);
@@ -77,14 +77,24 @@ class RecencyList {
   void Clear() { size_ = 0; }
 
  private:
+  static constexpr int kVecs = kStorage / 4;
   // Bit i set iff live entry i equals id.
   uint32_t MatchMask(uint32_t id) const;
 
   int cap_;
   int size_ = 0;
-  alignas(16) std::array<uint32_t, kRecencyListStorageCap> items_{};  // front = most recent
+  alignas(16) std::array<uint32_t, kStorage> items_{};  // front = most recent
 };
 
+using RecencyList16 = RecencyList<16>;
+using RecencyList32 = RecencyList<32>;
+extern template class RecencyList<16>;
+extern template class RecencyList<32>;
+
+static_assert(kRankListCap <= RecencyList16::kMaxCap &&
+                  kRankListCapTypes <= RecencyList16::kMaxCap &&
+                  kRankListCapIds <= RecencyList32::kMaxCap,
+              "recency-list caps exceed their storage");
 
 class Tracker {
  public:
@@ -156,7 +166,7 @@ class Tracker {
   // Recency list number `list` (an IdInfo::type_list / values_list value:
   // 1-based, 0 = none), most recent first; null for 0. Valid until the next
   // tracker update.
-  const RecencyList* TypedList(uint32_t list) const {
+  const RecencyList16* TypedList(uint32_t list) const {
     return list != 0 && list <= typed_lists_.size() ? &typed_lists_[list - 1]
                                                     : nullptr;
   }
@@ -167,9 +177,9 @@ class Tracker {
   }
 
   // ---- Candidate lists for rank coding (M3) -----------------------------
-  const RecencyList& recent_ids() const { return recent_ids_; }
-  const RecencyList& recent_types() const { return recent_types_; }
-  const RecencyList& forward_refs() const { return forward_refs_; }
+  const RecencyList32& recent_ids() const { return recent_ids_; }
+  const RecencyList16& recent_types() const { return recent_types_; }
+  const RecencyList16& forward_refs() const { return forward_refs_; }
 
   // ---- Mutations (called from shared model code only) --------------------
   // Order per instruction, identical on both sides:
@@ -262,11 +272,11 @@ class Tracker {
 
   IdMap ids_;
 
-  RecencyList recent_ids_{kRankListCapIds};
-  RecencyList recent_types_{kRankListCapTypes};
-  RecencyList forward_refs_{kRankListCapIds};
+  RecencyList32 recent_ids_{kRankListCapIds};
+  RecencyList16 recent_types_{kRankListCapTypes};
+  RecencyList16 forward_refs_{kRankListCap};
   // Per-type recency lists (see TypedList), created on a type's first value.
-  std::vector<RecencyList> typed_lists_;
+  std::vector<RecencyList16> typed_lists_;
   // values_list of `type`, created on first use (0 if the type is unknown).
   uint32_t ValuesListFor(uint32_t type);
 
