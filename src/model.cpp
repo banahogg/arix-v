@@ -1019,6 +1019,113 @@ uint32_t CodeGenerator(Bits& bits, ModelState& model, uint32_t hint) {
   return Bits::kEncoding ? hint : (out | (id << 16));
 }
 
+#if !defined(ARIXV_ENABLE_STATS) && !defined(ARIXV_TRACE_DECISIONS) && \
+    (ARIXV_HAS_PACK_ || (defined(ARIXV_ENCODER) && (ARIXV_ENCODER != 0)))
+#define ARIXV_USE_COLD_CODER_ 1
+#else
+#define ARIXV_USE_COLD_CODER_ 0
+#endif
+
+#if ARIXV_USE_COLD_CODER_
+// Stack-allocated type-erased coder for cold, out-of-line operand helpers
+// (strings, constants, bit enums, ext-inst numbers, opaque words). Keeps each
+// helper compiled once across BitDecoder, BitEncoder, TrainBits and CostBits
+// with zero .data.rel.ro relocations and zero impact on hot paths or pack-off
+// decoder-only builds.
+struct ColdCoder {
+  void* ctx;
+  bool encoding;
+  bool (*code_bit)(void*, Prob&, bool);
+  uint32_t (*code_uint)(void*, Arena&, UintModel&, uint32_t);
+  uint32_t (*code_sym4_5)(void*, SymbolCdf&, uint32_t);
+  uint32_t (*code_sym16_5)(void*, SymbolCdf&, uint32_t);
+  uint32_t (*code_sym16_7)(void*, SymbolCdf&, uint32_t);
+  bool (*exhausted)(void*);
+
+  bool CodeBit(Prob& p, bool b) const { return code_bit(ctx, p, b); }
+  uint32_t CodeUintVal(Arena& a, UintModel& m, uint32_t v) const {
+    return code_uint(ctx, a, m, v);
+  }
+  uint32_t CodeDeltaVal(Arena& a, UintModel& m, uint32_t v,
+                        uint32_t base) const {
+    const uint32_t delta = v - base;
+    const uint32_t hint = (delta << 1) ^ (0u - (delta >> 31));
+    const uint32_t coded = code_uint(ctx, a, m, hint);
+    return encoding ? v : base + ((coded >> 1) ^ (0u - (coded & 1u)));
+  }
+  uint32_t CodeTree6(BitTree<6>& tree, uint32_t v) const {
+    const uint32_t top = code_sym4_5(ctx, tree.tables[0], encoding ? (v >> 4) & 3u : 0u);
+    const uint32_t low = code_sym16_5(ctx, tree.tables[1 + top], encoding ? v & 15u : 0u);
+    return encoding ? v : ((top << 4) | low);
+  }
+  uint32_t CodeTree8(BitTree<8>& tree, uint32_t v) const {
+    const uint32_t hi = code_sym16_5(ctx, tree.tables[0], encoding ? (v >> 4) & 15u : 0u);
+    const uint32_t lo = code_sym16_5(ctx, tree.tables[1 + hi], encoding ? v & 15u : 0u);
+    return encoding ? v : ((hi << 4) | lo);
+  }
+  uint32_t CodeLazyIndex8(LazyLeafTree8<kSymbolRateCap>& tree, Arena& arena,
+                          uint32_t v, uint32_t n) const {
+    const uint32_t hi = code_sym16_5(ctx, tree.root, encoding ? (v >> 4) & 15u : 0u);
+    ArenaPtr<SymbolCdf>& leaf = tree.leaf[hi];
+    if (!leaf) {
+      LazyLeafTree8<kSymbolRateCap>::MakeLeaf(arena, leaf, hi, IndexLeafPrior{n});
+    }
+    const uint32_t lo = code_sym16_5(ctx, *leaf, encoding ? v & 15u : 0u);
+    return encoding ? v : ((hi << 4) | lo);
+  }
+  uint8_t CodeByteVal(ByteModel& m, uint8_t prev, uint8_t b) const {
+    ArenaPtr<ByteTree>& tree = m.tree[prev];
+    if (!tree) tree.Make(m.arena);
+    const uint32_t hi = code_sym16_7(ctx, tree->root, encoding ? (b >> 4) & 15u : 0u);
+    ArenaPtr<SymbolCdf>& leaf = tree->leaf[hi];
+    if (!leaf) leaf.Make(m.arena);
+    const uint32_t lo = code_sym16_7(ctx, *leaf, encoding ? b & 15u : 0u);
+    return encoding ? b : static_cast<uint8_t>((hi << 4) | lo);
+  }
+};
+
+template <class Bits>
+ARIXV_FORCE_INLINE ColdCoder MakeColdCoder(Bits& bits) {
+  return ColdCoder{
+      &bits,
+      Bits::kEncoding,
+      [](void* c, Prob& p, bool b) -> bool {
+        return static_cast<Bits*>(c)->CodeBit(p, b);
+      },
+      [](void* c, Arena& a, UintModel& m, uint32_t v) -> uint32_t {
+        return CodeUint(*static_cast<Bits*>(c), a, m, v);
+      },
+      [](void* c, SymbolCdf& t, uint32_t s) -> uint32_t {
+        return static_cast<Bits*>(c)->template CodeSymbol<4, kSymbolRateCap>(t, s);
+      },
+      [](void* c, SymbolCdf& t, uint32_t s) -> uint32_t {
+        return static_cast<Bits*>(c)->template CodeSymbol<16, kSymbolRateCap>(t, s);
+      },
+      [](void* c, SymbolCdf& t, uint32_t s) -> uint32_t {
+        return static_cast<Bits*>(c)->template CodeSymbol<16, kByteSymbolRateCap>(t, s);
+      },
+      [](void* c) -> bool { return static_cast<Bits*>(c)->exhausted(); },
+  };
+}
+
+ARIXV_NOINLINE uint32_t CodeGenericOperandWordCold(
+    const ColdCoder& bits, ModelState& model,
+    std::array<uint8_t, 4>& prev_bytes, uint32_t hint) {
+  if (!model.operand_bytes) {
+    model.operand_bytes = std::make_unique<std::array<ByteModel, 4>>();
+  }
+  uint32_t out = 0;
+  for (int byte = 0; byte < 4; ++byte) {
+    const uint8_t b =
+        bits.CodeByteVal((*model.operand_bytes)[byte], prev_bytes[byte],
+                         static_cast<uint8_t>((hint >> (byte * 8)) & 0xffu));
+    out |= static_cast<uint32_t>(b) << (byte * 8);
+    prev_bytes[byte] = b;
+  }
+  return bits.encoding ? hint : out;
+}
+#endif
+
 template <class Bits>
 ARIXV_NOINLINE uint32_t CodeGenericOperandWord(Bits& bits, ModelState& model,
                                                std::array<uint8_t, 4>& prev_bytes,
@@ -1027,20 +1134,25 @@ ARIXV_NOINLINE uint32_t CodeGenericOperandWord(Bits& bits, ModelState& model,
     (void)model;
     (void)prev_bytes;
     return bits.CodeBitsDirect(hint, 32);
+  } else {
+#if ARIXV_USE_COLD_CODER_
+    return CodeGenericOperandWordCold(MakeColdCoder(bits), model, prev_bytes, hint);
+#else
+    if (!model.operand_bytes) {
+      // Created on first use, identically on both sides.
+      model.operand_bytes = std::make_unique<std::array<ByteModel, 4>>();
+    }
+    uint32_t out = 0;
+    for (int byte = 0; byte < 4; ++byte) {
+      const uint8_t b =
+          CodeByte(bits, (*model.operand_bytes)[byte], prev_bytes[byte],
+                   static_cast<uint8_t>((hint >> (byte * 8)) & 0xffu));
+      out |= static_cast<uint32_t>(b) << (byte * 8);
+      prev_bytes[byte] = b;
+    }
+    return Bits::kEncoding ? hint : out;
+#endif
   }
-  if (!model.operand_bytes) {
-    // Created on first use, identically on both sides.
-    model.operand_bytes = std::make_unique<std::array<ByteModel, 4>>();
-  }
-  uint32_t out = 0;
-  for (int byte = 0; byte < 4; ++byte) {
-    const uint8_t b =
-        CodeByte(bits, (*model.operand_bytes)[byte], prev_bytes[byte],
-                 static_cast<uint8_t>((hint >> (byte * 8)) & 0xffu));
-    out |= static_cast<uint32_t>(b) << (byte * 8);
-    prev_bytes[byte] = b;
-  }
-  return Bits::kEncoding ? hint : out;
 }
 
 uint32_t ZigZag32(uint32_t delta) {
@@ -1906,6 +2018,186 @@ uint32_t CodeValueEnum(Bits& bits, ModelState& model,
   return CodeUint(bits, model.arena, ctx.escape, hint);
 }
 
+#if ARIXV_USE_COLD_CODER_
+ARIXV_NOINLINE uint32_t CodeBitEnumCold(const ColdCoder& bits,
+                                        ModelState& model,
+                                        const OperandCursor::Field& field,
+                                        uint32_t hint) {
+  const OperandKindDesc& kind = GetOperandKind(field.kind);
+  BitEnumModel& ctx = EnsureContext(model.bit_enums[field.kind]);
+  if (ctx.bits.empty()) {
+    ctx.bits.resize(kind.num_enumerants);
+  }
+  uint32_t known_mask = 0;
+  uint32_t value = 0;
+  for (uint16_t i = 0; i < kind.num_enumerants; ++i) {
+    const EnumerantDesc& enumerant = GetEnumerant(kind, i);
+    if (!IsSingleBit(enumerant.value)) {
+      continue;
+    }
+    known_mask |= enumerant.value;
+    const bool present = bits.encoding && ((hint & enumerant.value) != 0);
+    if (bits.CodeBit(ctx.bits[i], present)) {
+      value |= enumerant.value;
+    }
+  }
+  const uint32_t residual_hint = hint & ~known_mask;
+  if (bits.CodeBit(ctx.unknown, bits.encoding && residual_hint != 0)) {
+    value |= bits.CodeUintVal(model.arena, ctx.residual, residual_hint);
+  }
+  return bits.encoding ? hint : value;
+}
+
+ARIXV_NOINLINE uint32_t CodeLiteralIntegerCold(
+    const ColdCoder& bits, ModelState& model, const InstructionDesc* desc,
+    const OperandCursor::Field& field, uint16_t inst_index, bool has_last_enum,
+    uint32_t last_enum, uint32_t hint) {
+  const size_t cls = ClassBucket(desc);
+  const uint32_t slot8 = Slot8(field.slot);
+  if (has_last_enum) {
+    EnumLiteralCache& cache = EnsureContext(model.arena, model.enum_literals);
+    const uint64_t cache_key =
+        (uint64_t{1} << 63) | (static_cast<uint64_t>(inst_index) << 36) |
+        (static_cast<uint64_t>(Slot16(field.slot)) << 32) | last_enum;
+    const uint32_t mix =
+        static_cast<uint32_t>(cache_key ^ (cache_key >> 32)) * 0x9E3779B1u;
+    EnumLiteralCache::Entry& entry =
+        cache.entries[mix >> (32 - EnumLiteralCache::kBits)];
+    const bool hit = entry.key == cache_key;
+    const uint32_t prev = hit ? entry.last : 0u;
+    const uint32_t stride = hit ? entry.stride : 0u;
+    const uint32_t pred = prev + stride;
+    uint32_t value = pred;
+    if (!bits.CodeBit(cache.stride_match[slot8],
+                      bits.encoding && hint == pred)) {
+      UintModel& ctx =
+          EnsureContext(model.arena, model.integer_values[cls * 9 + slot8]);
+      value = bits.CodeDeltaVal(model.arena, ctx, hint, prev);
+    }
+    entry.key = cache_key;
+    entry.stride = value - prev;
+    entry.last = value;
+    return bits.encoding ? hint : value;
+  }
+  InstGroup& group = model.inst_group(inst_index);
+  const size_t key = Slot16(field.slot);
+  if (group.last_literal_valid[key] == 0) {
+    group.last_literal[key] = 0;
+    group.last_literal_valid[key] = 1;
+  }
+  const uint32_t base = group.last_literal[key];
+  UintModel& ctx =
+      EnsureContext(model.arena, model.integer_values[cls * 9 + slot8]);
+  const uint32_t value = bits.CodeDeltaVal(model.arena, ctx, hint, base);
+  group.last_literal[key] = value;
+  return bits.encoding ? hint : value;
+}
+
+ARIXV_NOINLINE uint32_t CodeContextNumberCold(const ColdCoder& bits,
+                                              ModelState& model,
+                                              uint32_t current_result_type,
+                                              uint32_t hint) {
+  const Tracker::IdInfo* type_info =
+      current_result_type != 0 ? model.tracker.Find(current_result_type)
+                               : nullptr;
+  if (type_info != nullptr) {
+    if (type_info->type_class == Tracker::TypeClass::kFloat &&
+        type_info->width == 32) {
+      if (bits.CodeBit(model.float_zero, bits.encoding && hint == 0u)) {
+        return 0u;
+      }
+      const bool neg =
+          bits.CodeBit(model.float_sign, bits.encoding && (hint >> 31) != 0);
+      static constexpr BitTree<6> kFloatExpPrior =
+          MakeUintLengthTreePrior(0, 9);
+      static constexpr BitTree<6> kFloatMantPrior =
+          MakeUintLengthTreePrior(1, 23);
+      const uint32_t exp =
+          bits.CodeDeltaVal(model.arena,
+                            EnsureUintWithPrior(model.arena, model.float_exp,
+                                                kFloatExpPrior),
+                            (hint >> 23) & 0xffu, 127u) &
+          0xffu;
+      const uint32_t rmant_hint = bits.encoding ? ReverseBits23(hint) : 0u;
+      const bool mant_zero = bits.CodeBit(model.float_mant_zero,
+                                          bits.encoding && rmant_hint == 0u);
+      const uint32_t rmant =
+          mant_zero ? 0u
+                    : bits.CodeUintVal(model.arena,
+                                       EnsureUintWithPrior(model.arena,
+                                                           model.float_mant,
+                                                           kFloatMantPrior),
+                                       rmant_hint);
+      const uint32_t value =
+          (neg ? 0x80000000u : 0u) | (exp << 23) | ReverseBits23(rmant);
+      return bits.encoding ? hint : value;
+    }
+    if (type_info->type_class == Tracker::TypeClass::kInt) {
+      IntConstCache& cache = EnsureContext(model.arena, model.int_const_cache);
+      size_t slot = IntConstCache::kSize;
+      for (size_t i = 0; i < IntConstCache::kSize; ++i) {
+        if (cache.type_id[i] == current_result_type) {
+          slot = i;
+          break;
+        }
+      }
+      const uint32_t base = slot < IntConstCache::kSize ? cache.last[slot] : 0u;
+      const uint32_t value = bits.CodeDeltaVal(
+          model.arena, EnsureUint(model.arena, model.context_int), hint, base);
+      if (slot == IntConstCache::kSize) {
+        slot = cache.next_evict++ & (IntConstCache::kSize - 1);
+        cache.type_id[slot] = current_result_type;
+      }
+      cache.last[slot] = value;
+      return bits.encoding ? hint : value;
+    }
+  }
+  return bits.CodeUintVal(model.arena,
+                          EnsureUint(model.arena, model.context_number), hint);
+}
+
+ARIXV_NOINLINE uint32_t CodeExtInstNumberCold(const ColdCoder& bits,
+                                              ModelState& model,
+                                              const ExtInstSetDesc* set,
+                                              uint32_t hint) {
+  if (!set) {
+    return bits.CodeUintVal(
+        model.arena, EnsureUint(model.arena, model.ext_inst_unknown), hint);
+  }
+  const int set_index = FindExtInstSetIndex(set);
+  if (set_index < 0) {
+    return bits.CodeUintVal(
+        model.arena, EnsureUint(model.arena, model.ext_inst_unknown), hint);
+  }
+  const InstructionDesc* const set_insts = GetExtInstructions(*set);
+  const InstructionDesc* inst =
+      bits.encoding ? FindExtInstruction(*set, hint) : nullptr;
+  uint32_t index = 0;
+  bool known = false;
+  if (inst) {
+    for (uint16_t i = 0; i < set->num_instructions && i < 256; ++i) {
+      if (&set_insts[i] == inst) {
+        index = i;
+        known = true;
+        break;
+      }
+    }
+  }
+  ExtInstNumberModel& ctx = EnsureIndexContext(
+      model.arena, model.ext_inst_nums[static_cast<size_t>(set_index)],
+      set->num_instructions);
+  if (bits.CodeBit(ctx.known, known)) {
+    index = bits.CodeLazyIndex8(ctx.index, model.arena, index,
+                                set->num_instructions);
+    if (!bits.encoding && index < set->num_instructions) {
+      return set_insts[index].opcode;
+    }
+    return bits.encoding ? hint : 0;
+  }
+  return bits.CodeUintVal(model.arena, ctx.escape, hint);
+}
+#endif
+
 template <class Bits>
 uint32_t CodeBitEnum(Bits& bits, ModelState& model,
                      const OperandCursor::Field& field, uint32_t hint) {
@@ -1930,30 +2222,35 @@ uint32_t CodeBitEnum(Bits& bits, ModelState& model,
       value |= bits.CodeUint32(residual_hint);
     }
     return Bits::kEncoding ? hint : value;
-  }
-  BitEnumModel& ctx =
-      EnsureContext(model.bit_enums[field.kind]);
-  if (ctx.bits.empty()) {
-    ctx.bits.resize(kind.num_enumerants);
-  }
-  uint32_t known_mask = 0;
-  uint32_t value = 0;
-  for (uint16_t i = 0; i < kind.num_enumerants; ++i) {
-    const EnumerantDesc& enumerant = GetEnumerant(kind, i);
-    if (!IsSingleBit(enumerant.value)) {
-      continue;
+  } else {
+#if ARIXV_USE_COLD_CODER_
+    return CodeBitEnumCold(MakeColdCoder(bits), model, field, hint);
+#else
+    BitEnumModel& ctx =
+        EnsureContext(model.bit_enums[field.kind]);
+    if (ctx.bits.empty()) {
+      ctx.bits.resize(kind.num_enumerants);
     }
-    known_mask |= enumerant.value;
-    const bool present = Bits::kEncoding && ((hint & enumerant.value) != 0);
-    if (bits.CodeBit(ctx.bits[i], present)) {
-      value |= enumerant.value;
+    uint32_t known_mask = 0;
+    uint32_t value = 0;
+    for (uint16_t i = 0; i < kind.num_enumerants; ++i) {
+      const EnumerantDesc& enumerant = GetEnumerant(kind, i);
+      if (!IsSingleBit(enumerant.value)) {
+        continue;
+      }
+      known_mask |= enumerant.value;
+      const bool present = Bits::kEncoding && ((hint & enumerant.value) != 0);
+      if (bits.CodeBit(ctx.bits[i], present)) {
+        value |= enumerant.value;
+      }
     }
+    const uint32_t residual_hint = hint & ~known_mask;
+    if (bits.CodeBit(ctx.unknown, Bits::kEncoding && residual_hint != 0)) {
+      value |= CodeUint(bits, model.arena, ctx.residual, residual_hint);
+    }
+    return Bits::kEncoding ? hint : value;
+#endif
   }
-  const uint32_t residual_hint = hint & ~known_mask;
-  if (bits.CodeBit(ctx.unknown, Bits::kEncoding && residual_hint != 0)) {
-    value |= CodeUint(bits, model.arena, ctx.residual, residual_hint);
-  }
-  return Bits::kEncoding ? hint : value;
 }
 
 template <class Bits>
@@ -1979,46 +2276,52 @@ ARIXV_NOINLINE uint32_t CodeLiteralInteger(Bits& bits, ModelState& model,
     const uint32_t value = Bits::kEncoding ? hint : base + UnZigZag32(coded);
     group.last_literal[key] = value;
     return Bits::kEncoding ? hint : value;
-  }
-  const size_t cls = ClassBucket(desc);
-  const uint32_t slot8 = Slot8(field.slot);
-  if (has_last_enum) {
-    EnumLiteralCache& cache = EnsureContext(model.arena, model.enum_literals);
-    const uint64_t cache_key =
-        (uint64_t{1} << 63) | (static_cast<uint64_t>(inst_index) << 36) |
-        (static_cast<uint64_t>(Slot16(field.slot)) << 32) | last_enum;
-    const uint32_t mix =
-        static_cast<uint32_t>(cache_key ^ (cache_key >> 32)) * 0x9E3779B1u;
-    EnumLiteralCache::Entry& entry =
-        cache.entries[mix >> (32 - EnumLiteralCache::kBits)];
-    const bool hit = entry.key == cache_key;
-    const uint32_t prev = hit ? entry.last : 0u;
-    const uint32_t stride = hit ? entry.stride : 0u;
-    const uint32_t pred = prev + stride;
-    uint32_t value = pred;
-    if (!bits.CodeBit(cache.stride_match[slot8],
-                      Bits::kEncoding && hint == pred)) {
-      UintModel& ctx =
-          EnsureContext(model.arena, model.integer_values[cls * 9 + slot8]);
-      value = CodeDelta(bits, model.arena, ctx, hint, prev);
+  } else {
+#if ARIXV_USE_COLD_CODER_
+    return CodeLiteralIntegerCold(MakeColdCoder(bits), model, desc, field,
+                                  inst_index, has_last_enum, last_enum, hint);
+#else
+    const size_t cls = ClassBucket(desc);
+    const uint32_t slot8 = Slot8(field.slot);
+    if (has_last_enum) {
+      EnumLiteralCache& cache = EnsureContext(model.arena, model.enum_literals);
+      const uint64_t cache_key =
+          (uint64_t{1} << 63) | (static_cast<uint64_t>(inst_index) << 36) |
+          (static_cast<uint64_t>(Slot16(field.slot)) << 32) | last_enum;
+      const uint32_t mix =
+          static_cast<uint32_t>(cache_key ^ (cache_key >> 32)) * 0x9E3779B1u;
+      EnumLiteralCache::Entry& entry =
+          cache.entries[mix >> (32 - EnumLiteralCache::kBits)];
+      const bool hit = entry.key == cache_key;
+      const uint32_t prev = hit ? entry.last : 0u;
+      const uint32_t stride = hit ? entry.stride : 0u;
+      const uint32_t pred = prev + stride;
+      uint32_t value = pred;
+      if (!bits.CodeBit(cache.stride_match[slot8],
+                        Bits::kEncoding && hint == pred)) {
+        UintModel& ctx =
+            EnsureContext(model.arena, model.integer_values[cls * 9 + slot8]);
+        value = CodeDelta(bits, model.arena, ctx, hint, prev);
+      }
+      entry.key = cache_key;
+      entry.stride = value - prev;
+      entry.last = value;
+      return Bits::kEncoding ? hint : value;
     }
-    entry.key = cache_key;
-    entry.stride = value - prev;
-    entry.last = value;
+    InstGroup& group = model.inst_group(inst_index);
+    const size_t key = Slot16(field.slot);
+    if (group.last_literal_valid[key] == 0) {
+      group.last_literal[key] = 0;
+      group.last_literal_valid[key] = 1;
+    }
+    const uint32_t base = group.last_literal[key];
+    UintModel& ctx =
+        EnsureContext(model.arena, model.integer_values[cls * 9 + slot8]);
+    const uint32_t value = CodeDelta(bits, model.arena, ctx, hint, base);
+    group.last_literal[key] = value;
     return Bits::kEncoding ? hint : value;
+#endif
   }
-  InstGroup& group = model.inst_group(inst_index);
-  const size_t key = Slot16(field.slot);
-  if (group.last_literal_valid[key] == 0) {
-    group.last_literal[key] = 0;
-    group.last_literal_valid[key] = 1;
-  }
-  const uint32_t base = group.last_literal[key];
-  UintModel& ctx =
-      EnsureContext(model.arena, model.integer_values[cls * 9 + slot8]);
-  const uint32_t value = CodeDelta(bits, model.arena, ctx, hint, base);
-  group.last_literal[key] = value;
-  return Bits::kEncoding ? hint : value;
 }
 
 template <class Bits>
@@ -2039,64 +2342,70 @@ ARIXV_NOINLINE uint32_t CodeContextNumber(Bits& bits, ModelState& model,
     (void)model;
     (void)current_result_type;
     return bits.CodeUint32(hint);
-  }
-  const Tracker::IdInfo* type_info =
-      current_result_type != 0 ? model.tracker.Find(current_result_type)
-                               : nullptr;
-  if (type_info != nullptr) {
-    if (type_info->type_class == Tracker::TypeClass::kFloat &&
-        type_info->width == 32) {
-      if (bits.CodeBit(model.float_zero, Bits::kEncoding && hint == 0u)) {
-        return 0u;
-      }
-      const bool neg =
-          bits.CodeBit(model.float_sign, Bits::kEncoding && (hint >> 31) != 0);
-      static constexpr BitTree<6> kFloatExpPrior =
-          MakeUintLengthTreePrior(0, 9);
-      static constexpr BitTree<6> kFloatMantPrior =
-          MakeUintLengthTreePrior(1, 23);
-      const uint32_t exp =
-          CodeDelta(bits, model.arena,
-                    EnsureUintWithPrior(model.arena, model.float_exp,
-                                        kFloatExpPrior),
-                    (hint >> 23) & 0xffu, 127u) &
-          0xffu;
-      const uint32_t rmant_hint = Bits::kEncoding ? ReverseBits23(hint) : 0u;
-      const bool mant_zero = bits.CodeBit(model.float_mant_zero,
-                                          Bits::kEncoding && rmant_hint == 0u);
-      const uint32_t rmant =
-          mant_zero ? 0u
-                    : CodeUint(bits, model.arena,
-                               EnsureUintWithPrior(model.arena,
-                                                   model.float_mant,
-                                                   kFloatMantPrior),
-                               rmant_hint);
-      const uint32_t value =
-          (neg ? 0x80000000u : 0u) | (exp << 23) | ReverseBits23(rmant);
-      return Bits::kEncoding ? hint : value;
-    }
-    if (type_info->type_class == Tracker::TypeClass::kInt) {
-      IntConstCache& cache = EnsureContext(model.arena, model.int_const_cache);
-      size_t slot = IntConstCache::kSize;
-      for (size_t i = 0; i < IntConstCache::kSize; ++i) {
-        if (cache.type_id[i] == current_result_type) {
-          slot = i;
-          break;
+  } else {
+#if ARIXV_USE_COLD_CODER_
+    return CodeContextNumberCold(MakeColdCoder(bits), model, current_result_type,
+                                 hint);
+#else
+    const Tracker::IdInfo* type_info =
+        current_result_type != 0 ? model.tracker.Find(current_result_type)
+                                 : nullptr;
+    if (type_info != nullptr) {
+      if (type_info->type_class == Tracker::TypeClass::kFloat &&
+          type_info->width == 32) {
+        if (bits.CodeBit(model.float_zero, Bits::kEncoding && hint == 0u)) {
+          return 0u;
         }
+        const bool neg =
+            bits.CodeBit(model.float_sign, Bits::kEncoding && (hint >> 31) != 0);
+        static constexpr BitTree<6> kFloatExpPrior =
+            MakeUintLengthTreePrior(0, 9);
+        static constexpr BitTree<6> kFloatMantPrior =
+            MakeUintLengthTreePrior(1, 23);
+        const uint32_t exp =
+            CodeDelta(bits, model.arena,
+                      EnsureUintWithPrior(model.arena, model.float_exp,
+                                          kFloatExpPrior),
+                      (hint >> 23) & 0xffu, 127u) &
+            0xffu;
+        const uint32_t rmant_hint = Bits::kEncoding ? ReverseBits23(hint) : 0u;
+        const bool mant_zero = bits.CodeBit(model.float_mant_zero,
+                                            Bits::kEncoding && rmant_hint == 0u);
+        const uint32_t rmant =
+            mant_zero ? 0u
+                      : CodeUint(bits, model.arena,
+                                 EnsureUintWithPrior(model.arena,
+                                                     model.float_mant,
+                                                     kFloatMantPrior),
+                                 rmant_hint);
+        const uint32_t value =
+            (neg ? 0x80000000u : 0u) | (exp << 23) | ReverseBits23(rmant);
+        return Bits::kEncoding ? hint : value;
       }
-      const uint32_t base = slot < IntConstCache::kSize ? cache.last[slot] : 0u;
-      const uint32_t value = CodeDelta(
-          bits, model.arena, EnsureUint(model.arena, model.context_int), hint,
-          base);
-      if (slot == IntConstCache::kSize) {
-        slot = cache.next_evict++ & (IntConstCache::kSize - 1);
-        cache.type_id[slot] = current_result_type;
+      if (type_info->type_class == Tracker::TypeClass::kInt) {
+        IntConstCache& cache = EnsureContext(model.arena, model.int_const_cache);
+        size_t slot = IntConstCache::kSize;
+        for (size_t i = 0; i < IntConstCache::kSize; ++i) {
+          if (cache.type_id[i] == current_result_type) {
+            slot = i;
+            break;
+          }
+        }
+        const uint32_t base = slot < IntConstCache::kSize ? cache.last[slot] : 0u;
+        const uint32_t value = CodeDelta(
+            bits, model.arena, EnsureUint(model.arena, model.context_int), hint,
+            base);
+        if (slot == IntConstCache::kSize) {
+          slot = cache.next_evict++ & (IntConstCache::kSize - 1);
+          cache.type_id[slot] = current_result_type;
+        }
+        cache.last[slot] = value;
+        return Bits::kEncoding ? hint : value;
       }
-      cache.last[slot] = value;
-      return Bits::kEncoding ? hint : value;
     }
+    return CodeContextNumberRaw(bits, model, hint);
+#endif
   }
-  return CodeContextNumberRaw(bits, model, hint);
 }
 
 template <class Bits>
@@ -2111,34 +2420,24 @@ uint32_t CodeSpecConstantOp(Bits& bits, ModelState& model, uint32_t hint) {
 template <class Bits>
 uint32_t CodeExtInstNumber(Bits& bits, ModelState& model,
                            const ExtInstSetDesc* set, uint32_t hint) {
-  if (!set) {
-    if constexpr (Bits::kRawResidual) {
+  if constexpr (Bits::kRawResidual) {
+    if (!set || FindExtInstSetIndex(set) < 0) {
       return bits.CodeUint32(hint);
     }
-    return CodeUint(bits, model.arena, EnsureUint(model.arena, model.ext_inst_unknown), hint);
-  }
-  const int set_index = FindExtInstSetIndex(set);
-  if (set_index < 0) {
-    if constexpr (Bits::kRawResidual) {
-      return bits.CodeUint32(hint);
-    }
-    return CodeUint(bits, model.arena, EnsureUint(model.arena, model.ext_inst_unknown), hint);
-  }
-  const InstructionDesc* const set_insts = GetExtInstructions(*set);
-  const InstructionDesc* inst =
-      Bits::kEncoding ? FindExtInstruction(*set, hint) : nullptr;
-  uint32_t index = 0;
-  bool known = false;
-  if (inst) {
-    for (uint16_t i = 0; i < set->num_instructions && i < 256; ++i) {
-      if (&set_insts[i] == inst) {
-        index = i;
-        known = true;
-        break;
+    const InstructionDesc* const set_insts = GetExtInstructions(*set);
+    const InstructionDesc* inst =
+        Bits::kEncoding ? FindExtInstruction(*set, hint) : nullptr;
+    uint32_t index = 0;
+    bool known = false;
+    if (inst) {
+      for (uint16_t i = 0; i < set->num_instructions && i < 256; ++i) {
+        if (&set_insts[i] == inst) {
+          index = i;
+          known = true;
+          break;
+        }
       }
     }
-  }
-  if constexpr (Bits::kRawResidual) {
     if (bits.CodeBit(model.schema_zero, known)) {
       index = bits.CodeBitsDirect(index, 8);
       if (!Bits::kEncoding && index < set->num_instructions) {
@@ -2147,19 +2446,45 @@ uint32_t CodeExtInstNumber(Bits& bits, ModelState& model,
       return Bits::kEncoding ? hint : 0;
     }
     return bits.CodeUint32(hint);
-  }
-  ExtInstNumberModel& ctx = EnsureIndexContext(
-      model.arena, model.ext_inst_nums[static_cast<size_t>(set_index)],
-      set->num_instructions);
-  if (bits.CodeBit(ctx.known, known)) {
-    index = ctx.index.CodeValue(bits, model.arena, index,
-                                IndexLeafPrior{set->num_instructions});
-    if (!Bits::kEncoding && index < set->num_instructions) {
-      return set_insts[index].opcode;
+  } else {
+#if ARIXV_USE_COLD_CODER_
+    return CodeExtInstNumberCold(MakeColdCoder(bits), model, set, hint);
+#else
+    if (!set) {
+      return CodeUint(bits, model.arena, EnsureUint(model.arena, model.ext_inst_unknown), hint);
     }
-    return Bits::kEncoding ? hint : 0;
+    const int set_index = FindExtInstSetIndex(set);
+    if (set_index < 0) {
+      return CodeUint(bits, model.arena, EnsureUint(model.arena, model.ext_inst_unknown), hint);
+    }
+    const InstructionDesc* const set_insts = GetExtInstructions(*set);
+    const InstructionDesc* inst =
+        Bits::kEncoding ? FindExtInstruction(*set, hint) : nullptr;
+    uint32_t index = 0;
+    bool known = false;
+    if (inst) {
+      for (uint16_t i = 0; i < set->num_instructions && i < 256; ++i) {
+        if (&set_insts[i] == inst) {
+          index = i;
+          known = true;
+          break;
+        }
+      }
+    }
+    ExtInstNumberModel& ctx = EnsureIndexContext(
+        model.arena, model.ext_inst_nums[static_cast<size_t>(set_index)],
+        set->num_instructions);
+    if (bits.CodeBit(ctx.known, known)) {
+      index = ctx.index.CodeValue(bits, model.arena, index,
+                                  IndexLeafPrior{set->num_instructions});
+      if (!Bits::kEncoding && index < set->num_instructions) {
+        return set_insts[index].opcode;
+      }
+      return Bits::kEncoding ? hint : 0;
+    }
+    return CodeUint(bits, model.arena, ctx.escape, hint);
+#endif
   }
-  return CodeUint(bits, model.arena, ctx.escape, hint);
 }
 
 ARIXV_NOINLINE SymbolCdf& MakeStringOrder0Leaf(Arena& arena,
@@ -2234,6 +2559,186 @@ int FindGrammarString(const std::string& raw) {
   return -1;
 }
 
+#if ARIXV_USE_COLD_CODER_
+uint8_t CodeStringByteCold(const ColdCoder& bits, StringModel& m, uint8_t prev,
+                           uint8_t b) {
+  Arena& arena = m.bytes.arena;
+  ArenaPtr<ByteTree>& tree = m.bytes.tree[prev];
+  if (!tree) {
+    tree.Make(arena);
+    tree->root = m.order0.root;
+  }
+  const uint32_t high =
+      bits.code_sym16_7(bits.ctx, tree->root, bits.encoding ? (b >> 4) & 15u : 0u);
+  ArenaPtr<SymbolCdf>& leaf0 = m.order0.leaf[high];
+  SymbolCdf& order0_leaf =
+      leaf0 ? *leaf0 : MakeStringOrder0Leaf(arena, leaf0, high);
+  ArenaPtr<SymbolCdf>& leaf = tree->leaf[high];
+  if (!leaf) {
+    leaf.Make(arena);
+    *leaf = order0_leaf;
+  }
+  const uint32_t low =
+      bits.code_sym16_7(bits.ctx, *leaf, bits.encoding ? b & 15u : 0u);
+  SymbolCdfUpdate<16, kByteSymbolRateCap>(m.order0.root,
+                                          static_cast<int>(high));
+  SymbolCdfUpdate<16, kByteSymbolRateCap>(order0_leaf, static_cast<int>(low));
+  return bits.encoding ? b : static_cast<uint8_t>((high << 4) | low);
+}
+
+ARIXV_NOINLINE void CodeStringCold(const ColdCoder& bits, ModelState& model,
+                                   const InstructionDesc* desc,
+                                   const uint32_t* hint_words,
+                                   uint32_t remaining, uint32_t* span_out,
+                                   WordBuffer<kInlineOperandWords>& words) {
+  std::string raw;
+  if (bits.encoding) {
+    uint32_t span = 0;
+    bool found_nul = false;
+    while (span < remaining && !found_nul) {
+      const uint32_t word = hint_words[span++];
+      for (int byte = 0; byte < 4; ++byte) {
+        if (((word >> (byte * 8)) & 0xffu) == 0) {
+          found_nul = true;
+          break;
+        }
+      }
+    }
+    if (!found_nul) {
+      span = remaining;
+    }
+    raw = RawStringBytes(hint_words, span);
+  }
+
+  const int rank = bits.encoding ? FindRecentString(model, raw) : -1;
+  if (bits.CodeBit(model.string_match, rank >= 0 && rank < 64)) {
+    const uint32_t coded_rank = bits.CodeTree6(
+        model.string_rank, rank >= 0 ? static_cast<uint32_t>(rank) : 0);
+    if (bits.encoding) {
+      PushStringHistory(*model.strings, raw);
+      const uint32_t span = static_cast<uint32_t>((raw.size() + 3u) / 4u);
+      *span_out = span == 0 ? 1 : span;
+      words.clear();
+      for (uint32_t i = 0; i < *span_out; ++i) {
+        words.push_back(WordFromBytes(raw, i));
+      }
+      PromoteRecentString(model, static_cast<uint32_t>(rank));
+      return;
+    }
+    if (coded_rank < model.recent_string_count) {
+      const std::string& hit =
+          model.recent_string_pool[model.recent_string_order[coded_rank]];
+      PushStringHistory(*model.strings, hit);
+      const uint32_t span = static_cast<uint32_t>((hit.size() + 3u) / 4u);
+      *span_out = span == 0 ? 1 : span;
+      words.clear();
+      for (uint32_t i = 0; i < *span_out; ++i) {
+        words.push_back(WordFromBytes(hit, i));
+      }
+      PromoteRecentString(model, coded_rank);
+      return;
+    }
+    PushStringHistory(*model.strings, raw);
+  } else {
+    StringModel& sm = *model.strings;
+    const bool canonical = bits.encoding && IsCanonicalStringBytes(raw);
+    const int dict = canonical ? FindGrammarString(raw) : -1;
+    if (bits.CodeBit(sm.dict_flag[ClassBucket(desc)], dict >= 0)) {
+      const uint32_t index = bits.CodeTree8(
+          sm.dict_index, dict >= 0 ? static_cast<uint32_t>(dict) : 0u);
+      if (!bits.encoding) {
+        raw = index < NumGrammarStrings()
+                  ? std::string(GetGrammarString(static_cast<uint16_t>(index)))
+                  : std::string();
+        raw.push_back('\0');
+        while ((raw.size() & 3u) != 0) {
+          raw.push_back('\0');
+        }
+      }
+      PushStringHistory(sm, raw);
+    } else if (bits.CodeBit(model.string_canonical, canonical)) {
+      const std::string source = raw;
+      std::string coded;
+      uint8_t prev = 0;
+      size_t match = 0;
+      uint32_t match_len = 0;
+      if (remaining > 0) {
+        (void)sm.Table();
+      }
+      while (coded.size() < static_cast<size_t>(remaining) * 4u) {
+        if (!bits.encoding && bits.exhausted(bits.ctx)) {
+          break;
+        }
+        const uint8_t hint =
+            bits.encoding ? static_cast<uint8_t>(source[coded.size()]) : 0;
+        if (match == 0 && !coded.empty()) {
+          match = sm.Lookup();
+          match_len = 0;
+        }
+        uint8_t b = 0;
+        bool predicted = false;
+        if (match != 0) {
+          const uint8_t guess = sm.At(match);
+          Prob& flag = sm.match_flag[match_len < 15 ? match_len : 15];
+          predicted = bits.CodeBit(flag, hint == guess);
+          b = guess;
+        }
+        if (predicted) {
+          ++match;
+          ++match_len;
+        } else {
+          match = 0;
+          b = CodeStringByteCold(bits, sm, prev, hint);
+        }
+        sm.Push(b);
+        coded.push_back(static_cast<char>(b));
+        prev = b;
+        if (b == 0) {
+          break;
+        }
+      }
+      while ((coded.size() & 3u) != 0) {
+        coded.push_back('\0');
+      }
+      raw = std::move(coded);
+    } else {
+      raw.clear();
+      std::array<uint8_t, 4> prev_bytes = {0, 0, 0, 0};
+      bool found_nul = false;
+      while (raw.size() / 4 < remaining && !found_nul) {
+        if (!bits.encoding && bits.exhausted(bits.ctx)) {
+          break;
+        }
+        const uint32_t hint =
+            bits.encoding ? hint_words[raw.size() / 4] : 0;
+        const uint32_t word =
+            CodeGenericOperandWordCold(bits, model, prev_bytes, hint);
+        for (int byte = 0; byte < 4; ++byte) {
+          const char ch = static_cast<char>((word >> (byte * 8)) & 0xffu);
+          raw.push_back(ch);
+          if (ch == '\0') {
+            found_nul = true;
+          }
+        }
+      }
+      PushStringHistory(sm, raw);
+    }
+  }
+
+  if (!bits.encoding && raw.empty()) {
+    raw.push_back('\0');
+  }
+
+  const uint32_t span = static_cast<uint32_t>((raw.size() + 3u) / 4u);
+  *span_out = span == 0 ? 1 : span;
+  words.clear();
+  for (uint32_t i = 0; i < *span_out; ++i) {
+    words.push_back(WordFromBytes(raw, i));
+  }
+  TouchString(model, std::move(raw));
+}
+#endif
+
 // Kept out of line: strings are a small share of decisions, and inlining
 // this into CodeModule shifts the compiler's inlining of hotter paths.
 template <class Bits, size_t kInlineWords>
@@ -2242,6 +2747,14 @@ ARIXV_NOINLINE void CodeString(Bits& bits, ModelState& model,
                 const uint32_t* hint_words,
                 uint32_t remaining, uint32_t* span_out,
                 WordBuffer<kInlineWords>& words) {
+#if ARIXV_USE_COLD_CODER_
+  if constexpr (!Bits::kRawResidual && kInlineWords == kInlineOperandWords) {
+    CodeStringCold(MakeColdCoder(bits), model, desc, hint_words, remaining,
+                   span_out, words);
+    return;
+  } else
+#endif
+  {
   std::string raw;
   if (Bits::kEncoding) {
     uint32_t span = 0;
@@ -2401,6 +2914,7 @@ ARIXV_NOINLINE void CodeString(Bits& bits, ModelState& model,
     words.push_back(WordFromBytes(raw, i));
   }
   TouchString(model, std::move(raw));
+  }
 }
 
 template <class Bits>
