@@ -1152,11 +1152,31 @@ struct Hook {
 };
 
 // One module through the production CodeModule with the block hook.
+// BitDecoder and BitEncoder share their single RuntimeHook CodeModule
+// instantiation with ARX2 DecodeModule / EncodeModule.
 template <class Bits, class IO>
 arixv_status CodeModuleStructural(ModelState& model, Bits& bits, IO& io,
                                   size_t word_count, Hook<Bits>& hook) {
   hook.roles.assign(word_count - 5, 0);
-  return CodeModule(model, bits, io, word_count, hook);
+  if constexpr (std::is_same_v<Bits, BitDecoder> ||
+                std::is_same_v<Bits, BitEncoder>) {
+    RuntimeHook<Bits, IO> rh;
+    rh.ctx = &hook;
+    rh.roles = hook.roles.data();
+    rh.begin = [](void* p, bool swapped) {
+      static_cast<Hook<Bits>*>(p)->Begin(swapped);
+    };
+    rh.before = [](void* p, ModelState& m, Bits& b, IO& i, size_t bw,
+                   size_t& bp, InstructionCarry& c) -> int {
+      return static_cast<Hook<Bits>*>(p)->BeforeInstruction(m, b, i, bw, bp, c);
+    };
+    rh.after = [](void* p, size_t s, size_t e) {
+      static_cast<Hook<Bits>*>(p)->AfterInstruction(s, e);
+    };
+    return CodeModule(model, bits, io, word_count, rh);
+  } else {
+    return CodeModule(model, bits, io, word_count, hook);
+  }
 }
 
 }  // namespace pack_codec

@@ -2808,6 +2808,42 @@ struct NoModuleHook {
   void Role(size_t, uint8_t) {}
 };
 
+#if ARIXV_HAS_PACK_
+// Runtime-optional hook so ARX2 (DecodeModule / EncodeModule) and ARXP
+// (pack::DecodeBlock / pack::EncodeBlock) share one CodeModule instantiation
+// per (Bits, IO) pair. When ARIXV_BUILD_PACK=OFF, ARX2 uses NoModuleHook.
+template <class Bits, class IO>
+struct RuntimeHook {
+  static constexpr bool kActive = true;
+  static constexpr bool kRecordRoles = true;
+  void* ctx = nullptr;
+  uint8_t* roles = nullptr;
+  void (*begin)(void*, bool) = nullptr;
+  int (*before)(void*, ModelState&, Bits&, IO&, size_t, size_t&,
+                InstructionCarry&) = nullptr;
+  void (*after)(void*, size_t, size_t) = nullptr;
+
+  ARIXV_FORCE_INLINE void Role(size_t body_word, uint8_t role) {
+    if (ARIXV_UNLIKELY(roles != nullptr)) roles[body_word] = role;
+  }
+  ARIXV_FORCE_INLINE void Begin(bool swapped) {
+    if (ARIXV_UNLIKELY(begin != nullptr)) begin(ctx, swapped);
+  }
+  ARIXV_FORCE_INLINE int BeforeInstruction(ModelState& model, Bits& bits,
+                                           IO& io, size_t body_words,
+                                           size_t& body_pos,
+                                           InstructionCarry& c) {
+    if (ARIXV_UNLIKELY(before != nullptr)) {
+      return before(ctx, model, bits, io, body_words, body_pos, c);
+    }
+    return 0;
+  }
+  ARIXV_FORCE_INLINE void AfterInstruction(size_t start, size_t end) {
+    if (ARIXV_UNLIKELY(after != nullptr)) after(ctx, start, end);
+  }
+};
+#endif
+
 // CodeModule's header section; returns the coded swapped flag.
 template <class Bits, class IO>
 ARIXV_FORCE_INLINE bool CodeModuleHeader(ModelState& model, Bits& bits,
@@ -3297,8 +3333,16 @@ arixv_status CodeModule(ModelState& model, Bits& bits, IO& io,
 template <class Bits, class IO>
 arixv_status CodeModule(ModelState& model, Bits& bits, IO& io,
                         size_t word_count) {
-  NoModuleHook hook;
-  return CodeModule(model, bits, io, word_count, hook);
+#if ARIXV_HAS_PACK_
+  if constexpr (!Bits::kRawResidual) {
+    RuntimeHook<Bits, IO> hook;
+    return CodeModule(model, bits, io, word_count, hook);
+  } else
+#endif
+  {
+    NoModuleHook hook;
+    return CodeModule(model, bits, io, word_count, hook);
+  }
 }
 
 }  // namespace
