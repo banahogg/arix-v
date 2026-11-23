@@ -247,26 +247,26 @@ using pack::Copy;
 using pack::SharedMember;
 
 // Probability-update-only coder with encoder semantics: identical model
-// updates to BitEncoder, no output. With kAdapt false (FAST_DECODE) it
+// updates to BitEncoder, no output. With adapt false (FAST_DECODE) it
 // updates nothing: only the tracker/ID state the step maintains outside the
 // probability tables advances.
-template <bool kAdapt>
-class TrainBitsT {
+class TrainBits {
  public:
   static constexpr bool kEncoding = true;
   static constexpr bool kRawResidual = false;
+  explicit TrainBits(bool adapt = true) : adapt_(adapt) {}
   bool CodeBit(Prob& p, bool bit) {
-    if constexpr (kAdapt) p.UpdateFromRaw(p.raw(), bit ? 1 : 0);
+    if (adapt_) p.UpdateFromRaw(p.raw(), bit ? 1 : 0);
     return bit;
   }
   uint32_t CodeBitsDirect(uint32_t value, int) { return value; }
   template <int kN, int kRateCap>
   uint32_t CodeSymbol(SymbolCdf& t, uint32_t s) {
-    if constexpr (kAdapt) SymbolCdfUpdate<kN, kRateCap>(t, static_cast<int>(s));
+    if (adapt_) SymbolCdfUpdate<kN, kRateCap>(t, static_cast<int>(s));
     return s;
   }
   struct SymbolSession {
-    TrainBitsT& coder;
+    TrainBits& coder;
     template <int kN, int kRateCap>
     ARIXV_FORCE_INLINE uint32_t First(SymbolCdf& t, uint32_t s) {
       return coder.template CodeSymbol<kN, kRateCap>(t, s);
@@ -279,9 +279,10 @@ class TrainBitsT {
   ARIXV_FORCE_INLINE SymbolSession BeginSymbols() { return {*this}; }
   void SetCostSink(double*) {}
   bool exhausted() const { return false; }
+
+ private:
+  bool adapt_;
 };
-using TrainBits = TrainBitsT<true>;
-using TrackBits = TrainBitsT<false>;
 
 #if defined(ARIXV_ENCODER) && (ARIXV_ENCODER != 0)
 // Encoder cost arithmetic is integer fixed point (Q16: 1/65536 bit), so
@@ -544,6 +545,25 @@ struct CopyMap {
   uint32_t delta = 0;
 };
 
+// Non-templated role recorder so CodeInstruction<TrainBits, TrainIO, RoleHook>
+// is instantiated once rather than per Hook<Bits> and stays out of
+// BeforeInstruction / CodeModule.
+struct RoleHook {
+  static constexpr bool kActive = false;
+  static constexpr bool kRecordRoles = true;
+  uint8_t* roles;
+  void Role(size_t body_word, uint8_t role) { roles[body_word] = role; }
+};
+
+ARIXV_NOINLINE void TrainInstruction(ModelState& model, TrainBits& train,
+                                     const uint32_t* target, size_t body_words,
+                                     size_t& body_pos, InstructionCarry& c,
+                                     uint8_t* roles) {
+  TrainIO tio(target);
+  RoleHook rh{roles};
+  CodeInstruction(model, train, tio, body_words, body_pos, c, rh);
+}
+
 // CodeModule hook (src/model.cpp NoModuleHook interface), shared by encoder
 // (Bits::kEncoding) and decoder: consumes copied runs before instructions
 // and records frames and ID roles for later copies from this member.
@@ -665,9 +685,7 @@ struct Hook {
     const uint32_t len = CodeGamma(bits, is_rep ? sig->len_rep : sig->len_new,
                                    Bits::kEncoding ? want->len : 0u);
     if (len == 0 || len > n - pos) return -1;
-    TrainBits train;
-    TrackBits track;
-    TrainIO tio(target);
+    TrainBits train(adapt);
     CopyMap& cm = (*maps)[base];
     if (cm.stamp != k + 1) cm = CopyMap{k + 1, 0};
     for (uint32_t j = 0; j < len; ++j) {
@@ -690,11 +708,8 @@ struct Hook {
       }
       for (uint32_t wi = 0; wi < f.nwords; ++wi) io.EmitBodyWord(restored[wi]);
       const size_t start = body_pos;
-      if (adapt) {
-        CodeInstruction(model, train, tio, body_words, body_pos, c, *this);
-      } else {
-        CodeInstruction(model, track, tio, body_words, body_pos, c, *this);
-      }
+      TrainInstruction(model, train, target, body_words, body_pos, c,
+                       roles.data());
       // The copied instruction must frame identically in the target.
       if (body_pos != start + f.nwords) return -1;
       frames.push_back({static_cast<uint32_t>(start), f.nwords});
