@@ -293,7 +293,7 @@ constexpr int kCostShift = 16;
 // floor(log2(x) * 2^16) for x >= 1 (x = 0 is treated as 1): normalise to a
 // Q31 mantissa in [1, 2), then 16 rounds of squaring, each yielding one
 // fractional bit. Exact integer arithmetic.
-inline CostQ16 Log2Q16(uint64_t x) {
+ARIXV_NOINLINE CostQ16 Log2Q16(uint64_t x) {
   if (x == 0) x = 1;
   int ip = 0;
   while ((x >> ip) > 1) ++ip;
@@ -317,7 +317,7 @@ class CostBits {
   static constexpr bool kEncoding = true;
   static constexpr bool kRawResidual = false;
   CostQ16 total = 0;
-  bool CodeBit(Prob& p, bool bit) {
+  ARIXV_NOINLINE bool CodeBit(Prob& p, bool bit) {
     const uint32_t v = p.value();  // probability of a 0 bit, of kProbScale
     const uint32_t c = bit ? kProbScale - v : v;
     total += Log2Q16(kProbScale) - Log2Q16(c);
@@ -329,7 +329,7 @@ class CostBits {
     return value;
   }
   template <int kN, int kRateCap>
-  uint32_t CodeSymbol(SymbolCdf& t, uint32_t s) {
+  ARIXV_NOINLINE uint32_t CodeSymbol(SymbolCdf& t, uint32_t s) {
     using K = SymbolCdfConst<kN>;
     const uint32_t lo =
         s == 0 ? 0u : static_cast<uint16_t>(t.d[s] + K::kUniform[s]);
@@ -715,12 +715,45 @@ struct Hook {
 };
 
 // One module through the production CodeModule with the block hook.
-template <class Bits, class IO>
+template <class Bits, class IO, class HookT>
 arixv_status CodeModuleStructural(ModelState& model, Bits& bits, IO& io,
-                                  size_t word_count, Hook<Bits>& hook) {
+                                  size_t word_count, HookT& hook) {
   hook.roles.assign(word_count - 5, 0);
   return CodeModule(model, bits, io, word_count, hook);
 }
+
+#if defined(ARIXV_ENCODER) && (ARIXV_ENCODER != 0)
+// Minimal hook for literal-only passes (CostPass, ModuleIdRoles): records
+// instruction frames, ID roles and optional per-instruction costs without
+// instantiating copy-restoration or train-through code.
+struct RecordHook {
+  static constexpr bool kActive = true;
+  static constexpr bool kRecordRoles = true;
+  std::vector<Frame> frames;
+  std::vector<uint8_t> roles;
+  const int64_t* cost_total = nullptr;
+  int64_t cost_last = 0;
+  std::vector<int64_t> costs;
+
+  void Role(size_t body_word, uint8_t role) { roles[body_word] = role; }
+  void Begin(bool) {
+    if (cost_total) cost_last = *cost_total;
+  }
+  template <class Bits, class IO>
+  int BeforeInstruction(ModelState&, Bits&, IO&, size_t, size_t&,
+                        InstructionCarry&) {
+    return 0;
+  }
+  void AfterInstruction(size_t start, size_t end) {
+    frames.push_back({static_cast<uint32_t>(start),
+                      static_cast<uint32_t>(end - start)});
+    if (cost_total) {
+      costs.push_back(*cost_total - cost_last);
+      cost_last = *cost_total;
+    }
+  }
+};
+#endif
 
 }  // namespace pack_codec
 }  // namespace
@@ -834,7 +867,7 @@ bool ModuleIdRoles(const uint8_t* data, size_t size,
   model->tracker.Reserve(size / 4);
   TrainBits bits;
   EncodeIO io(data, size);
-  Hook<TrainBits> hook;  // no signalling: every instruction literal
+  RecordHook hook;
   if (CodeModuleStructural(*model, bits, io, size / 4, hook) !=
       ARIXV_STATUS_OK) {
     return false;
@@ -1027,8 +1060,7 @@ bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
   model->tracker.Reserve(m.size / 4);
   CostBits bits;
   EncodeIO io(m.data, m.size);
-  Hook<CostBits> hook;
-  hook.signal = false;
+  RecordHook hook;
   hook.cost_total = &bits.total;
   if (CodeModuleStructural(*model, bits, io, m.size / 4, hook) !=
       ARIXV_STATUS_OK) {
@@ -1047,7 +1079,8 @@ bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
 // its estimated signalling and ID-restoration cost.
 class Planner {
  public:
-  explicit Planner(std::vector<PlanMod>& mods) : mods_(mods) {}
+  explicit Planner(std::vector<PlanMod>& mods)
+      : mods_(mods), maps_(mods.size()) {}
 
   void AddToIndex(uint32_t ui) {
     const PlanMod& m = mods_[ui];
@@ -1061,7 +1094,6 @@ class Planner {
   void Parse(uint32_t k, std::vector<Copy>* out) {
     const PlanMod& T = mods_[k];
     const size_t n = T.tok.size();
-    maps_.assign(k, {});
     deltas_.assign(k, 0);
     size_t pos = 0;
     int prev_copy = 0;
@@ -1111,7 +1143,7 @@ class Planner {
       if (any && best_net > 0) {
         md_.start[prev_copy].Code(true);
         if (rep_possible_) md_.rep.Code(best.is_rep);
-        Commit(T, pos, best.m, best.p, best_len);
+        Commit(T, pos, k, best.m, best.p, best_len);
         out->push_back({static_cast<uint32_t>(pos), mods_[best.m].member,
                         best.p, best_len});
         pos += best_len;
@@ -1139,9 +1171,14 @@ class Planner {
                    uint32_t* out_len) {
     const PlanMod& B = mods_[m];
     const size_t limit = std::min(T.tok.size() - pos, B.tok.size() - p);
-    const auto& mp = maps_[m];
+    IdTable& mp = maps_[m];
+    const uint32_t m_stamp = k + 1;
     uint32_t delta = deltas_[m];
-    overlay_.clear();
+    if (++overlay_stamp_ == 0) {
+      overlay_ = IdTable{};
+      overlay_stamp_ = 1;
+    }
+    const uint32_t ov_stamp = overlay_stamp_;
     CostQ16 sig = flag1;
     uint32_t min_len;
     if (is_rep) {
@@ -1165,18 +1202,12 @@ class Planner {
         const uint8_t role = mk[wi];
         if (!role) continue;
         const uint32_t b = bw[wi], t = tw[wi];
-        bool has = false;
         uint32_t cur = 0;
-        const auto ov = overlay_.find(b);
-        if (ov != overlay_.end()) {
-          has = true;
-          cur = ov->second;
-        } else {
-          const auto it = mp.find(b);
-          if (it != mp.end()) {
-            has = true;
-            cur = it->second;
-          }
+        size_t ov_at = 0;
+        bool has = overlay_.Find(b, ov_stamp, &cur, &ov_at);
+        if (!has) {
+          size_t mp_at = 0;
+          has = mp.Find(b, m_stamp, &cur, &mp_at);
         }
         if (has && cur == t) {
           idb += md_.map_hit[role].Cost(true);
@@ -1186,7 +1217,7 @@ class Planner {
           idb += md_.delta_hit[role][has ? 1 : 0].Cost(hit2);
           if (!hit2) idb += T.log2_bound;
         }
-        overlay_[b] = t;
+        overlay_.Set(ov_at, b, ov_stamp, t);
         delta = t - b;
       }
       const uint32_t len = static_cast<uint32_t>(j + 1);
@@ -1204,10 +1235,11 @@ class Planner {
     return best;
   }
 
-  void Commit(const PlanMod& T, size_t pos, uint32_t m, uint32_t p,
+  void Commit(const PlanMod& T, size_t pos, uint32_t k, uint32_t m, uint32_t p,
               uint32_t len) {
     const PlanMod& B = mods_[m];
-    auto& mp = maps_[m];
+    IdTable& mp = maps_[m];
+    const uint32_t m_stamp = k + 1;
     for (uint32_t j = 0; j < len; ++j) {
       const Frame& f = B.frames[p + j];
       const uint32_t* bw = B.Inst(p + j);
@@ -1217,14 +1249,15 @@ class Planner {
         const uint8_t role = mk[wi];
         if (!role) continue;
         const uint32_t b = bw[wi], t = tw[wi];
-        const auto it = mp.find(b);
-        const bool has = it != mp.end();
-        const bool map_hit = has && it->second == t;
+        uint32_t cur = 0;
+        size_t at = 0;
+        const bool has = mp.Find(b, m_stamp, &cur, &at);
+        const bool map_hit = has && cur == t;
         if (has) md_.map_hit[role].Code(map_hit);
         if (!map_hit) {
           md_.delta_hit[role][has ? 1 : 0].Code(b + deltas_[m] == t);
         }
-        mp[b] = t;
+        mp.Set(at, b, m_stamp, t);
         deltas_[m] = t - b;
       }
     }
@@ -1235,9 +1268,10 @@ class Planner {
   bool rep_possible_ = false;
   std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>>
       index_;
-  std::vector<std::unordered_map<uint32_t, uint32_t>> maps_;
+  std::vector<IdTable> maps_;
   std::vector<uint32_t> deltas_;
-  std::unordered_map<uint32_t, uint32_t> overlay_;
+  IdTable overlay_;
+  uint32_t overlay_stamp_ = 0;
 };
 
 }  // namespace pack_codec
@@ -1264,12 +1298,12 @@ void PlanBlock(const ModuleView* modules, size_t count,
   };
   // Unique members in global order (shared first; exact duplicates are
   // coded as such). Shared members are copy sources only.
-  std::vector<PlanMod> mods;
-  std::unordered_map<uint64_t, std::vector<size_t>> by_hash;
-  std::vector<ModuleView> all(ns + count);
+  const size_t total = ns + count;
+  std::vector<ModuleView> all(total);
   for (size_t j = 0; j < ns; ++j) all[j] = {shared[j].bytes, shared[j].size};
   for (size_t k = 0; k < count; ++k) all[ns + k] = modules[k];
-  for (size_t k = 0; k < ns + count; ++k) {
+  std::vector<std::pair<uint64_t, size_t>> hashed(total);
+  for (size_t k = 0; k < total; ++k) {
     const ModuleView& m = all[k];
     uint64_t h = Mix64(m.size);
     for (size_t i = 0; i + 8 <= m.size; i += 8) {
@@ -1278,17 +1312,31 @@ void PlanBlock(const ModuleView* modules, size_t count,
       h = Mix64(h ^ w);
     }
     for (size_t i = m.size & ~size_t{7}; i < m.size; ++i) h = Mix64(h ^ m.data[i]);
-    auto& bucket = by_hash[h];
-    bool dup = false;
-    for (size_t j : bucket) {
-      if (all[j].size == m.size &&
-          (m.size == 0 || std::memcmp(all[j].data, m.data, m.size) == 0)) {
-        dup = true;
-        break;
+    hashed[k] = {h, k};
+  }
+  std::sort(hashed.begin(), hashed.end());
+  std::vector<uint8_t> is_dup(total, 0);
+  for (size_t run = 0; run < total;) {
+    size_t end = run + 1;
+    while (end < total && hashed[end].first == hashed[run].first) ++end;
+    for (size_t a = run + 1; a < end; ++a) {
+      const size_t k = hashed[a].second;
+      for (size_t b = run; b < a; ++b) {
+        const size_t j = hashed[b].second;
+        if (!is_dup[j] && all[j].size == all[k].size &&
+            (all[k].size == 0 ||
+             std::memcmp(all[j].data, all[k].data, all[k].size) == 0)) {
+          is_dup[k] = 1;
+          break;
+        }
       }
     }
-    if (dup) continue;
-    bucket.push_back(k);
+    run = end;
+  }
+  std::vector<PlanMod> mods;
+  for (size_t k = 0; k < total; ++k) {
+    if (is_dup[k]) continue;
+    const ModuleView& m = all[k];
     PlanMod pm;
     pm.member = static_cast<uint32_t>(k);
     if (k < ns) {
