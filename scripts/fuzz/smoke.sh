@@ -78,7 +78,8 @@ for ((i = 0; i + 1 < ${#seed_files[@]} && group < 200; i += 3, group++)); do
   cat "${members[@]}" >"$OUT/pack-rt/seeds/group$group"
   # shellcheck disable=SC2059
   printf "$(printf '\\%03o' $((group % 256)))" >>"$OUT/pack-rt/seeds/group$group"
-  for opts in "--parallelism 1" "--parallelism 4" "--parallelism 8 --fast-decode"; do
+  for opts in "--parallelism 1" "--parallelism 4" "--parallelism 8 --fast-decode" \
+    "--parallelism 1 --bulk-only" "--parallelism 4 --bulk-only"; do
     # shellcheck disable=SC2086
     "$BUILD/arixv" pack $opts "$OUT/pack-dec/seeds/group$group-${opts// /_}.arxp" \
       "${members[@]}" >/dev/null 2>&1 || true

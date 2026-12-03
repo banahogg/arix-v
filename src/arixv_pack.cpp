@@ -31,6 +31,7 @@
 #include "arixv/arixv.h"
 #include "container.h"
 #include "pack.h"
+#include "pack_bulk.h"
 #include "platform.h"
 
 namespace arixv {
@@ -85,6 +86,20 @@ uint64_t MemberBytes(uint64_t size) {
   return sizeof(MemberDesc) + Pad8(size) + Pad8(w) + Pad8(4 * (w + 1));
 }
 
+// Version 2 (bulk) slice entry: a descriptor, the module bytes (padded) and
+// its ID positions (at most one per body word), from the normative scan.
+struct BulkDesc {
+  uint32_t indexed;
+  uint32_t nids;
+  uint64_t size;
+  uint32_t max_id;
+  uint32_t reserved;
+};
+static_assert(sizeof(BulkDesc) == 24, "8-aligned bulk slice descriptor");
+uint64_t BulkMemberBytes(uint64_t size) {
+  return sizeof(BulkDesc) + Pad8(size) + Pad8(4 * (size / 4));
+}
+
 struct Record {
   uint64_t magic;
   uint64_t checksum;
@@ -111,6 +126,7 @@ struct Header {
   size_t header_len = 0;
   uint64_t checksum = 0;
   uint8_t codec = 0;
+  uint8_t version = 0;
   std::vector<ModMeta> mods;      // per module
   std::vector<BlockMeta> blocks;  // per block (s1 + s2)
   std::vector<uint32_t> members;  // block-major, coding order
@@ -149,15 +165,19 @@ arixv_status Parse(const void* in_v, size_t n, Header* h) {
     return ARIXV_STATUS_BAD_CONTAINER;
   }
   if (n < 5) return ARIXV_STATUS_TRUNCATED;
-  if (in[4] != kVersion) return ARIXV_STATUS_UNSUPPORTED_FORMAT;
+  if (in[4] != kVersion && in[4] != kVersionBulk) {
+    return ARIXV_STATUS_UNSUPPORTED_FORMAT;
+  }
   if (n < 8) return ARIXV_STATUS_TRUNCATED;
   const uint8_t pack_flags = in[5];
   const uint8_t codec = in[6];
+  const uint8_t codec_mask = in[4] == kVersionBulk ? 0 : kCodecMask;
   if ((pack_flags & ~kPackImplicitOrder) != 0 ||
-      (codec & ~kCodecMask) != 0 || in[7] != 0) {
+      (codec & ~codec_mask) != 0 || in[7] != 0) {
     return ARIXV_STATUS_BAD_CONTAINER;
   }
   h->codec = codec;
+  h->version = in[4];
   const bool implicit = (pack_flags & kPackImplicitOrder) != 0;
   size_t pos = 8;
   uint64_t m = 0, s1 = 0, s2 = 0;
@@ -253,7 +273,9 @@ arixv_status Parse(const void* in_v, size_t n, Header* h) {
     blk.slice_off = so;
     uint64_t slice = 0;
     for (uint32_t j = 0; j < blk.count; ++j) {
-      slice += MemberBytes(h->mods[h->members[blk.first + j]].size);
+      const uint64_t size = h->mods[h->members[blk.first + j]].size;
+      slice += h->version == kVersionBulk ? BulkMemberBytes(size)
+                                          : MemberBytes(size);
     }
     h->stage1_modules += blk.count;
     so += Align64(slice);
@@ -268,6 +290,17 @@ uint8_t* AlignedBase(void* scratch) {
 }
 const uint8_t* AlignedBase(const void* scratch) {
   return AlignedBase(const_cast<void*>(scratch));
+}
+
+// Every stage-1 record must be published for this pack.
+bool Stage1Published(const Header& h, const uint8_t* base) {
+  for (uint32_t i = 0; i < h.s1; ++i) {
+    const Record r = Load<Record>(base + kRecordStride * i);
+    if (r.magic != kRecordMagic || r.checksum != h.checksum || r.index != i) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Input struct versioning, as arixv_decode_options: a v1 prefix at least,
@@ -435,14 +468,8 @@ arixv_status Stage1(const uint8_t* in, const Header& h, uint32_t block_index,
 arixv_status Stage2(const uint8_t* in, const Header& h, uint32_t block_index,
                     const arixv_pack_outputs* outputs, const void* scratch) {
   const uint32_t b = h.s1 + block_index;
-  // Every stage-1 record must be published for this pack.
   const uint8_t* base = h.s1 ? AlignedBase(scratch) : nullptr;
-  for (uint32_t i = 0; i < h.s1; ++i) {
-    const Record r = Load<Record>(base + kRecordStride * i);
-    if (r.magic != kRecordMagic || r.checksum != h.checksum || r.index != i) {
-      return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
-    }
-  }
+  if (!Stage1Published(h, base)) return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
   std::vector<DecodedMember> mods;
   if (h.blocks[b].stored) {
     const arixv_status st = DecodeOne(in, h, b, nullptr, 0, &mods);
@@ -486,6 +513,141 @@ arixv_status Stage2(const uint8_t* in, const Header& h, uint32_t block_index,
   return ARIXV_STATUS_OK;
 }
 
+// ---- Version 2: bulk blocks decode straight into the outputs ---------------
+
+// Decodes block b into its members' outputs; `own` and `scans` then describe
+// those members (in coding order) for later copies and for publication.
+arixv_status BulkDecodeOne(const uint8_t* in, const Header& h, uint32_t b,
+                           const arixv_pack_outputs* out,
+                           const bulk::Member* shared, size_t ns,
+                           std::vector<bulk::Member>* own,
+                           std::vector<bulk::OwnScan>* scans) {
+  const BlockMeta& blk = h.blocks[b];
+  std::vector<uint8_t*> outs(blk.count);
+  std::vector<uint64_t> sizes(blk.count);
+  for (uint32_t j = 0; j < blk.count; ++j) {
+    const uint32_t mod = h.members[blk.first + j];
+    outs[j] = static_cast<uint8_t*>(out->outs[mod]);
+    sizes[j] = h.mods[mod].size;
+  }
+  if (!blk.stored) {
+    return bulk::DecodeBlock(in + blk.payload_off,
+                             static_cast<size_t>(blk.payload_len), sizes.data(),
+                             outs.data(), blk.count, shared, ns, own, scans);
+  }
+  own->assign(blk.count, bulk::Member{});
+  scans->assign(blk.count, bulk::OwnScan{});
+  const uint8_t* p = in + blk.payload_off;
+  for (uint32_t j = 0; j < blk.count; ++j) {
+    const size_t n = static_cast<size_t>(sizes[j]);
+    if (n) std::memcpy(outs[j], p, n);
+    (*own)[j].bytes = outs[j];
+    (*own)[j].size = n;
+    p += n;
+  }
+  return ARIXV_STATUS_OK;
+}
+
+arixv_status BulkStage1(const uint8_t* in, const Header& h,
+                        uint32_t block_index,
+                        const arixv_pack_outputs* outputs, void* scratch) {
+  uint8_t* base = AlignedBase(scratch);
+  uint8_t* rec = base + kRecordStride * block_index;
+  std::memset(rec, 0, sizeof(Record));  // cleared before any slice write
+  std::vector<bulk::Member> own;
+  std::vector<bulk::OwnScan> scans;
+  const arixv_status st =
+      BulkDecodeOne(in, h, block_index, outputs, nullptr, 0, &own, &scans);
+  if (st != ARIXV_STATUS_OK) return st;
+  // Slice: each member's bytes and complete ID scan, in coding order.
+  const BlockMeta& blk = h.blocks[block_index];
+  uint8_t* p = base + blk.slice_off;
+  for (uint32_t j = 0; j < blk.count; ++j) {
+    bulk::Member& m = own[j];
+    bulk::EnsureScanned(&m, &scans[j]);
+    const uint64_t size = m.size;
+    const BulkDesc d{m.indexed ? 1u : 0u, m.indexed ? m.nids : 0u, size,
+                     m.max_id, 0};
+    uint8_t* bytes = p + sizeof(BulkDesc);
+    if (size) std::memcpy(bytes, m.bytes, static_cast<size_t>(size));
+    if (m.indexed && m.nids) {
+      std::memcpy(bytes + Pad8(size), m.ids, size_t{m.nids} * 4);
+    }
+    std::memcpy(p, &d, sizeof d);
+    p += BulkMemberBytes(size);
+  }
+  const Record r{kRecordMagic, h.checksum, block_index, 0};
+  std::memcpy(rec, &r, sizeof r);  // published last
+  return ARIXV_STATUS_OK;
+}
+
+arixv_status BulkStage2(const uint8_t* in, const Header& h,
+                        uint32_t block_index,
+                        const arixv_pack_outputs* outputs,
+                        const void* scratch) {
+  const uint32_t b = h.s1 + block_index;
+  const uint8_t* base = h.s1 ? AlignedBase(scratch) : nullptr;
+  if (!Stage1Published(h, base)) return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
+  std::vector<bulk::Member> view(static_cast<size_t>(h.stage1_modules));
+  size_t vi = 0;
+  for (uint32_t i = 0; i < h.s1; ++i) {
+    const BlockMeta& blk = h.blocks[i];
+    const uint8_t* p = base + blk.slice_off;
+    for (uint32_t j = 0; j < blk.count; ++j, ++vi) {
+      const uint64_t size = h.mods[h.members[blk.first + j]].size;
+      const BulkDesc d = Load<BulkDesc>(p);
+      if (d.size != size) return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
+      if (d.indexed && (size < 20 || size % 4 != 0 ||
+                        d.nids > (size - 20) / 4 ||
+                        d.max_id >= bulk::kMaxMapId)) {
+        return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
+      }
+      bulk::Member& m = view[vi];
+      m.bytes = p + sizeof(BulkDesc);
+      m.size = size;
+      m.scanned = true;
+      m.indexed = d.indexed != 0;
+      if (m.indexed) {
+        m.ids = reinterpret_cast<const uint32_t*>(m.bytes + Pad8(size));
+        m.nids = d.nids;
+        m.max_id = d.max_id;
+      }
+      p += BulkMemberBytes(size);
+    }
+  }
+  std::vector<bulk::Member> own;
+  std::vector<bulk::OwnScan> scans;
+  return BulkDecodeOne(in, h, b, outputs, view.data(), view.size(), &own,
+                       &scans);
+}
+
+// Single-thread bulk decode: stage-1 members are read from their outputs.
+arixv_status BulkDecodeAll(const uint8_t* in, const Header& h,
+                           const arixv_pack_outputs* outputs) {
+  std::vector<std::vector<bulk::Member>> s1own(h.s1);
+  std::vector<std::vector<bulk::OwnScan>> s1scans(h.s1);
+  std::vector<bulk::Member> shared;
+  shared.reserve(static_cast<size_t>(h.stage1_modules));
+  for (uint32_t b = 0; b < h.s1; ++b) {
+    const arixv_status st = BulkDecodeOne(in, h, b, outputs, nullptr, 0,
+                                          &s1own[b], &s1scans[b]);
+    if (st != ARIXV_STATUS_OK) return st;
+    for (size_t j = 0; j < s1own[b].size(); ++j) {
+      bulk::EnsureScanned(&s1own[b][j], &s1scans[b][j]);
+      shared.push_back(s1own[b][j]);
+    }
+  }
+  std::vector<bulk::Member> own;
+  std::vector<bulk::OwnScan> scans;
+  for (uint32_t j = 0; j < h.s2; ++j) {
+    const arixv_status st = BulkDecodeOne(in, h, h.s1 + j, outputs,
+                                          shared.data(), shared.size(), &own,
+                                          &scans);
+    if (st != ARIXV_STATUS_OK) return st;
+  }
+  return ARIXV_STATUS_OK;
+}
+
 ARIXV_NOINLINE arixv_status InspectImpl(const void* in, size_t in_size,
                                         arixv_pack_info* info) {
   if (!in || !info || info->struct_size < ARIXV_PACK_INFO_V1_SIZE ||
@@ -497,7 +659,8 @@ ARIXV_NOINLINE arixv_status InspectImpl(const void* in, size_t in_size,
   if (st != ARIXV_STATUS_OK) return st;
   const uint32_t caller_size = info->struct_size;
   info->magic = kInfoMagic;
-  info->flags = (h.codec & kCodecFastDecode) ? ARIXV_PACK_INFO_FAST_DECODE : 0;
+  info->flags = ((h.codec & kCodecFastDecode) ? ARIXV_PACK_INFO_FAST_DECODE : 0) |
+                (h.version == kVersionBulk ? ARIXV_PACK_INFO_BULK : 0);
   info->module_count = h.m;
   info->stage1_block_count = h.s1;
   info->stage2_block_count = h.s2;
@@ -563,6 +726,10 @@ ARIXV_NOINLINE arixv_status Stage1Impl(const void* in, size_t in_size,
   st = CheckBlocks(h, block_index, block_index + 1, outputs, scratch,
                    scratch_size, true);
   if (st != ARIXV_STATUS_OK) return st;
+  if (h.version == kVersionBulk) {
+    return BulkStage1(static_cast<const uint8_t*>(in), h, block_index,
+                      outputs, scratch);
+  }
   return Stage1(static_cast<const uint8_t*>(in), h, block_index, outputs,
                 scratch);
 }
@@ -582,6 +749,10 @@ ARIXV_NOINLINE arixv_status Stage2Impl(const void* in, size_t in_size,
   const uint32_t b = h.s1 + block_index;
   st = CheckBlocks(h, b, b + 1, outputs, scratch, scratch_size, true);
   if (st != ARIXV_STATUS_OK) return st;
+  if (h.version == kVersionBulk) {
+    return BulkStage2(static_cast<const uint8_t*>(in), h, block_index,
+                      outputs, scratch);
+  }
   return Stage2(static_cast<const uint8_t*>(in), h, block_index, outputs,
                 scratch);
 }
@@ -599,6 +770,7 @@ ARIXV_NOINLINE arixv_status DecodeImpl(const void* in, size_t in_size,
   st = CheckBlocks(h, 0, h.s1 + h.s2, outputs, nullptr, 0, false);
   if (st != ARIXV_STATUS_OK) return st;
   const uint8_t* p = static_cast<const uint8_t*>(in);
+  if (h.version == kVersionBulk) return BulkDecodeAll(p, h, outputs);
   std::vector<DecodedMember> stage1;
   stage1.reserve(static_cast<size_t>(h.stage1_modules));
   std::vector<SharedMember> view;

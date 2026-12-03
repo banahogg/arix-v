@@ -220,7 +220,7 @@ void TestPackSurface() {
   CHECK(arixv_pack_inspect(kMinimalArx2, sizeof(kMinimalArx2), &info) ==
         ARIXV_STATUS_BAD_CONTAINER);
   CHECK(arixv_pack_inspect(nullptr, 0, &info) == ARIXV_STATUS_INVALID_ARGUMENT);
-  const uint8_t future[] = {'A', 'R', 'X', 'P', 2};
+  const uint8_t future[] = {'A', 'R', 'X', 'P', 3};  // v1 and v2 are known
   CHECK(arixv_pack_inspect(future, sizeof(future), &info) ==
         ARIXV_STATUS_UNSUPPORTED_FORMAT);
   CHECK(arixv_pack_reset_scratch(future, sizeof(future), nullptr, 0) ==
@@ -258,6 +258,34 @@ void TestPackSurface() {
   size_t q = 0;
   CHECK(arixv_decode(pack.data(), pack.size(), nullptr, &q, nullptr) ==
         ARIXV_STATUS_UNSUPPORTED_FORMAT);
+  // Version selection: NULL and zeroed options pick the smaller of v1 and v2
+  // (never larger than forced v1); V1 forces the frozen v1; V1 together with
+  // a v2 request is rejected by both encode and the bound.
+  {
+    arixv_pack_encode_options zero = {};
+    zero.struct_size = sizeof(zero);
+    arixv_pack_encode_options v1 = zero, v2 = zero, bad = zero;
+    v1.flags = ARIXV_PACK_ENCODE_V1;
+    v2.flags = ARIXV_PACK_ENCODE_BULK_ONLY;
+    bad.flags = ARIXV_PACK_ENCODE_V1 | ARIXV_PACK_ENCODE_BULK;
+    auto enc = [&](const arixv_pack_encode_options* o,
+                   std::vector<uint8_t>* out) {
+      size_t cap = arixv_pack_encode_bound(sizes, 4, o);
+      out->assign(cap, 0);
+      const arixv_status st =
+          arixv_pack_encode(mods, sizes, 4, out->data(), &cap, o);
+      out->resize(st == ARIXV_STATUS_OK ? cap : 0);
+      return st;
+    };
+    std::vector<uint8_t> d0, d1, e1, e2;
+    CHECK(enc(&zero, &d0) == ARIXV_STATUS_OK && d0 == pack);
+    CHECK(enc(&v1, &e1) == ARIXV_STATUS_OK && e1[4] == 1);
+    CHECK(enc(&v2, &e2) == ARIXV_STATUS_OK && e2[4] == 2);
+    CHECK(d0 == (e2.size() <= e1.size() ? e2 : e1));
+    CHECK(d0.size() <= e1.size());
+    CHECK(arixv_pack_encode_bound(sizes, 4, &bad) == 0);
+    CHECK(enc(&bad, &d1) == ARIXV_STATUS_INVALID_ARGUMENT);
+  }
 #endif
 }
 #endif  // ARIXV_HAS_PACK_

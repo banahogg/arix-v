@@ -541,6 +541,9 @@ The schedule is "reset, issue stage 1, then stage 2, each in index order".
 
 #if ARIXV_HAS_ENCODER_
 enum { ARIXV_PACK_ENCODE_FAST_DECODE = 1u << 0 };
+/* Design-time sketch. Shipped 1.1 also has BULK, BULK_ONLY and V1: by default
+ * the encoder emits the smaller of v1 and the provisional v2, and V1 forces the
+ * locked v1 (see docs/format-arxp.md §6.8). */
 
 typedef struct arixv_pack_encode_options {
   uint32_t struct_size;         /* caller sets (v1: 24) */

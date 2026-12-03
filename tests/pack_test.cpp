@@ -26,6 +26,7 @@
 #include "arixv/arixv.h"
 #include "model.h"
 #include "pack.h"
+#include "pack_bulk.h"
 #include "test_util.h"
 
 namespace pk = arixv::pack;
@@ -72,15 +73,17 @@ void AppendString(const std::string& text, std::vector<uint32_t>& out) {
 
 // A small but structurally varied shader-like module: capabilities, ext-inst
 // import, memory model, entry point, decorations, types, variables, and a
-// function with a block.
-Bytes ShaderLike(uint32_t seed) {
+// function with a block. Unless `framed`, OpEntryPoint declares one word
+// too many (kept for the committed v1 vectors), so only the model's lenient
+// framing accepts it.
+Bytes ShaderLike(uint32_t seed, bool framed = false) {
   std::vector<uint32_t> b;
   b.insert(b.end(), {Op(17, 2), 1});  // OpCapability Shader
   b.push_back(Op(11, 6));             // OpExtInstImport %1 "GLSL.std.450"
   b.push_back(1);
   AppendString("GLSL.std.450", b);
   b.insert(b.end(), {Op(14, 3), 0, 1});  // OpMemoryModel Logical GLSL450
-  b.push_back(Op(15, 4 + 2));            // OpEntryPoint Fragment %5 "main"
+  b.push_back(Op(15, framed ? 5 : 6));   // OpEntryPoint Fragment %5 "main"
   b.push_back(4);
   b.push_back(5);
   AppendString("main", b);
@@ -219,6 +222,13 @@ Bytes MustEncode(const std::vector<const Bytes*>& ms,
     if (p.codec_flags & pk::kCodecFastDecode) {
       o.flags = ARIXV_PACK_ENCODE_FAST_DECODE;
     }
+    // The public default is auto, so v1 must be requested explicitly (both
+    // spellings of auto are exercised: no flag and BULK).
+    if (p.bulk == pk::kBulkOff) o.flags |= ARIXV_PACK_ENCODE_V1;
+    if (p.bulk == pk::kBulkAuto) {
+      if (ms.size() & 1) o.flags |= ARIXV_PACK_ENCODE_BULK;
+    }
+    if (p.bulk == pk::kBulkOnly) o.flags |= ARIXV_PACK_ENCODE_BULK_ONLY;
     const uint32_t n = static_cast<uint32_t>(ms.size());
     size_t cap = arixv_pack_encode_bound(sizes.data(), n, &o);
     CHECK(cap >= out.size());
@@ -235,6 +245,12 @@ pk::EncodeParams Par(uint32_t parallelism, uint32_t budget = 0) {
   pk::EncodeParams p;
   p.parallelism = parallelism;
   p.latency_budget_pct = budget;
+  return p;
+}
+
+pk::EncodeParams Bulk(uint32_t parallelism, uint32_t budget = 0) {
+  pk::EncodeParams p = Par(parallelism, budget);
+  p.bulk = pk::kBulkOnly;
   return p;
 }
 
@@ -390,7 +406,9 @@ void TestLayouts(const std::vector<Bytes>& fx, Bytes* two_stage_out) {
 void TestInspection(const Bytes& pk_bytes) {
   const Bytes& p = pk_bytes;
   arixv_pack_info info = Inspect(p);
-  CHECK(info.magic == 0x50585241u && info.flags == 0);
+  CHECK(info.magic == 0x50585241u &&
+        (info.flags == 0 || info.flags == ARIXV_PACK_INFO_BULK));
+  CHECK((info.flags == ARIXV_PACK_INFO_BULK) == (p[4] == pk::kVersionBulk));
   // Versioned struct: v1 size, larger with a zero-filled tail, too small or
   // too large rejected and left untouched.
   struct Big {
@@ -791,7 +809,7 @@ void TestConformance(const std::vector<Bytes>& fx) {
       CHECK(enc(&o) == ARIXV_STATUS_INVALID_ARGUMENT);
       CHECK(arixv_pack_encode_bound(sizes.data(), n, &o) == 0);
     }
-    o = {sizeof o, 2, 4, 0, 0};
+    o = {sizeof o, 16, 4, 0, 0};  // unknown flag
     CHECK(enc(&o) == ARIXV_STATUS_INVALID_ARGUMENT);
     o = {ARIXV_PACK_ENCODE_OPTIONS_V1_SIZE - 1, 0, 4, 0, 0};
     CHECK(enc(&o) == ARIXV_STATUS_INVALID_ARGUMENT);
@@ -883,6 +901,7 @@ void Fuzz(const std::vector<Bytes>& fx, int iters) {
     if (Rand() % 4 == 0) p.codec_flags &= static_cast<uint8_t>(~pk::kCodecWarm);
     if (Rand() % 4 == 0) p.codec_flags |= pk::kCodecFastDecode;
     p.reverse_coding_order = Rand() % 4 == 0;
+    p.bulk = static_cast<uint8_t>(Rand() % 3);  // off, auto, only
     Bytes pack = MustEncode(ptrs, p);
     MustRoundTrip(ptrs, pack);
     const int muts = 1 + static_cast<int>(Rand() % 4);
@@ -895,6 +914,536 @@ void Fuzz(const std::vector<Bytes>& fx, int iters) {
     }
     DecodeAnything(pack, size_t{1} << 22);
   }
+}
+
+// ---- ARXP v2 (bulk) --------------------------------------------------------
+namespace bk = arixv::pack::bulk;
+constexpr uint32_t kNone = 0xffffffffu;
+
+// The ID scan's fixed-word-count fast path lists exactly the positions of
+// the operand walk.
+void TestScanEquivalence(const std::vector<Bytes>& mods) {
+  for (const Bytes& m : mods) {
+    std::vector<uint32_t> a, b;
+    uint32_t ma = 0, mb = 0;
+    const bool oa = bk::ScanIds(m.data(), m.size(), &a, &ma);
+    const bool ob = bk::ScanIdsImpl(m.data(), m.size(), &b, &mb, nullptr, false);
+    CHECK(oa == ob && a == b && ma == mb);
+    CHECK(std::is_sorted(a.begin(), a.end()));
+    CHECK(std::adjacent_find(a.begin(), a.end()) == a.end());
+  }
+}
+
+// Single-call and two-stage decode must agree on success and output.
+void DecodeAgree(const Bytes& t) {
+  arixv_pack_info ti = {};
+  ti.struct_size = sizeof ti;
+  if (arixv_pack_inspect(t.data(), t.size(), &ti) != ARIXV_STATUS_OK) return;
+  if (ti.total_output_size > (1u << 22)) return;
+  Bufs a = MakeBufs(t), b = MakeBufs(t);
+  const arixv_status sa = arixv_pack_decode(t.data(), t.size(), &a.view, nullptr);
+  Bytes sc(static_cast<size_t>(ti.scratch_size) + 7);
+  void* sp = ti.scratch_size ? sc.data() + 7 : nullptr;
+  const size_t ss = static_cast<size_t>(ti.scratch_size);
+  arixv_status sb = arixv_pack_reset_scratch(t.data(), t.size(), sp, ss);
+  for (uint32_t i = 0; sb == ARIXV_STATUS_OK && i < ti.stage1_block_count; ++i) {
+    sb = Stage1(t, i, &b.view, sp, ss);
+  }
+  for (uint32_t j = 0; sb == ARIXV_STATUS_OK && j < ti.stage2_block_count; ++j) {
+    sb = Stage2(t, j, &b.view, sp, ss);
+  }
+  CHECK(sb != ARIXV_STATUS_DEPENDENCY_INCOMPLETE);
+  CHECK((sa == ARIXV_STATUS_OK) == (sb == ARIXV_STATUS_OK));
+  if (sa == ARIXV_STATUS_OK) CHECK(a.data == b.data);
+}
+
+// Hand-built single-block v2 packs, to reach each payload check directly.
+struct Crafter {
+  std::vector<Bytes> mods;  // only sizes matter to the container
+  std::vector<uint8_t> cmd;
+  arixv::RangeEncoder rc{cmd};
+  bk::Models md;
+  Bytes streams;
+  Bytes Finish(int extra_tail = 0) {
+    rc.Flush();
+    Bytes payload;
+    uint64_t v = cmd.size();
+    while (v >= 0x80) {
+      payload.push_back(static_cast<uint8_t>(v | 0x80));
+      v >>= 7;
+    }
+    payload.push_back(static_cast<uint8_t>(v));
+    payload.insert(payload.end(), cmd.begin(), cmd.end());
+    payload.insert(payload.end(), streams.begin(), streams.end());
+    for (int i = 0; i < extra_tail; ++i) payload.push_back(0);
+    std::vector<pk::ModuleView> views;
+    std::vector<uint32_t> all;
+    for (uint32_t k = 0; k < mods.size(); ++k) {
+      views.push_back({mods[k].data(), mods[k].size()});
+      all.push_back(k);
+    }
+    Bytes out;
+    pk::WriteContainer(pk::kVersionBulk, 0, views.data(), views.size(), {all},
+                       0, {payload}, {0}, &out);
+    return out;
+  }
+};
+
+Bytes Arx2Encode(const Bytes& m) {
+  size_t n = arixv_encode_bound(m.size(), nullptr);
+  Bytes out(n);
+  CHECK(arixv_encode(m.data(), m.size(), out.data(), &n, nullptr) ==
+        ARIXV_STATUS_OK);
+  out.resize(n);
+  return out;
+}
+
+arixv_status DecodeStatus(const Bytes& pack) {
+  Bufs b = MakeBufs(pack);
+  const arixv_status st =
+      arixv_pack_decode(pack.data(), pack.size(), &b.view, nullptr);
+  DecodeAgree(pack);
+  return st;
+}
+
+void TestBulkMalformed(const std::vector<Bytes>& fx) {
+  // A small framed SPIR-V module (ShaderLike is deliberately loose).
+  Bytes a;
+  for (const Bytes& m : fx) {
+    std::vector<uint32_t> ids;
+    uint32_t mx = 0;
+    if (m.size() >= 200 && bk::ScanIds(m.data(), m.size(), &ids, &mx) &&
+        mx >= 8 && (a.empty() || m.size() < a.size())) {
+      a = m;
+    }
+  }
+  CHECK(!a.empty());
+  const uint32_t w = static_cast<uint32_t>(a.size() / 4 - 5);
+  const Bytes a2 = Arx2Encode(a);
+  // Member 0: ARX2 stream of `a`; member 1: delta from member 0, with the
+  // copy-span fields given (`len`, `src_delta`, `patch_off`).
+  struct Delta {
+    uint32_t nb = 1, dist = 1, len = 0, src_delta = 0, patch_off = kNone;
+    bool remap = false;
+    uint32_t run_skip = 0, run_count = 1;
+    bool literal = false;
+  };
+  auto craft = [&](const Delta& d, const Bytes& m0, int extra_tail = 0,
+                   uint32_t m1_size = 0) {
+    Crafter c;
+    c.mods = {m0, Bytes(m1_size ? m1_size : a.size())};
+    c.rc.EncodeBit(c.md.has_residual, 0);
+    if (m0.size() >= 20 && m0.size() % 4 == 0) c.rc.EncodeBit(c.md.delta, 0);
+    const Bytes s0 = Arx2Encode(m0);
+    bk::EncGamma(c.rc, c.md.arx2_len, static_cast<uint32_t>(s0.size()));
+    c.streams = s0;
+    c.rc.EncodeBit(c.md.dup, 0);
+    c.rc.EncodeBit(c.md.delta, 1);
+    bk::EncGamma(c.rc, c.md.num_bases, d.nb);
+    for (uint32_t b = 0; b < d.nb; ++b) bk::EncGamma(c.rc, c.md.base_dist, d.dist);
+    c.rc.EncodeBit(c.md.same_hdr, 1);
+    bk::EncFull(c.rc, c.md.bound_delta, 0);
+    for (uint32_t b = 0; b < d.nb; ++b) {
+      c.rc.EncodeBit(c.md.uses_remap, d.remap ? 1 : 0);
+      if (!d.remap) continue;
+      bk::EncU32(c.rc, c.md.num_runs, 1);
+      bk::EncU32(c.rc, c.md.run_skip, d.run_skip);
+      bk::EncGamma(c.rc, c.md.run_count, d.run_count);
+      bk::EncFull(c.rc, c.md.run_ddelta, bk::ZigZag(5));
+      bk::EncU32(c.rc, c.md.num_overrides, 0);
+    }
+    c.rc.EncodeBit(c.md.span_is_copy[0], d.literal ? 0 : 1);
+    if (d.literal) {
+      bk::EncGamma(c.rc, c.md.span_len[0], w);
+      return c.Finish(extra_tail);
+    }
+    if (d.nb > 1) c.rc.EncodeBit(c.md.switch_base, 0);
+    bk::EncGamma(c.rc, c.md.span_len[1], d.len ? d.len : w);
+    c.rc.EncodeBit(c.md.src_is_expected, d.src_delta == 0 ? 1 : 0);
+    if (d.src_delta) {
+      bk::EncFull(c.rc, c.md.src_delta,
+                  bk::ZigZag(static_cast<int32_t>(d.src_delta)));
+    }
+    c.rc.EncodeBit(c.md.has_patches, d.patch_off != kNone ? 1 : 0);
+    if (d.patch_off != kNone) {
+      bk::EncGamma(c.rc, c.md.num_patches, 1);
+      bk::EncU32(c.rc, c.md.patch_skip, d.patch_off);
+      c.rc.EncodeBit(c.md.patch_same_delta, 0);
+      bk::EncFull(c.rc, c.md.patch_delta, bk::ZigZag(1));
+    }
+    return c.Finish(extra_tail);
+  };
+  // The well-formed baseline decodes to two copies of `a`.
+  {
+    const Bytes p = craft(Delta{}, a);
+    Bufs b = MakeBufs(p);
+    const arixv_status st0 = arixv_pack_decode(p.data(), p.size(), &b.view, nullptr);
+    CHECK(st0 == ARIXV_STATUS_OK);
+    CHECK(b.data[0] == a && b.data[1] == a);
+    DecodeAgree(p);
+    // A patch adds its delta to one word.
+    Delta d;
+    d.patch_off = 3;
+    const Bytes pp = craft(d, a);
+    Bufs pb = MakeBufs(pp);
+    CHECK(arixv_pack_decode(pp.data(), pp.size(), &pb.view, nullptr) ==
+          ARIXV_STATUS_OK);
+    CHECK(pb.data[1] != a && Word(pb.data[1], 20 + 12) == Word(a, 32) + 1);
+    // A remap run shifts the IDs it covers.
+    Delta r;
+    r.remap = true;
+    r.run_skip = 0;
+    r.run_count = 3;
+    const Bytes rp = craft(r, a);
+    CHECK(DecodeStatus(rp) == ARIXV_STATUS_OK);
+  }
+  const arixv_status bad = ARIXV_STATUS_BAD_CONTAINER;
+  {
+    Delta d;
+    d.len = w + 1;  // past the target
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.src_delta = 1;  // past the base
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.src_delta = static_cast<uint32_t>(-5);  // wraps below 0
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.dist = 2;  // no member before member 0
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.nb = 2;  // more bases than earlier members
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.nb = bk::kMaxBases + 1;
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.patch_off = w;  // outside the span
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.remap = true;
+    d.run_skip = 1u << 18;  // past the base's remap table
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    d = Delta{};
+    d.literal = true;  // no residual
+    CHECK(DecodeStatus(craft(d, a)) == bad);
+    // Trailing payload bytes.
+    CHECK(DecodeStatus(craft(Delta{}, a, 1)) == bad);
+    // A base without ID positions (not SPIR-V).
+    Bytes junk(a.size(), 0x41);
+    CHECK(DecodeStatus(craft(Delta{}, junk)) == bad);
+    // Delta target shorter than the copied span.
+    CHECK(DecodeStatus(craft(Delta{}, a, 0, 24)) == bad);
+  }
+  // Duplicate of a different size; residual larger than the block.
+  {
+    Crafter c;
+    c.mods = {a, Bytes(a.size() + 4)};
+    c.rc.EncodeBit(c.md.has_residual, 0);
+    c.rc.EncodeBit(c.md.delta, 0);
+    bk::EncGamma(c.rc, c.md.arx2_len, static_cast<uint32_t>(a2.size()));
+    c.streams = a2;
+    c.rc.EncodeBit(c.md.dup, 1);
+    bk::EncGamma(c.rc, c.md.dup_dist, 1);
+    CHECK(DecodeStatus(c.Finish()) == bad);
+  }
+  {
+    Crafter c;
+    c.mods = {a};
+    c.rc.EncodeBit(c.md.has_residual, 1);
+    bk::EncGamma(c.rc, c.md.residual_words, static_cast<uint32_t>(a.size()));
+    bk::EncGamma(c.rc, c.md.residual_len, 10);
+    c.streams.assign(10, 0);
+    CHECK(DecodeStatus(c.Finish()) == bad);
+  }
+  // ARX2 stream length beyond the payload.
+  {
+    Crafter c;
+    c.mods = {a};
+    c.rc.EncodeBit(c.md.has_residual, 0);
+    c.rc.EncodeBit(c.md.delta, 0);
+    bk::EncGamma(c.rc, c.md.arx2_len, static_cast<uint32_t>(a2.size() + 1));
+    c.streams = a2;
+    CHECK(DecodeStatus(c.Finish()) == ARIXV_STATUS_TRUNCATED);
+  }
+}
+
+// Public version policy. v1 is the locked format and v2 is provisional, so
+// only the selection rule is asserted for v2, never its exact bytes: the
+// default (NULL options, zeroed flags, or the explicit BULK spelling) emits
+// the smaller of the forced-v1 and forced-v2 packs, v2 on ties; V1 reproduces
+// the internal v1 encoder; V1 combined with a v2 request is rejected by both
+// the encoder and the bound.
+void TestVersionPolicy(const std::vector<const Bytes*>& ms) {
+  std::vector<const void*> ptrs;
+  std::vector<size_t> sizes;
+  for (const Bytes* m : ms) {
+    ptrs.push_back(m->empty() ? nullptr : m->data());
+    sizes.push_back(m->size());
+  }
+  const uint32_t n = static_cast<uint32_t>(ms.size());
+  auto enc = [&](const arixv_pack_encode_options* o, Bytes* out) -> arixv_status {
+    size_t cap = arixv_pack_encode_bound(sizes.data(), n, o);
+    if (cap == 0) return ARIXV_STATUS_INVALID_ARGUMENT;
+    out->assign(cap, 0);
+    const arixv_status st =
+        arixv_pack_encode(ptrs.data(), sizes.data(), n, out->data(), &cap, o);
+    out->resize(st == ARIXV_STATUS_OK ? cap : 0);
+    return st;
+  };
+  auto opt = [](uint32_t flags, uint32_t par) {
+    return arixv_pack_encode_options{sizeof(arixv_pack_encode_options), flags,
+                                     par, 0, 0};
+  };
+  for (uint32_t par : {0u, 1u, 4u}) {
+    for (uint32_t fast : {0u, uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE}}) {
+      Bytes v1, v2, dflt, bulk, zero;
+      const arixv_pack_encode_options o1 =
+          opt(fast | ARIXV_PACK_ENCODE_V1, par);
+      const arixv_pack_encode_options o2 =
+          opt(fast | ARIXV_PACK_ENCODE_BULK_ONLY, par);
+      const arixv_pack_encode_options od = opt(fast, par);
+      const arixv_pack_encode_options ob =
+          opt(fast | ARIXV_PACK_ENCODE_BULK, par);
+      CHECK(enc(&o1, &v1) == ARIXV_STATUS_OK);
+      CHECK(enc(&o2, &v2) == ARIXV_STATUS_OK);
+      CHECK(enc(&od, &dflt) == ARIXV_STATUS_OK);
+      CHECK(enc(&ob, &bulk) == ARIXV_STATUS_OK);
+      CHECK(v1[4] == pk::kVersion && v2[4] == pk::kVersionBulk);
+      CHECK(dflt == (v2.size() <= v1.size() ? v2 : v1));
+      CHECK(bulk == dflt);  // BULK is the explicit spelling of the default
+      CHECK((Inspect(v1).flags & ARIXV_PACK_INFO_FAST_DECODE) ==
+            (fast ? uint32_t{ARIXV_PACK_INFO_FAST_DECODE} : 0u));
+      CHECK(!(Inspect(v1).flags & ARIXV_PACK_INFO_BULK));
+      CHECK(!(Inspect(v2).flags & ARIXV_PACK_INFO_FAST_DECODE));
+      CHECK(Inspect(v2).flags & ARIXV_PACK_INFO_BULK);
+      // Forced v1 equals the internal v1 encoder with the same parameters.
+      pk::EncodeParams p = Par(par);
+      if (fast) p.codec_flags |= pk::kCodecFastDecode;
+      CHECK(MustEncode(ms, p) == v1);
+      MustRoundTrip(ms, v1);
+      MustRoundTrip(ms, dflt);
+    }
+  }
+  // NULL options and zero-initialized options (library defaults) match the
+  // default policy, as does a larger struct whose tail is zero.
+  {
+    Bytes by_null, by_zero, by_big, by_def, v1, v2;
+    arixv_pack_encode_options zero = {};
+    zero.struct_size = sizeof(zero);
+    arixv_pack_encode_options def = opt(0, 0);
+    CHECK(enc(nullptr, &by_null) == ARIXV_STATUS_OK);
+    CHECK(enc(&zero, &by_zero) == ARIXV_STATUS_OK);
+    CHECK(enc(&def, &by_def) == ARIXV_STATUS_OK);
+    struct Big {
+      arixv_pack_encode_options o;
+      uint64_t tail[2];
+    } big = {};
+    big.o = def;
+    big.o.struct_size = sizeof(big);
+    CHECK(enc(&big.o, &by_big) == ARIXV_STATUS_OK);
+    CHECK(by_null == by_zero && by_null == by_def && by_null == by_big);
+    arixv_pack_encode_options o1 = opt(ARIXV_PACK_ENCODE_V1, 0);
+    arixv_pack_encode_options o2 = opt(ARIXV_PACK_ENCODE_BULK_ONLY, 0);
+    CHECK(enc(&o1, &v1) == ARIXV_STATUS_OK && enc(&o2, &v2) == ARIXV_STATUS_OK);
+    CHECK(by_null == (v2.size() <= v1.size() ? v2 : v1));
+    // A struct whose size is below the frozen prefix is still rejected.
+    arixv_pack_encode_options bad = def;
+    bad.struct_size = ARIXV_PACK_ENCODE_OPTIONS_V1_SIZE - 1;
+    Bytes out;
+    CHECK(enc(&bad, &out) == ARIXV_STATUS_INVALID_ARGUMENT);
+  }
+  // Conflicting targets: V1 with BULK or BULK_ONLY (in any mix, with or
+  // without FAST_DECODE) is INVALID_ARGUMENT, and the bound returns 0. BULK
+  // with BULK_ONLY stays valid (BULK_ONLY implies BULK) and means v2.
+  for (uint32_t extra : {0u, uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE}}) {
+    for (uint32_t v2req :
+         {uint32_t{ARIXV_PACK_ENCODE_BULK},
+          uint32_t{ARIXV_PACK_ENCODE_BULK_ONLY},
+          uint32_t{ARIXV_PACK_ENCODE_BULK | ARIXV_PACK_ENCODE_BULK_ONLY}}) {
+      const arixv_pack_encode_options o =
+          opt(extra | v2req | ARIXV_PACK_ENCODE_V1, 0);
+      Bytes out(arixv_pack_encode_bound(sizes.data(), n, nullptr), 0x5a);
+      size_t cap = out.size();
+      CHECK(arixv_pack_encode_bound(sizes.data(), n, &o) == 0);
+      CHECK(arixv_pack_encode(ptrs.data(), sizes.data(), n, out.data(), &cap,
+                              &o) == ARIXV_STATUS_INVALID_ARGUMENT);
+      CHECK(cap == out.size());
+      for (uint8_t b : out) CHECK(b == 0x5a);
+    }
+  }
+  {
+    Bytes both, only;
+    const arixv_pack_encode_options ob =
+        opt(ARIXV_PACK_ENCODE_BULK | ARIXV_PACK_ENCODE_BULK_ONLY, 0);
+    const arixv_pack_encode_options oo = opt(ARIXV_PACK_ENCODE_BULK_ONLY, 0);
+    CHECK(enc(&ob, &both) == ARIXV_STATUS_OK && enc(&oo, &only) == ARIXV_STATUS_OK);
+    CHECK(both == only && both[4] == pk::kVersionBulk);
+  }
+}
+
+void TestBulk(const std::vector<Bytes>& fx) {
+  TestScanEquivalence(fx);
+  const std::vector<Bytes> mods = ApiModules(fx);
+  TestScanEquivalence(mods);
+  std::vector<const Bytes*> ms;
+  std::vector<size_t> sizes;
+  for (const Bytes& m : mods) {
+    ms.push_back(&m);
+    sizes.push_back(m.size());
+  }
+  const uint32_t n = static_cast<uint32_t>(ms.size());
+  const size_t bound = arixv_pack_encode_bound(sizes.data(), n, nullptr);
+  Bytes two_stage;
+  for (uint32_t par : {1u, 2u, 4u, 8u, 0u}) {
+    for (uint64_t cap : {uint64_t{0}, uint64_t{4096}}) {
+      for (uint32_t budget : {0u, 100u, 400u}) {
+        pk::EncodeParams p = Bulk(par, budget);
+        p.max_block_bytes = cap;
+        pk::EncodeStats st;
+        const Bytes pack = MustEncode(ms, p, &st);
+        CHECK(pack[4] == pk::kVersionBulk && st.version == pk::kVersionBulk);
+        CHECK(pack[6] == 0);  // no codec flags in v2
+        CHECK(pack.size() <= bound);
+        if (par == 1 && cap == 0) {
+          CHECK(st.stage1_blocks == 0 && st.stage2_blocks == 1);
+        }
+        if (budget == 100) CHECK(st.stage1_blocks == 0);
+        MustRoundTrip(ms, pack);
+        if (st.stage1_blocks > 0 && two_stage.empty()) two_stage = pack;
+      }
+    }
+  }
+  CHECK(!two_stage.empty());
+  {
+    pk::EncodeStats st;
+    (void)MustEncode(ms, Bulk(1), &st);
+    CHECK(st.bulk_delta > 0 && st.bulk_remap_bases > 0 && st.bulk_dup > 0 &&
+          st.bulk_arx2 > 0);
+  }
+  TestInspection(two_stage);
+  TestDecodeContract(fx, two_stage);
+  TestHostile(two_stage);
+  // Version policy: auto emits the smaller of v1 and v2 (v2 on ties);
+  // FAST_DECODE and the other options still shape the v1 candidate.
+  for (uint32_t par : {1u, 4u}) {
+    for (bool fast : {false, true}) {
+      pk::EncodeParams p1 = Par(par);
+      if (fast) p1.codec_flags |= pk::kCodecFastDecode;
+      const Bytes v1 = MustEncode(ms, p1);
+      pk::EncodeParams p2 = p1;
+      p2.bulk = pk::kBulkOnly;
+      const Bytes v2 = MustEncode(ms, p2);
+      pk::EncodeParams pa = p1;
+      pa.bulk = pk::kBulkAuto;
+      pk::EncodeStats st;
+      const Bytes au = MustEncode(ms, pa, &st);
+      CHECK(au == (v2.size() <= v1.size() ? v2 : v1));
+      CHECK(st.version == au[4]);
+      CHECK(v1[4] == pk::kVersion && v2[4] == pk::kVersionBulk);
+    }
+  }
+  TestVersionPolicy(ms);
+  // Edge sets: stored noise, empties, one module, all duplicates, non-SPIR-V
+  // and byte-swapped modules, header-only modules, many tiny modules.
+  {
+    std::vector<Bytes> noise;
+    for (int i = 0; i < 6; ++i) {
+      Bytes r(3000 + 7 * i);
+      for (auto& c : r) c = static_cast<uint8_t>(Rand());
+      noise.push_back(r);
+    }
+    std::vector<const Bytes*> nm;
+    for (const Bytes& r : noise) nm.push_back(&r);
+    pk::EncodeStats st;
+    MustRoundTrip(nm, MustEncode(nm, Bulk(4), &st));
+    CHECK(st.stored_blocks > 0);
+    const Bytes empty;
+    std::vector<const Bytes*> empties(5, &empty);
+    MustRoundTrip(empties, MustEncode(empties, Bulk(4)));
+    std::vector<const Bytes*> one(1, &mods[0]);
+    MustRoundTrip(one, MustEncode(one, Bulk(0)));
+    std::vector<const Bytes*> dups(10, &mods[0]);
+    MustRoundTrip(dups, MustEncode(dups, Bulk(4)));
+    const Bytes sw = Swapped(ShaderLike(3)), ho = HeaderOnly();
+    const Bytes text = {'h', 'e', 'l', 'l', 'o'};
+    std::vector<const Bytes*> odd = {&sw, &ho, &ho, &text, &mods[0], &sw};
+    MustRoundTrip(odd, MustEncode(odd, Bulk(4)));
+    std::vector<Bytes> tiny;
+    for (uint32_t i = 0; i < 300; ++i) tiny.push_back(Renumber(ShaderLike(i % 5), i % 13));
+    std::vector<const Bytes*> tm;
+    for (const Bytes& t : tiny) tm.push_back(&t);
+    MustRoundTrip(tm, MustEncode(tm, Bulk(16)));
+    MustRoundTrip(ms, MustEncode(ms, Bulk(0xffffffffu)));
+  }
+  // Conformance: v2 codec flags must be 0; version 3 is unknown; a v1
+  // payload under a v2 header (and the reverse) fails cleanly.
+  {
+    arixv_pack_info info = {};
+    info.struct_size = sizeof info;
+    const size_t hl = pk::HeaderBytes(two_stage.data(), two_stage.size());
+    Bytes c = two_stage;
+    c[6] = 1;
+    Resign(c, hl);
+    CHECK(arixv_pack_inspect(c.data(), c.size(), &info) ==
+          ARIXV_STATUS_BAD_CONTAINER);
+    Bytes v = two_stage;
+    v[4] = 3;
+    CHECK(arixv_pack_inspect(v.data(), v.size(), &info) ==
+          ARIXV_STATUS_UNSUPPORTED_FORMAT);
+    pk::EncodeParams cold = Par(4);
+    cold.codec_flags = 0;
+    Bytes as_v2 = MustEncode(ms, cold);
+    as_v2[4] = pk::kVersionBulk;
+    const size_t hl1 = [&] {
+      Bytes t = as_v2;
+      t[4] = pk::kVersion;
+      return pk::HeaderBytes(t.data(), t.size());
+    }();
+    Resign(as_v2, hl1);
+    CHECK(arixv_pack_inspect(as_v2.data(), as_v2.size(), &info) ==
+          ARIXV_STATUS_OK);
+    CHECK(DecodeStatus(as_v2) != ARIXV_STATUS_OK);
+    Bytes as_v1 = two_stage;
+    as_v1[4] = pk::kVersion;
+    Resign(as_v1, hl);
+    CHECK(DecodeStatus(as_v1) != ARIXV_STATUS_OK);
+  }
+  // Every byte of a small v2 pack's payloads, flipped: never a crash, and
+  // both decode paths agree.
+  {
+    std::vector<const Bytes*> few(ms.begin(), ms.begin() + 6);
+    const Bytes p = MustEncode(few, Bulk(4));
+    const size_t hl = pk::HeaderBytes(p.data(), p.size());
+    for (size_t at = hl; at < p.size(); ++at) {
+      Bytes t = p;
+      t[at] ^= static_cast<uint8_t>(1u << (at % 8));
+      DecodeAgree(t);
+    }
+  }
+  // Concurrent single-call decodes of one pack (stateless API).
+  {
+    std::atomic<int> bad{0};
+    std::vector<std::thread> th;
+    for (int t = 0; t < 4; ++t) {
+      th.emplace_back([&] {
+        for (int r = 0; r < 4; ++r) {
+          Bufs b = MakeBufs(two_stage);
+          if (arixv_pack_decode(two_stage.data(), two_stage.size(), &b.view,
+                                nullptr) != ARIXV_STATUS_OK) {
+            ++bad;
+            continue;
+          }
+          for (size_t i = 0; i < mods.size(); ++i) {
+            if (b.data[i] != mods[i]) ++bad;
+          }
+        }
+      });
+    }
+    for (auto& x : th) x.join();
+    CHECK(bad == 0);
+  }
+  TestBulkMalformed(fx);
 }
 
 // ---- ARXP v1 golden vectors (tests/golden/pack, docs/format-arxp.md) ----
@@ -913,6 +1462,7 @@ struct PackGoldenCase {
   size_t size;
   uint64_t file_fnv, input_fnv;
   uint32_t modules, s1, s2, stored;
+  bool bulk = false;  // ARXP v2 (EncodeParams::bulk = kBulkOnly)
 };
 
 constexpr PackGoldenCase kPackGoldens[] = {
@@ -946,6 +1496,37 @@ std::vector<Bytes> PackGoldenInputs(int which, const std::vector<Bytes>& g) {
     noise.push_back(r);
   }
   if (which == 3) return noise;
+  if (which == 4) {
+    // Bulk coverage from the framed golden modules: renumbered variants
+    // (ID remap), word edits (patches), a two-base splice, duplicates and
+    // standalone members, plus one stored-worthy noise module.
+    const Bytes& rich = g[5];
+    const Bytes& large = g[7];
+    std::vector<Bytes> b = {rich, large, Renumber(rich, 5), Renumber(large, 9)};
+    Bytes edit = large;
+    for (size_t at = 40; at + 4 <= edit.size(); at += 404) edit[at] ^= 0x10;
+    b.push_back(edit);
+    // Spliced bodies: X = rich + large and Y = shader + large share the
+    // large body, so the similarity order codes them before T = rich +
+    // shader, which then copies from both.
+    auto splice = [](const Bytes& x, const Bytes& y) {
+      Bytes s = x;
+      s.insert(s.end(), y.begin() + 20, y.end());
+      return s;
+    };
+    const Bytes shader = ShaderLike(1, true);
+    b.push_back(shader);
+    b.push_back(splice(rich, large));
+    b.push_back(splice(shader, large));
+    b.push_back(splice(rich, shader));
+    b.push_back(rich);
+    b.push_back(Renumber(large, 9));
+    b.push_back(g[3]);
+    b.push_back(g[4]);
+    b.push_back(noise[0]);
+    b.push_back({});
+    return b;
+  }
   std::vector<Bytes> m(noise.begin(), noise.begin() + 3);
   for (const Bytes& b : g) m.push_back(b);
   m.push_back(g[5]);
@@ -962,6 +1543,7 @@ pk::EncodeParams PackGoldenParams(const PackGoldenCase& c) {
   p.reverse_coding_order = c.reverse;
   p.codec_flags = static_cast<uint8_t>((c.warm ? pk::kCodecWarm : 0) |
                                        (c.fast ? pk::kCodecFastDecode : 0));
+  if (c.bulk) p.bulk = pk::kBulkOnly;
   return p;
 }
 
@@ -979,8 +1561,12 @@ void TestPackGoldens(const std::string& golden_dir, bool write) {
         "    // file, inputs, parallelism, budget, reverse, warm, fast, size, "
         "file FNV-1a,\n"
         "    // input FNV-1a, modules, stage-1 blocks, stage-2 blocks, stored "
-        "blocks\n");
+        "blocks,\n    // bulk (ARXP v2)\n");
   }
+  struct {
+    uint64_t delta = 0, dup = 0, arx2 = 0, multi_base = 0, remap = 0,
+             patches = 0, residual = 0, stored = 0, two_stage = 0;
+  } bulk_seen;
   for (const PackGoldenCase& c : kPackGoldens) {
     const std::vector<Bytes> in = PackGoldenInputs(c.inputs, g);
     std::vector<const Bytes*> ms;
@@ -999,13 +1585,21 @@ void TestPackGoldens(const std::string& golden_dir, bool write) {
               static_cast<std::streamsize>(enc.size()));
       std::printf(
           "    {\"%s\", %d, %u, %u, %s, %s, %s, %zu, 0x%016llxull, "
-          "0x%016llxull, %u, %u, %u, %u},\n",
+          "0x%016llxull, %u, %u, %u, %u, %s},\n",
           c.file, c.inputs, c.parallelism, c.budget,
           c.reverse ? "true" : "false", c.warm ? "true" : "false",
           c.fast ? "true" : "false", enc.size(),
           static_cast<unsigned long long>(pk::Fnv1a(enc.data(), enc.size())),
           static_cast<unsigned long long>(in_fnv), info.module_count,
-          info.stage1_block_count, info.stage2_block_count, st.stored_blocks);
+          info.stage1_block_count, info.stage2_block_count, st.stored_blocks,
+          c.bulk ? "true" : "false");
+      std::fprintf(stderr,
+                   "%s: v%u delta %u dup %u arx2 %u multi-base %u remap %u "
+                   "patches %llu residual words %llu\n",
+                   c.file, st.version, st.bulk_delta, st.bulk_dup,
+                   st.bulk_arx2, st.bulk_multi_base, st.bulk_remap_bases,
+                   static_cast<unsigned long long>(st.bulk_patches),
+                   static_cast<unsigned long long>(st.bulk_residual_words));
       continue;
     }
     // Inputs and encoder are unchanged, and the committed file decodes.
@@ -1020,9 +1614,25 @@ void TestPackGoldens(const std::string& golden_dir, bool write) {
     }
     CHECK(info.module_count == c.modules && info.stage1_block_count == c.s1 &&
           info.stage2_block_count == c.s2 && st.stored_blocks == c.stored);
+    CHECK((file[4] == pk::kVersionBulk) == c.bulk);
     MustRoundTrip(ms, file);
+    if (c.bulk) {
+      bulk_seen.delta += st.bulk_delta;
+      bulk_seen.dup += st.bulk_dup;
+      bulk_seen.arx2 += st.bulk_arx2;
+      bulk_seen.multi_base += st.bulk_multi_base;
+      bulk_seen.remap += st.bulk_remap_bases;
+      bulk_seen.patches += st.bulk_patches;
+      bulk_seen.residual += st.bulk_residual_words;
+      bulk_seen.stored += st.stored_blocks;
+      bulk_seen.two_stage += info.stage1_block_count > 0;
+    }
   }
   if (!write) {
+    // The v2 vectors cover every member kind and command feature.
+    CHECK(bulk_seen.delta && bulk_seen.dup && bulk_seen.arx2 &&
+          bulk_seen.multi_base && bulk_seen.remap && bulk_seen.patches &&
+          bulk_seen.residual && bulk_seen.stored && bulk_seen.two_stage);
     std::printf("pack_test: %zu ARXP golden vectors ok\n",
                 sizeof(kPackGoldens) / sizeof(kPackGoldens[0]));
   }
@@ -1034,11 +1644,26 @@ int main(int argc, char** argv) {
   std::string golden_dir;
   int fuzz_iters = 200;
   bool write_pack_goldens = false;
+  std::string scan_list;  // optional: check the ID scan on a module list
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--golden-dir" && i + 1 < argc) golden_dir = argv[++i];
     else if (a == "--write-pack-goldens") write_pack_goldens = true;
     else if (a == "--fuzz-iters" && i + 1 < argc) fuzz_iters = std::atoi(argv[++i]);
+    else if (a == "--scan-list" && i + 1 < argc) scan_list = argv[++i];
+  }
+  if (!scan_list.empty()) {
+    std::ifstream list(scan_list);
+    std::vector<Bytes> mods;
+    for (std::string line; std::getline(list, line);) {
+      if (line.empty()) continue;
+      mods.emplace_back();
+      CHECK(ReadFile(line, &mods.back()));
+    }
+    TestScanEquivalence(mods);
+    std::printf("pack_test: ID scan fast path ok on %zu modules\n",
+                mods.size());
+    return 0;
   }
   if (write_pack_goldens) {
     CHECK(!golden_dir.empty());
@@ -1063,6 +1688,7 @@ int main(int argc, char** argv) {
   TestConformance(fx);
   TestLog2Q16();
   TestHostile(two_stage);
+  TestBulk(fx);
   if (!golden_dir.empty()) TestPackGoldens(golden_dir, false);
   Fuzz(fx, fuzz_iters);
   std::printf("pack_test: ok (%d fuzz iterations)\n", fuzz_iters);

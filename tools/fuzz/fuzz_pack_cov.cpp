@@ -130,6 +130,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (sel & 0x10) p.codec_flags |= pk::kCodecFastDecode;
   if ((sel & 0x24) == 0x24) p.codec_flags &= ~pk::kCodecWarm;
   p.reverse_coding_order = (sel & 0x21) == 0x21;
+  // Version policy from the input length (every selector bit is taken):
+  // v1, auto (smaller of v1 and v2) or always v2.
+  p.bulk = static_cast<uint8_t>(size % 3);
   Bytes pack, again;
   arixv_status st = pk::Encode(views.data(), views.size(), p, &pack, nullptr);
   if (st != ARIXV_STATUS_OK) Fail("encode failed", st);

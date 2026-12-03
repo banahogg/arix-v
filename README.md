@@ -233,6 +233,19 @@ and an optional size/latency dial (`latency_budget_pct`); see
 `arixv_pack_encode` in the header and the integration notes in
 [`docs/development/multi-module-pack-api.md`](docs/development/multi-module-pack-api.md).
 
+By default the encoder builds both the locked v1 pack and the provisional
+bulk format (`ARXP` v2), which rebuilds related modules by copying and
+patching earlier ones, and keeps whichever is smaller (v2 on ties). On packs
+of closely related shaders v2 is often much smaller and decodes 5–6× faster
+than `FAST_DECODE` ([measurements](docs/development/bulk-pack.md)).
+`ARIXV_PACK_ENCODE_V1` (CLI: `--format=v1`) forces v1: the frozen format that
+every ARXP decoder reads, and the only one whose bytes are guaranteed stable.
+`ARIXV_PACK_ENCODE_BULK_ONLY` (`--format=v2`) always writes v2. `FAST_DECODE`
+only shapes v1: with `V1` it always applies; in the default mode a smaller v2
+pack wins and carries no such flag. v2 is provisional (its layout may still
+change) and unreadable by pre-v2 decoders. The decode API is the same for
+both versions, except that outputs must not overlap each other or the input.
+
 ## CLI Usage
 
 Build the CLI with the `release` preset (or `release-lto` for an LTO build) and
@@ -265,6 +278,9 @@ build/release/arixv --version
 # (<dir>/00000.spv, 00001.spv, ...); info reports blocks and sizes.
 build/release/arixv pack -v build/shaders.arxp shaders/*.spv
 build/release/arixv pack --parallelism 1 build/solid.arxp shaders/*.spv
+# Default: the smaller of the locked v1 and the provisional v2 pack. Force the
+# frozen v1 (any ARXP decoder reads it; --fast-decode then always applies):
+build/release/arixv pack --format=v1 --fast-decode build/v1.arxp shaders/*.spv
 build/release/arixv unpack build/shaders.arxp build/unpacked
 build/release/arixv info build/shaders.arxp
 ```
@@ -324,10 +340,12 @@ consumers (`ARIXV_PACK=0` is propagated).
   `tests/golden/`. See [`docs/format-arx2.md`](docs/format-arx2.md) for the
   full specification.
 - **Format stability (`ARXP`):** The pack container is versioned
-  independently (`ARXP` v1, [`docs/format-arxp.md`](docs/format-arxp.md)),
-  reuses the frozen ARX2 model unchanged, and has its own golden vectors in
-  `tests/golden/pack/`. Encoder layout choices may change between releases;
-  every v1 pack decodes with every v1 decoder.
+  independently (`ARXP` v1 and the bulk v2,
+  [`docs/format-arxp.md`](docs/format-arxp.md)), reuses the frozen ARX2
+  model unchanged, and has its own golden vectors in `tests/golden/pack/`.
+  v1 is locked; v2 is provisional, and its vectors record current behavior
+  without freezing it. Encoder layout choices may change between releases;
+  every pack decodes with every decoder of its format version.
 
 ## Repository Layout
 

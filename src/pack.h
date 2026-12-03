@@ -24,6 +24,9 @@ namespace pack {
 
 inline constexpr uint8_t kMagic[4] = {'A', 'R', 'X', 'P'};
 inline constexpr uint8_t kVersion = 1;
+// Version 2: the same container with bulk copy-and-patch blocks
+// (src/pack_bulk.h); codec_flags must be 0.
+inline constexpr uint8_t kVersionBulk = 2;
 // pack_flags (header byte 5).
 inline constexpr uint8_t kPackImplicitOrder = 1;
 // codec_flags (header byte 6): options of every coded block.
@@ -130,10 +133,22 @@ struct EncodeParams {
   uint64_t max_block_bytes = 0;
   uint8_t codec_flags = kCodecWarm;
   bool reverse_coding_order = false;  // test hook: explicit header positions
+  // Version policy: kBulkOff emits v1; kBulkAuto the smaller of v1 and v2
+  // (v2 on ties); kBulkOnly always v2. The default here stays v1 for the
+  // internal tests; the public arixv_pack_encode defaults to kBulkAuto.
+  uint8_t bulk = 0;
 };
+inline constexpr uint8_t kBulkOff = 0, kBulkAuto = 1, kBulkOnly = 2;
 struct EncodeStats {
   uint32_t stage1_blocks = 0, stage2_blocks = 0, stored_blocks = 0;
   uint64_t stage1_bytes = 0, largest_block_bytes = 0, header_bytes = 0;
+  uint8_t version = 0;  // of the emitted pack
+  // Version 2 only: member kinds of coded blocks and payload breakdown.
+  uint32_t bulk_delta = 0, bulk_dup = 0, bulk_arx2 = 0;
+  uint32_t bulk_multi_base = 0, bulk_remap_bases = 0;
+  uint64_t bulk_patches = 0;
+  uint64_t bulk_copied_words = 0, bulk_residual_words = 0;
+  uint64_t bulk_cmd_bytes = 0, bulk_residual_bytes = 0, bulk_arx2_bytes = 0;
 };
 // Inputs must already be validated (count in [1, kMaxModules], sizes at
 // most UINT32_MAX, data non-NULL when size > 0, codec_flags within
@@ -141,6 +156,24 @@ struct EncodeStats {
 arixv_status Encode(const ModuleView* modules, size_t count,
                     const EncodeParams& params, std::vector<uint8_t>* out,
                     EncodeStats* stats);
+
+// Writes the container: header for `blocks` (stage-1 blocks first, members
+// in coding order) and the payloads. Returns the header length.
+uint64_t WriteContainer(uint8_t version, uint8_t codec,
+                        const ModuleView* modules, size_t count,
+                        const std::vector<std::vector<uint32_t>>& blocks,
+                        uint32_t s1,
+                        const std::vector<std::vector<uint8_t>>& payloads,
+                        const std::vector<uint8_t>& stored,
+                        std::vector<uint8_t>* out);
+
+namespace bulk {
+// Version 2 encoder (src/pack_bulk_encode.cpp); same input contract as
+// Encode. Ignores codec_flags, reverse_coding_order and `bulk`.
+arixv_status Encode(const ModuleView* modules, size_t count,
+                    const EncodeParams& params, std::vector<uint8_t>* out,
+                    EncodeStats* stats);
+}  // namespace bulk
 #endif
 
 // Test hook: header length (through the checksum) of a valid pack, else 0.

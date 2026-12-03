@@ -185,6 +185,9 @@ struct PackGoldenCase {
   size_t size;
   uint64_t file_fnv, input_fnv;
   uint32_t modules, s1, s2, stored;
+  // false: locked v1, reproduced with ARIXV_PACK_ENCODE_V1. true: provisional
+  // v2, a snapshot of current output (ARIXV_PACK_ENCODE_BULK_ONLY), not a freeze.
+  bool bulk = false;
 };
 
 constexpr PackGoldenCase kPackGoldens[] = {
@@ -212,6 +215,7 @@ void CheckPackGolden(const std::filesystem::path& dir,
   CHECK(info.module_count == c.modules && info.stage1_block_count == c.s1 &&
         info.stage2_block_count == c.s2);
   CHECK(((info.flags & ARIXV_PACK_INFO_FAST_DECODE) != 0) == c.fast);
+  CHECK(((info.flags & ARIXV_PACK_INFO_BULK) != 0) == c.bulk);
   std::vector<arixv_pack_module_info> mods(info.module_count);
   CHECK(arixv_pack_inspect_modules(pack.data(), pack.size(), mods.data(),
                                    info.module_count) == ARIXV_STATUS_OK);
@@ -255,7 +259,10 @@ void CheckPackGolden(const std::filesystem::path& dir,
         ptrs[i] = data[i].empty() ? nullptr : data[i].data();
       }
       const arixv_pack_encode_options eo = {
-          sizeof(eo), c.fast ? uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE} : 0u,
+          sizeof(eo),
+          (c.fast ? uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE} : 0u) |
+              (c.bulk ? uint32_t{ARIXV_PACK_ENCODE_BULK_ONLY}
+                      : uint32_t{ARIXV_PACK_ENCODE_V1}),
           c.parallelism, c.budget, 0};
       size_t n = arixv_pack_encode_bound(caps.data(), info.module_count, &eo);
       std::vector<uint8_t> again(n);

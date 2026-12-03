@@ -6,7 +6,10 @@
 //
 //   arixv_pack_api_bench [--parallelism 1,4,8,16] [--workers 1,4,8,16]
 //                        [--runs N] [--budget PCT] [--fast-decode]
-//                        [--id ID] -- A.spv ... | @list
+//                        [--v1 | --bulk | --bulk-only] [--id ID] -- A.spv ... | @list
+//
+// With none of --v1 / --bulk / --bulk-only the library default applies (the
+// smaller of v1 and v2); --v1 forces v1, --bulk-only forces v2.
 //
 // Per parallelism setting, one JSON line:
 //  - size (pack bytes / original), stage-1/stage-2 block counts;
@@ -17,8 +20,9 @@
 //    stage-1 bytes, plus independent ARX2's peak for its largest module;
 //  - full decode wall time per worker count, scheduled as a job system would
 //    (reset on the caller, stage 1 jobs, join, stage 2 jobs; index order),
-//    against independent ARX2 per module on the same pool. Outputs are
-//    verified once outside timing.
+//    against independent ARX2 per module on the same pool, and the
+//    single-call arixv_pack_decode on the calling thread. Outputs are
+//    verified once outside timing (two-stage and single-call).
 
 #include <algorithm>
 #include <atomic>
@@ -250,6 +254,18 @@ int main(int argc, char** argv) {
       flags |= ARIXV_PACK_ENCODE_FAST_DECODE;
       continue;
     }
+    if (s == "--v1") {
+      flags |= ARIXV_PACK_ENCODE_V1;
+      continue;
+    }
+    if (s == "--bulk") {
+      flags |= ARIXV_PACK_ENCODE_BULK;
+      continue;
+    }
+    if (s == "--bulk-only") {
+      flags |= ARIXV_PACK_ENCODE_BULK_ONLY;
+      continue;
+    }
     if (i + 1 >= argc) return 2;
     if (s == "--parallelism") pars = ParseList(argv[++i]);
     else if (s == "--workers") workers = ParseList(argv[++i]);
@@ -419,6 +435,20 @@ int main(int argc, char** argv) {
     for (double x : t1) { max1 = std::max(max1, x); sum += x; }
     for (double x : t2) { max2 = std::max(max2, x); sum += x; }
     for (size_t k = 0; ok && k < mods.size(); ++k) ok = out.data[k] == mods[k];
+    // Single-call decode: verified, then timed on the calling thread.
+    double single_ms = 1e300;
+    {
+      Outputs so;
+      MakeOutputs(mi, &so);
+      ok = ok && arixv_pack_decode(pack.data(), pack.size(), &so.view,
+                                   nullptr) == ARIXV_STATUS_OK;
+      for (size_t k = 0; ok && k < mods.size(); ++k) ok = so.data[k] == mods[k];
+      for (int run = 0; ok && run < runs; ++run) {
+        const double t = NowMs();
+        arixv_pack_decode(pack.data(), pack.size(), &so.view, nullptr);
+        single_ms = std::min(single_ms, NowMs() - t);
+      }
+    }
     // Timed: reset, stage 1, join, stage 2 (index order = largest first).
     std::vector<double> ms(workers.size(), 1e300);
     for (int run = 0; ok && run < runs; ++run) {
@@ -441,7 +471,7 @@ int main(int argc, char** argv) {
       }
     }
     std::printf(
-        "{\"id\":\"%s\",\"fast_decode\":%d,\"budget\":%u,\"parallelism\":%llu,\"members\":%zu,"
+        "{\"id\":\"%s\",\"flags\":%u,\"bulk\":%d,\"budget\":%u,\"parallelism\":%llu,\"members\":%zu,"
         "\"original_bytes\":%zu,\"arx2_bytes\":%zu,\"pack_bytes\":%zu,"
         "\"stage1_blocks\":%u,\"stage2_blocks\":%u,\"stage1_bytes\":%llu,"
         "\"scratch_size\":%llu,\"largest_block_bytes\":%llu,"
@@ -450,8 +480,8 @@ int main(int argc, char** argv) {
         "\"arx2_largest_module\":%zu,\"arx2_peak\":%lld,"
         "\"encode_ms\":%.1f,\"verified\":%s,\"job_ms_sum\":%.3f,"
         "\"stage1_job_ms_max\":%.3f,\"stage2_job_ms_max\":%.3f,"
-        "\"workers\":[",
-        id.c_str(), flags ? 1 : 0, budget, static_cast<unsigned long long>(par), mods.size(),
+        "\"single_ms\":%.3f,\"workers\":[",
+        id.c_str(), flags, (info.flags & ARIXV_PACK_INFO_BULK) ? 1 : 0, budget, static_cast<unsigned long long>(par), mods.size(),
         original, arx2_bytes, pack.size(), info.stage1_block_count,
         info.stage2_block_count,
         static_cast<unsigned long long>(stage1_bytes),
@@ -460,7 +490,7 @@ int main(int argc, char** argv) {
         static_cast<long long>(worst_peak),
         static_cast<unsigned long long>(worst_block), worst_per_block, largest,
         static_cast<long long>(arx2_peak), encode_total_ms,
-        ok ? "true" : "false", sum, max1, max2);
+        ok ? "true" : "false", sum, max1, max2, single_ms);
     for (size_t wi = 0; wi < workers.size(); ++wi) {
       std::printf("%s{\"w\":%llu,\"pack_ms\":%.3f,\"arx2_ms\":%.3f,"
                   "\"model_ms\":%.3f}",

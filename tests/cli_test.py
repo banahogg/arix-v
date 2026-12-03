@@ -274,13 +274,17 @@ def main() -> int:
         empty.write_bytes(b"")
         inputs = [*spv_files, noise, spv_files[0], empty]
         pack = tmp_path / "set.arxp"
-        for extra in ([], ["--parallelism", "1"], ["--parallelism", "4", "--fast-decode",
+        for case, extra in enumerate(
+                ([], ["--parallelism", "1"], ["--bulk"],
+                      ["--bulk-only", "--parallelism", "4"],
+                      ["--format=v1"], ["--format", "v2"], ["--format=auto"],
+                      ["--parallelism", "4", "--fast-decode", "--format=v1",
                                                    "--latency-budget", "300",
-                                                   "--max-block-bytes", "100000"]):
+                                                   "--max-block-bytes", "100000"])):
             r = run(cli, ["pack", "-v", *extra, str(pack), *map(str, inputs)])
             require(r.returncode == 0, f"pack {extra} failed: {r.stderr!r}")
             require(b"modules" in r.stderr, f"pack -v summary missing: {r.stderr!r}")
-            out_dir = tmp_path / f"unpacked{len(extra)}"
+            out_dir = tmp_path / f"unpacked{case}"
             r = run(cli, ["unpack", str(pack), str(out_dir)])
             require(r.returncode == 0, f"unpack failed: {r.stderr!r}")
             got = sorted(out_dir.iterdir())
@@ -295,6 +299,59 @@ def main() -> int:
         require(len(lines) == 2 and "magic=ARXP" in lines[0] and
                 f"modules={len(inputs)}" in lines[0] and "fast_decode" in lines[0],
                 f"unexpected pack info: {lines!r}")
+        # ARXP v2 (bulk): info reports it.
+        bulk_pack = tmp_path / "bulk.arxp"
+        r = run(cli, ["pack", "--bulk-only", str(bulk_pack), *map(str, inputs)])
+        require(r.returncode == 0, f"pack --bulk-only failed: {r.stderr!r}")
+        r = run(cli, ["info", str(bulk_pack)])
+        require(r.returncode == 0 and "\tbulk" in r.stdout.decode("utf-8") and
+                "fast_decode" not in r.stdout.decode("utf-8"),
+                f"unexpected bulk pack info: {r.stdout!r}")
+        both = tmp_path / "both.arxp"
+        r = run(cli, ["pack", "--bulk", "--bulk-only", str(both), *map(str, inputs)])
+        require(r.returncode == 0 and both.read_bytes() == bulk_pack.read_bytes(),
+                "--bulk-only must win over --bulk")
+        # Version policy: the default is auto (the smaller of v1 and v2, v2 on
+        # ties); --format=v1 forces the frozen v1 and keeps --fast-decode.
+        def pack_bytes(*flags):
+            out = tmp_path / ("p_" + "_".join(flags).replace("-", "").replace("=", "") + ".arxp")
+            r = run(cli, ["pack", *flags, str(out), *map(str, inputs)])
+            require(r.returncode == 0, f"pack {flags} failed: {r.stderr!r}")
+            return out.read_bytes(), out
+
+        dflt, _ = pack_bytes()
+        v1, v1_path = pack_bytes("--format=v1")
+        v2, _ = pack_bytes("--format=v2")
+        require(v1[4] == 1 and v2[4] == 2, "--format=v1/v2 must write ARXP v1/v2")
+        require(dflt == (v2 if len(v2) <= len(v1) else v1),
+                "default pack must be the smaller of v1 and v2 (v2 on ties)")
+        require(pack_bytes("--bulk")[0] == dflt and pack_bytes("--format=auto")[0] == dflt
+                and pack_bytes("--format", "auto")[0] == dflt,
+                "--bulk and --format=auto must equal the default")
+        require(pack_bytes("--bulk-only")[0] == v2 and pack_bytes("--format", "v2")[0] == v2
+                and pack_bytes("--bulk", "--bulk-only")[0] == v2
+                and pack_bytes("--format=auto", "--bulk-only")[0] == v2
+                and pack_bytes("--format=v1", "--format=v1")[0] == v1
+                and pack_bytes("--bulk", "--format=v1")[0] == v1,
+                "explicit v1/v2 requests refine auto")
+        fast_v1, fast_path = pack_bytes("--format=v1", "--fast-decode")
+        require(fast_v1[4] == 1 and fast_v1 != v1, "--format=v1 --fast-decode must write fast v1")
+        require(pack_bytes("--fast-decode", "--format=v2")[0] == v2,
+                "--fast-decode is ignored by v2")
+        r = run(cli, ["info", str(fast_path)])
+        require(r.returncode == 0 and "fast_decode" in r.stdout.decode("utf-8")
+                and "\tbulk" not in r.stdout.decode("utf-8"), f"fast v1 info: {r.stdout!r}")
+        # Conflicting targets are usage errors that write nothing.
+        for flags in (["--format=v1", "--bulk-only"], ["--bulk-only", "--format=v1"],
+                      ["--format=v1", "--format=v2"], ["--format", "v2", "--format=v1"]):
+            conflict = tmp_path / "conflict.arxp"
+            r = run(cli, ["pack", *flags, str(conflict), *map(str, inputs)])
+            require(r.returncode == 2 and b"conflicting pack formats" in r.stderr
+                    and not conflict.exists(), f"{flags} must be rejected: {r.stderr!r}")
+        for flags in (["--format=v3"], ["--format="], ["--format"], ["--format", "bulk"]):
+            r = run(cli, ["pack", *flags, str(tmp_path / "bad_fmt.arxp"), *map(str, inputs)])
+            require(r.returncode == 2 and b"--format requires auto, v1 or v2" in r.stderr,
+                    f"{flags} must be rejected: {r.stderr!r}")
         r = run(cli, ["d", str(pack), str(tmp_path / "x")])
         require(r.returncode == 1 and b"unsupported format" in r.stderr,
                 f"d on a pack should report unsupported format: {r.stderr!r}")

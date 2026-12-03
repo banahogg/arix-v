@@ -41,8 +41,8 @@ set(ARIXV_ENCODER_SOURCES
 # out and ARIXV_PACK=0 is propagated publicly, which hides the arixv_pack_*
 # declarations in the public header.
 if(ARIXV_BUILD_PACK)
-  list(APPEND ARIXV_DECODER_SOURCES src/arixv_pack.cpp)
-  list(APPEND ARIXV_ENCODER_SOURCES src/arixv_pack_encode.cpp)
+  list(APPEND ARIXV_DECODER_SOURCES src/arixv_pack.cpp src/pack_bulk.cpp)
+  list(APPEND ARIXV_ENCODER_SOURCES src/arixv_pack_encode.cpp src/pack_bulk_encode.cpp)
   set(ARIXV_PACK_DEFINITIONS)
 else()
   set(ARIXV_PACK_DEFINITIONS ARIXV_PACK=0)

@@ -1,0 +1,1345 @@
+// Copyright (c) 2026, Eric Werness
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// ARXP v2 bulk encoder (docs/format-arxp.md §6): layout policy, copy
+// planner and command-stream writer. The decoder is src/pack_bulk.cpp.
+//
+// Pipeline:
+//  1. Scan every module (ScanIds): frames, ID positions, strict per-
+//     instruction tokens (IDs masked).
+//  2. Similarity order: a maximum spanning forest over shared
+//     3-instruction n-grams, exact duplicates after their first occurrence.
+//  3. Layout: up to P/2 most-copied-from modules as single-module stage-1
+//     blocks; the rest in similarity order, cut into about P stage-2 blocks
+//     of similar byte size.
+//  4. Per member, in coding order: duplicate, delta (copy spans against up
+//     to kMaxBases earlier members, ID remap tables, sparse patches, literal
+//     spans into the block's shared ARX2 residual), or a standalone ARX2
+//     stream, whichever the estimates favour.
+//  5. Blocks that do not compress are stored.
+// All planner arithmetic is integer (milli-bytes), so output is identical on
+// every host.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <numeric>
+#include <utility>
+#include <vector>
+
+#include "arixv/arixv.h"
+#include "pack.h"
+#include "pack_bulk.h"
+#include "platform.h"
+#include "range_coder.h"
+
+#if !defined(ARIXV_ENCODER) || (ARIXV_ENCODER == 0)
+#error "src/pack_bulk_encode.cpp requires -DARIXV_ENCODER=1"
+#endif
+
+namespace arixv {
+inline namespace v1 {
+namespace pack {
+namespace bulk {
+namespace {
+
+constexpr uint32_t kNgram = 3;
+constexpr size_t kMaxBucketCheck = 16;
+constexpr uint32_t kMaxRunGap = 64;  // never fill more dead IDs in one run
+constexpr uint32_t kDefaultParallelism = 8;
+constexpr uint32_t kDefaultBudgetPct = 150;
+constexpr uint32_t kNone = UINT32_MAX;
+
+uint64_t Mix64(uint64_t h) {
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  h *= 0xc4ceb9fe1a85ec53ull;
+  h ^= h >> 33;
+  return h;
+}
+
+uint64_t HashBytes(const uint8_t* p, size_t n) {
+  uint64_t h = Mix64(n);
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h = Mix64(h ^ w);
+  }
+  for (; i < n; ++i) h = Mix64(h ^ p[i]);
+  return h;
+}
+
+size_t VarSize(uint64_t v) {
+  size_t n = 1;
+  while (v >= 0x80) {
+    v >>= 7;
+    ++n;
+  }
+  return n;
+}
+
+void PutVar(std::vector<uint8_t>& out, uint64_t v) {
+  while (v >= 0x80) {
+    out.push_back(static_cast<uint8_t>(v | 0x80));
+    v >>= 7;
+  }
+  out.push_back(static_cast<uint8_t>(v));
+}
+
+uint64_t ScalePct(uint64_t x, uint64_t pct) {
+  return (x / 100) * pct + (x % 100) * pct / 100;
+}
+
+// ---- Module analysis --------------------------------------------------------
+struct Mod {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  uint64_t hash = 0;
+  bool structural = false;  // ScanIds succeeded: a copy base / delta target
+  std::vector<uint32_t> words;  // whole module, native order
+  std::vector<Frame> frames;
+  std::vector<uint8_t> is_id;   // per body word
+  std::vector<uint32_t> ids;    // ID positions (the normative scan)
+  uint32_t max_id = 0;
+  std::vector<uint64_t> tok;    // per frame, IDs masked
+
+  const uint32_t* Body() const { return words.data() + 5; }
+  uint32_t BodyWords() const {
+    return words.size() > 5 ? static_cast<uint32_t>(words.size() - 5) : 0;
+  }
+  const uint32_t* Inst(uint32_t f) const { return Body() + frames[f].begin; }
+  const uint8_t* Mask(uint32_t f) const {
+    return is_id.data() + frames[f].begin;
+  }
+};
+
+void Analyze(const ModuleView& v, Mod* m) {
+  m->data = v.data;
+  m->size = v.size;
+  m->hash = HashBytes(v.data, v.size);
+  if (!ScanIds(v.data, v.size, &m->ids, &m->max_id, &m->frames)) {
+    m->ids.clear();
+    m->frames.clear();
+    return;
+  }
+  m->structural = true;
+  m->words.resize(v.size / 4);
+  std::memcpy(m->words.data(), v.data, v.size);
+  m->is_id.assign(m->BodyWords(), 0);
+  for (uint32_t p : m->ids) m->is_id[p] = 1;
+  m->tok.resize(m->frames.size());
+  for (uint32_t f = 0; f < m->frames.size(); ++f) {
+    uint64_t h = Mix64(m->frames[f].nwords);
+    const uint32_t* w = m->Inst(f);
+    const uint8_t* mk = m->Mask(f);
+    for (uint32_t i = 0; i < m->frames[f].nwords; ++i) {
+      h = Mix64(h ^ (mk[i] ? 0x100000000ull : uint64_t{w[i]}));
+    }
+    m->tok[f] = h;
+  }
+}
+
+uint64_t NgramKey(const Mod& m, uint32_t f) {
+  uint64_t h = 0;
+  for (uint32_t k = 0; k < kNgram; ++k) h = Mix64(h ^ m.tok[f + k]);
+  return h;
+}
+
+bool SameBytes(const Mod& a, const Mod& b) {
+  return a.size == b.size &&
+         (a.size == 0 || std::memcmp(a.data, b.data, a.size) == 0);
+}
+
+// ---- Similarity order -------------------------------------------------------
+struct Order {
+  std::vector<uint32_t> order;   // every module once
+  std::vector<int64_t> parent;   // most similar earlier module, or -1
+  std::vector<uint64_t> weight;  // parent edge weight
+  std::vector<uint32_t> dup_of;  // first identical module, or kNone
+};
+
+Order SimilarityOrder(const std::vector<Mod>& mods) {
+  const uint32_t n = static_cast<uint32_t>(mods.size());
+  Order res;
+  res.parent.assign(n, -1);
+  res.weight.assign(n, 0);
+  res.dup_of.assign(n, kNone);
+  // Exact duplicates: the lowest-index identical module.
+  {
+    std::vector<uint32_t> idx(n);
+    std::iota(idx.begin(), idx.end(), 0u);
+    std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
+      if (mods[a].hash != mods[b].hash) return mods[a].hash < mods[b].hash;
+      if (mods[a].size != mods[b].size) return mods[a].size < mods[b].size;
+      return a < b;
+    });
+    std::vector<uint32_t> reps;
+    for (size_t r = 0; r < n;) {
+      size_t e = r + 1;
+      while (e < n && mods[idx[e]].hash == mods[idx[r]].hash &&
+             mods[idx[e]].size == mods[idx[r]].size) {
+        ++e;
+      }
+      reps.clear();
+      for (size_t a = r; a < e; ++a) {
+        const uint32_t i = idx[a];
+        bool dup = false;
+        for (uint32_t j : reps) {
+          if (SameBytes(mods[j], mods[i])) {
+            res.dup_of[i] = j;
+            res.parent[i] = j;
+            res.weight[i] = std::max<uint64_t>(1, mods[i].size / 4);
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) reps.push_back(i);
+      }
+      r = e;
+    }
+  }
+  std::vector<uint32_t> ustruct, unonstruct;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (res.dup_of[i] != kNone) continue;
+    if (mods[i].structural && mods[i].frames.size() >= kNgram) {
+      ustruct.push_back(i);
+    } else {
+      unonstruct.push_back(i);
+    }
+  }
+  const uint32_t u_count = static_cast<uint32_t>(ustruct.size());
+  // Inverted n-gram index: groups of 2..95 modules sharing a key.
+  std::vector<std::pair<uint64_t, uint32_t>> inv;
+  {
+    std::vector<uint64_t> keys;
+    for (uint32_t ui = 0; ui < u_count; ++ui) {
+      const Mod& m = mods[ustruct[ui]];
+      const uint32_t nf = static_cast<uint32_t>(m.frames.size());
+      keys.clear();
+      for (uint32_t f = 0; f + kNgram <= nf; ++f) keys.push_back(NgramKey(m, f));
+      std::sort(keys.begin(), keys.end());
+      keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+      for (uint64_t k : keys) inv.push_back({k, ui});
+    }
+    std::sort(inv.begin(), inv.end());
+  }
+  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> buckets(u_count);
+  for (size_t r = 0; r < inv.size();) {
+    size_t e = r + 1;
+    while (e < inv.size() && inv[e].first == inv[r].first) ++e;
+    if (e - r >= 2 && e - r < 96) {
+      for (size_t a = r; a < e; ++a) {
+        buckets[inv[a].second].push_back(
+            {static_cast<uint32_t>(r), static_cast<uint32_t>(e)});
+      }
+    }
+    r = e;
+  }
+  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> adj(u_count);
+  std::vector<uint64_t> degree(u_count, 0);
+  {
+    std::vector<uint32_t> counts(u_count, 0), touched;
+    for (uint32_t ui = 0; ui < u_count; ++ui) {
+      touched.clear();
+      for (const auto& b : buckets[ui]) {
+        for (uint32_t a = b.first; a < b.second; ++a) {
+          const uint32_t vj = inv[a].second;
+          if (vj == ui) continue;
+          if (counts[vj]++ == 0) touched.push_back(vj);
+        }
+      }
+      auto& nb = adj[ui];
+      for (uint32_t vj : touched) {
+        nb.push_back({counts[vj], vj});
+        counts[vj] = 0;
+      }
+      std::sort(nb.begin(), nb.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+      });
+      if (nb.size() > 16) nb.resize(16);
+      for (size_t k = 0; k < std::min<size_t>(nb.size(), 8); ++k) {
+        degree[ui] += nb[k].first;
+      }
+    }
+  }
+  // Prim-style growth: always take the unvisited module with the heaviest
+  // edge to a visited one (lowest index on ties); with none, the unvisited
+  // module of highest degree.
+  std::vector<uint8_t> visited(u_count, 0);
+  std::vector<uint32_t> best_w(u_count, 0);
+  std::vector<int64_t> best_p(u_count, -1);
+  std::vector<uint32_t> by_degree(u_count);
+  std::iota(by_degree.begin(), by_degree.end(), 0u);
+  std::sort(by_degree.begin(), by_degree.end(), [&](uint32_t a, uint32_t b) {
+    return degree[a] != degree[b] ? degree[a] > degree[b] : a < b;
+  });
+  size_t deg_at = 0;
+  // Max-heap of (weight, -index) entries; stale entries are skipped.
+  std::vector<std::pair<uint32_t, int64_t>> heap;
+  std::vector<uint32_t> struct_order;
+  struct_order.reserve(u_count);
+  for (uint32_t step = 0; step < u_count; ++step) {
+    uint32_t pick = kNone;
+    while (!heap.empty()) {
+      std::pop_heap(heap.begin(), heap.end());
+      const auto top = heap.back();
+      heap.pop_back();
+      const uint32_t u = static_cast<uint32_t>(-top.second);
+      if (!visited[u] && best_w[u] == top.first) {
+        pick = u;
+        break;
+      }
+    }
+    if (pick == kNone) {
+      while (visited[by_degree[deg_at]]) ++deg_at;
+      pick = by_degree[deg_at];
+    }
+    visited[pick] = 1;
+    const uint32_t orig = ustruct[pick];
+    struct_order.push_back(orig);
+    if (best_p[pick] >= 0 && best_w[pick] >= 4) {
+      res.parent[orig] = ustruct[static_cast<size_t>(best_p[pick])];
+      res.weight[orig] = best_w[pick];
+    }
+    for (const auto& e : adj[pick]) {
+      if (!visited[e.second] && e.first > best_w[e.second]) {
+        best_w[e.second] = e.first;
+        best_p[e.second] = pick;
+        heap.push_back({e.first, -static_cast<int64_t>(e.second)});
+        std::push_heap(heap.begin(), heap.end());
+      }
+    }
+  }
+  std::vector<std::vector<uint32_t>> dups(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (res.dup_of[i] != kNone) dups[res.dup_of[i]].push_back(i);
+  }
+  res.order.reserve(n);
+  for (const auto* list : {&struct_order, &unonstruct}) {
+    for (uint32_t u : *list) {
+      res.order.push_back(u);
+      for (uint32_t d : dups[u]) res.order.push_back(d);
+    }
+  }
+  return res;
+}
+
+// ---- Delta plans ------------------------------------------------------------
+struct Run {
+  uint32_t start, count;
+  int32_t delta;
+};
+struct Override {
+  uint32_t id, target;
+};
+struct BasePlan {
+  uint32_t local = 0;  // global member index within the block's view
+  bool remap = false;
+  std::vector<Run> runs;
+  std::vector<Override> ovs;
+};
+struct Patch {
+  uint32_t off, new_word, cur_word;
+};
+struct Span {
+  bool copy = false;
+  uint32_t slot = 0, src = 0, len = 0;
+  std::vector<Patch> patches;
+};
+struct DeltaPlan {
+  bool use = false;
+  std::vector<BasePlan> bases;
+  bool same_hdr = true;
+  uint32_t w1 = 0, w2 = 0, w4 = 0;
+  int32_t bound_delta = 0;
+  std::vector<Span> spans;
+  std::vector<uint32_t> residual;
+  uint64_t copied = 0;
+};
+
+// Byte size of the plan's commands as plain varints: the planner's cost
+// model (the range-coded stream is about 0.72 of it).
+size_t EstimateBytes(const DeltaPlan& dp, uint32_t g) {
+  size_t sz = VarSize(dp.bases.size());
+  for (const BasePlan& b : dp.bases) sz += VarSize(g - b.local);
+  sz += 1 + (dp.same_hdr ? 0
+                         : VarSize(dp.w1) + VarSize(dp.w2) + VarSize(dp.w4));
+  sz += VarSize(ZigZag(dp.bound_delta));
+  for (const BasePlan& b : dp.bases) {
+    sz += 1;
+    if (!b.remap) continue;
+    sz += VarSize(b.runs.size());
+    uint32_t prev_end = 0;
+    int32_t prev_d = 0;
+    for (const Run& r : b.runs) {
+      sz += VarSize(r.start - prev_end) + VarSize(r.count - 1) +
+            VarSize(ZigZag(static_cast<int32_t>(static_cast<uint32_t>(r.delta) -
+                                                static_cast<uint32_t>(prev_d))));
+      prev_end = r.start + r.count;
+      prev_d = r.delta;
+    }
+    sz += VarSize(b.ovs.size());
+    uint32_t prev = 0;
+    int32_t prev_od = 0;
+    for (size_t i = 0; i < b.ovs.size(); ++i) {
+      const Override& o = b.ovs[i];
+      sz += VarSize(i == 0 ? o.id : o.id - prev - 1);
+      const int32_t d = static_cast<int32_t>(o.target - o.id);
+      sz += VarSize(ZigZag(static_cast<int32_t>(static_cast<uint32_t>(d) -
+                                                static_cast<uint32_t>(prev_od))));
+      prev = o.id;
+      prev_od = d;
+    }
+  }
+  uint32_t cur = 0;
+  std::vector<uint32_t> expected(dp.bases.size(), 0), pdelta(dp.bases.size(), 0);
+  for (const Span& sp : dp.spans) {
+    if (!sp.copy) {
+      sz += VarSize(uint64_t{sp.len} << 2);
+      continue;
+    }
+    if (sp.slot != cur) {
+      sz += VarSize((uint64_t{sp.slot} << 2) | 3);
+      cur = sp.slot;
+    }
+    sz += VarSize((uint64_t{sp.len} << 2) | 1);
+    sz += VarSize(ZigZag(static_cast<int32_t>(sp.src - expected[cur])));
+    expected[cur] = sp.src + sp.len;
+    if (sp.patches.empty()) continue;
+    sz += VarSize(sp.patches.size());
+    uint32_t prev = 0;
+    for (size_t i = 0; i < sp.patches.size(); ++i) {
+      const Patch& p = sp.patches[i];
+      const uint32_t skip = i == 0 ? p.off : p.off - prev - 1;
+      prev = p.off;
+      const uint32_t delta = p.new_word - p.cur_word;
+      if (delta == pdelta[cur]) {
+        sz += VarSize(uint64_t{skip} << 1);
+      } else {
+        sz += VarSize(uint64_t{skip} << 1) +
+              VarSize(ZigZag(static_cast<int32_t>(delta)));
+        pdelta[cur] = delta;
+      }
+    }
+  }
+  return sz;
+}
+
+size_t RemapBytes(const std::vector<Run>& runs,
+                  const std::vector<Override>& ovs) {
+  size_t sz = 1 + VarSize(runs.size()) + VarSize(ovs.size());
+  uint32_t prev_end = 0;
+  int32_t prev_d = 0;
+  for (const Run& r : runs) {
+    sz += VarSize(r.start - prev_end) + VarSize(r.count - 1) +
+          VarSize(ZigZag(static_cast<int32_t>(static_cast<uint32_t>(r.delta) -
+                                              static_cast<uint32_t>(prev_d))));
+    prev_end = r.start + r.count;
+    prev_d = r.delta;
+  }
+  uint32_t prev = 0;
+  int32_t prev_od = 0;
+  for (size_t i = 0; i < ovs.size(); ++i) {
+    sz += VarSize(i == 0 ? ovs[i].id : ovs[i].id - prev - 1);
+    const int32_t d = static_cast<int32_t>(ovs[i].target - ovs[i].id);
+    sz += VarSize(ZigZag(static_cast<int32_t>(static_cast<uint32_t>(d) -
+                                              static_cast<uint32_t>(prev_od))));
+    prev = ovs[i].id;
+    prev_od = d;
+  }
+  return sz;
+}
+
+// Piecewise-constant ID map (delta runs plus point overrides) from the
+// observed (base ID, target ID) pairs of the copied spans. Leaves `remap`
+// false when sparse patches alone are estimated to be cheaper.
+void BuildRemap(std::vector<std::pair<uint32_t, uint32_t>>& pairs,
+                BasePlan* bp, std::vector<uint32_t>* map, uint32_t map_size) {
+  bp->runs.clear();
+  bp->ovs.clear();
+  bp->remap = false;
+  size_t raw_diffs = 0;
+  for (const auto& pr : pairs) raw_diffs += pr.first != pr.second;
+  if (raw_diffs == 0) return;
+  std::sort(pairs.begin(), pairs.end());
+  struct Active {
+    uint32_t b, t;
+    int32_t d;
+  };
+  std::vector<Active> act;
+  size_t errs = 0;
+  for (size_t i = 0; i < pairs.size();) {
+    size_t j = i;
+    while (j < pairs.size() && pairs[j].first == pairs[i].first) ++j;
+    uint32_t best_t = pairs[i].second;
+    size_t best = 0;
+    for (size_t k = i; k < j;) {
+      size_t m = k;
+      while (m < j && pairs[m].second == pairs[k].second) ++m;
+      if (m - k > best) {
+        best = m - k;
+        best_t = pairs[k].second;
+      }
+      k = m;
+    }
+    act.push_back({pairs[i].first, best_t,
+                   static_cast<int32_t>(best_t - pairs[i].first)});
+    errs += (j - i) - best;
+    i = j;
+  }
+  // Isolated glitches inside a run become overrides.
+  std::vector<uint8_t> ov(act.size(), 0);
+  for (size_t i = 1; i + 1 < act.size(); ++i) {
+    if (act[i - 1].d == act[i + 1].d && act[i].d != act[i - 1].d &&
+        act[i + 1].b - act[i - 1].b <= kMaxRunGap && !ov[i - 1]) {
+      ov[i] = 1;
+    }
+  }
+  // Equal-delta neighbours (gaps up to kMaxRunGap) collapse into runs.
+  for (size_t i = 0; i < act.size();) {
+    if (ov[i]) {
+      ++i;
+      continue;
+    }
+    const int32_t d = act[i].d;
+    const uint32_t start = act[i].b;
+    uint32_t end = start;
+    size_t in_run = 1;
+    size_t j = i + 1;
+    while (j < act.size()) {
+      if (ov[j]) {
+        size_t next = j + 1;
+        while (next < act.size() && ov[next]) ++next;
+        if (next < act.size() && act[next].d == d &&
+            act[next].b - end <= kMaxRunGap) {
+          j = next;
+          end = act[j].b;
+          ++in_run;
+          ++j;
+          continue;
+        }
+        break;
+      }
+      if (act[j].d != d || act[j].b - end > kMaxRunGap) break;
+      end = act[j].b;
+      ++in_run;
+      ++j;
+    }
+    if (d != 0) {
+      if (in_run == 1) {
+        bp->ovs.push_back({start, act[i].t});
+      } else {
+        bp->runs.push_back({start, end - start + 1, d});
+      }
+    }
+    i = j;
+  }
+  for (size_t k = 0; k < act.size(); ++k) {
+    if (ov[k] && act[k].d != 0) bp->ovs.push_back({act[k].b, act[k].t});
+  }
+  std::sort(bp->ovs.begin(), bp->ovs.end(),
+            [](const Override& a, const Override& b) { return a.id < b.id; });
+  if (RemapBytes(bp->runs, bp->ovs) + errs * 3 >= raw_diffs * 2) {
+    bp->runs.clear();
+    bp->ovs.clear();
+    return;
+  }
+  bp->remap = true;
+  map->resize(map_size);
+  for (uint32_t i = 0; i < map_size; ++i) (*map)[i] = i;
+  for (const Run& r : bp->runs) {
+    for (uint32_t b = r.start; b < r.start + r.count; ++b) {
+      (*map)[b] = b + static_cast<uint32_t>(r.delta);
+    }
+  }
+  for (const Override& o : bp->ovs) (*map)[o.id] = o.target;
+}
+
+// ---- Matcher ----------------------------------------------------------------
+bool SameStrict(const Mod& a, uint32_t fa, const Mod& b, uint32_t fb) {
+  if (a.tok[fa] != b.tok[fb]) return false;
+  const uint32_t nw = a.frames[fa].nwords;
+  if (nw != b.frames[fb].nwords) return false;
+  const uint32_t* wa = a.Inst(fa);
+  const uint32_t* wb = b.Inst(fb);
+  const uint8_t* ma = a.Mask(fa);
+  const uint8_t* mb = b.Mask(fb);
+  for (uint32_t i = 0; i < nw; ++i) {
+    if (ma[i] != mb[i] || (!ma[i] && wa[i] != wb[i])) return false;
+  }
+  return true;
+}
+
+// Literal (non-ID) words that differ, or -1 if the opcodes differ.
+int LiteralDiffs(const Mod& a, uint32_t fa, const Mod& b, uint32_t fb) {
+  const uint32_t* wa = a.Inst(fa);
+  const uint32_t* wb = b.Inst(fb);
+  if (wa[0] != wb[0]) return -1;
+  const uint8_t* ma = a.Mask(fa);
+  const uint8_t* mb = b.Mask(fb);
+  int diffs = 0;
+  for (uint32_t i = 1; i < a.frames[fa].nwords; ++i) {
+    diffs += ma[i] != mb[i] || (!ma[i] && wa[i] != wb[i]);
+  }
+  return diffs;
+}
+
+// Open-addressing map from n-gram key to a list of (base, frame) sites.
+class Index {
+ public:
+  struct Site {
+    uint32_t base, frame;
+  };
+  void Add(uint64_t key, Site s) {
+    if ((used_ + 1) * 2 > keys_.size()) Grow();
+    size_t i = Slot(key);
+    if (lists_idx_[i] == kNone) {
+      keys_[i] = key;
+      lists_idx_[i] = static_cast<uint32_t>(lists_.size());
+      lists_.emplace_back();
+      ++used_;
+    }
+    auto& l = lists_[lists_idx_[i]];
+    if (l.size() < 256) l.push_back(s);
+  }
+  const std::vector<Site>* Find(uint64_t key) const {
+    if (keys_.empty()) return nullptr;
+    const size_t i = Slot(key);
+    return lists_idx_[i] == kNone ? nullptr : &lists_[lists_idx_[i]];
+  }
+
+ private:
+  size_t Slot(uint64_t key) const {
+    const size_t mask = keys_.size() - 1;
+    size_t i = static_cast<size_t>(Mix64(key)) & mask;
+    while (lists_idx_[i] != kNone && keys_[i] != key) i = (i + 1) & mask;
+    return i;
+  }
+  void Grow() {
+    const size_t cap = keys_.empty() ? 1024 : keys_.size() * 2;
+    std::vector<uint64_t> old_keys = std::move(keys_);
+    std::vector<uint32_t> old_idx = std::move(lists_idx_);
+    keys_.assign(cap, 0);
+    lists_idx_.assign(cap, kNone);
+    for (size_t i = 0; i < old_keys.size(); ++i) {
+      if (old_idx[i] == kNone) continue;
+      const size_t s = Slot(old_keys[i]);
+      keys_[s] = old_keys[i];
+      lists_idx_[s] = old_idx[i];
+    }
+  }
+  std::vector<uint64_t> keys_;
+  std::vector<uint32_t> lists_idx_;
+  std::vector<std::vector<Site>> lists_;
+  size_t used_ = 0;
+};
+
+// A copy base as the decoder sees it: the module and its ID positions
+// (ScanIds for standalone members, inherited for delta members, §6.2).
+struct BaseView {
+  const Mod* mod = nullptr;
+  const std::vector<uint32_t>* ids = nullptr;
+  uint32_t max_id = 0;
+};
+
+class Matcher {
+ public:
+  void AddBase(uint32_t local, const BaseView& v) {
+    const Mod* m = v.mod;
+    if (bases_.size() <= local) {
+      bases_.resize(local + 1, nullptr);
+      views_.resize(local + 1);
+    }
+    bases_[local] = m;
+    views_[local] = v;
+    if (!m->structural) return;
+    const uint32_t nf = static_cast<uint32_t>(m->frames.size());
+    for (uint32_t f = 0; f + kNgram <= nf; ++f) {
+      index_.Add(NgramKey(*m, f), {local, f});
+    }
+  }
+  // `bpw` is the target's standalone ARX2 cost in milli-bytes per body word.
+  void Plan(const Mod& t, uint32_t hint, int64_t bpw, DeltaPlan* out) const;
+
+ private:
+  std::vector<const Mod*> bases_;
+  std::vector<BaseView> views_;
+  Index index_;
+};
+
+struct Cand {
+  uint32_t t_inst, t_len, base, b_inst;
+};
+
+void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
+                   DeltaPlan* out) const {
+  *out = DeltaPlan{};
+  if (!t.structural || t.frames.empty() || bases_.empty()) return;
+  const uint32_t nf = static_cast<uint32_t>(t.frames.size());
+  const int64_t bpw = std::min<int64_t>(1100, std::max<int64_t>(300, bpw_in));
+  std::vector<Cand> copies;
+  std::vector<uint8_t> used(bases_.size(), 0);
+  // Milli-byte gain of copying from (base, bpos) at tpos; *len gets the
+  // best length (0 if none pays).
+  auto eval = [&](uint32_t tpos, uint32_t bl, uint32_t bpos, bool rep,
+                  uint32_t* len) -> int64_t {
+    *len = 0;
+    const Mod* b = bases_[bl];
+    if (!b || !b->structural) return 0;
+    const uint32_t limit = std::min<uint32_t>(
+        nf - tpos, static_cast<uint32_t>(b->frames.size()) - bpos);
+    int64_t score = rep ? -2500 : -4500;
+    if (!used[bl]) score -= copies.empty() && bl == hint ? 1000 : 10000;
+    int64_t best = 0;
+    int consec = 0;
+    int32_t run_delta = 0;
+    bool have_delta = false;
+    for (uint32_t j = 0; j < limit; ++j) {
+      const uint32_t tf = tpos + j, bf = bpos + j;
+      const uint32_t nw = t.frames[tf].nwords;
+      if (nw != b->frames[bf].nwords) break;
+      int lit = 0;
+      if (SameStrict(t, tf, *b, bf)) {
+        consec = 0;
+      } else {
+        lit = LiteralDiffs(t, tf, *b, bf);
+        if (lit < 0 || lit > 1 || ++consec > 1) break;
+      }
+      int64_t cost = int64_t{lit} * 3000;
+      const uint32_t* tw = t.Inst(tf);
+      const uint32_t* bw = b->Inst(bf);
+      const uint8_t* tm = t.Mask(tf);
+      for (uint32_t w = 1; w < nw; ++w) {
+        if (!tm[w]) continue;
+        const int32_t d = static_cast<int32_t>(tw[w] - bw[w]);
+        if (d == 0) continue;
+        if (!have_delta || d != run_delta) {
+          const int64_t ad = d < 0 ? -int64_t{d} : int64_t{d};
+          cost += ad > 256 ? 1100 : 350;
+          run_delta = d;
+          have_delta = true;
+        } else {
+          cost += 40;
+        }
+      }
+      score += 250 + bpw * nw - cost;
+      const uint32_t cur = j + 1;
+      if (cur >= (rep ? 2u : kNgram) && score > best) {
+        best = score;
+        *len = cur;
+      }
+    }
+    return best;
+  };
+  bool have_rep = false;
+  uint32_t rep_base = 0, rep_inst = 0;
+  for (uint32_t pos = 0; pos < nf;) {
+    int64_t best = 0;
+    uint32_t best_len = 0, best_base = 0, best_bpos = 0;
+    auto consider = [&](uint32_t bl, uint32_t bpos, bool rep) {
+      uint32_t len = 0;
+      const int64_t sc = eval(pos, bl, bpos, rep, &len);
+      if (len > 0 && sc > best) {
+        best = sc;
+        best_len = len;
+        best_base = bl;
+        best_bpos = bpos;
+      }
+    };
+    if (have_rep) {
+      const uint32_t rnf = static_cast<uint32_t>(bases_[rep_base]->frames.size());
+      for (uint32_t skip = 0; skip <= 4 && rep_inst + skip < rnf; ++skip) {
+        consider(rep_base, rep_inst + skip, true);
+      }
+    }
+    if (pos + kNgram <= nf) {
+      if (const auto* sites = index_.Find(NgramKey(t, pos))) {
+        if (hint != kNone) {
+          size_t checked = 0;
+          for (size_t i = sites->size(); i-- > 0 && checked < 6;) {
+            if ((*sites)[i].base != hint) continue;
+            ++checked;
+            consider((*sites)[i].base, (*sites)[i].frame, false);
+          }
+        }
+        size_t checked = 0;
+        for (size_t i = sites->size(); i-- > 0 && checked < kMaxBucketCheck;
+             ++checked) {
+          consider((*sites)[i].base, (*sites)[i].frame, false);
+        }
+      }
+    }
+    if (best_len > 0 && best > 0) {
+      copies.push_back({pos, best_len, best_base, best_bpos});
+      used[best_base] = 1;
+      pos += best_len;
+      have_rep = true;
+      rep_base = best_base;
+      rep_inst = best_bpos + best_len;
+    } else {
+      ++pos;
+    }
+  }
+  if (copies.empty()) return;
+  auto words_of = [&](const Cand& c) {
+    const Frame& last = t.frames[c.t_inst + c.t_len - 1];
+    return uint64_t{last.begin + last.nwords - t.frames[c.t_inst].begin};
+  };
+  // Bases by copied words (most first, lowest index on ties); at most
+  // kMaxBases, copies from the others become literal spans.
+  std::vector<std::pair<uint64_t, uint32_t>> by_base;
+  {
+    std::vector<uint64_t> per(bases_.size(), 0);
+    for (const Cand& c : copies) per[c.base] += words_of(c);
+    for (uint32_t b = 0; b < per.size(); ++b) {
+      if (per[b]) by_base.push_back({per[b], b});
+    }
+    std::sort(by_base.begin(), by_base.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    if (by_base.size() > kMaxBases) {
+      by_base.resize(kMaxBases);
+      std::vector<uint8_t> keep(bases_.size(), 0);
+      for (const auto& b : by_base) keep[b.second] = 1;
+      copies.erase(std::remove_if(copies.begin(), copies.end(),
+                                  [&](const Cand& c) { return !keep[c.base]; }),
+                   copies.end());
+    }
+  }
+  uint64_t total = 0;
+  for (const Cand& c : copies) total += words_of(c);
+  if (total * 6 < t.BodyWords()) return;
+  std::vector<uint32_t> slot_of(bases_.size(), kNone);
+  out->bases.resize(by_base.size());
+  for (uint32_t s = 0; s < by_base.size(); ++s) {
+    out->bases[s].local = by_base[s].second;
+    slot_of[by_base[s].second] = s;
+  }
+  const Mod& b0 = *bases_[out->bases[0].local];
+  out->same_hdr = t.words[1] == b0.words[1] && t.words[2] == b0.words[2] &&
+                  t.words[4] == b0.words[4];
+  out->w1 = t.words[1];
+  out->w2 = t.words[2];
+  out->w4 = t.words[4];
+  out->bound_delta = static_cast<int32_t>(t.words[3] - b0.words[3]);
+  // ID remap per base from the pairs its copies observe.
+  std::vector<std::vector<uint32_t>> maps(out->bases.size());
+  {
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> pairs(
+        out->bases.size());
+    for (const Cand& c : copies) {
+      const Mod& b = *bases_[c.base];
+      const std::vector<uint32_t>& ids = *views_[c.base].ids;
+      const uint32_t bw = b.frames[c.b_inst].begin;
+      const uint32_t tw = t.frames[c.t_inst].begin;
+      const uint32_t len = static_cast<uint32_t>(words_of(c));
+      auto it = std::lower_bound(ids.begin(), ids.end(), bw);
+      auto end = std::lower_bound(it, ids.end(), bw + len);
+      auto& pr = pairs[slot_of[c.base]];
+      for (; it != end; ++it) {
+        pr.push_back({b.Body()[*it], t.Body()[tw + (*it - bw)]});
+      }
+    }
+    for (size_t s = 0; s < out->bases.size(); ++s) {
+      BuildRemap(pairs[s], &out->bases[s], &maps[s],
+                 views_[out->bases[s].local].max_id + 1);
+    }
+  }
+  // Spans: literal gaps go to the residual; copies are simulated exactly as
+  // the decoder runs them and every differing word becomes a patch.
+  uint32_t at = 0;
+  const uint32_t body = t.BodyWords();
+  std::vector<uint32_t> sim;
+  for (const Cand& c : copies) {
+    const uint32_t tw = t.frames[c.t_inst].begin;
+    const uint32_t len = static_cast<uint32_t>(words_of(c));
+    if (tw > at) {
+      Span lit;
+      lit.len = tw - at;
+      out->spans.push_back(std::move(lit));
+      out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + tw);
+    }
+    const uint32_t s = slot_of[c.base];
+    const Mod& b = *bases_[c.base];
+    const uint32_t bw = b.frames[c.b_inst].begin;
+    sim.assign(b.Body() + bw, b.Body() + bw + len);
+    if (out->bases[s].remap) {
+      const std::vector<uint32_t>& ids = *views_[c.base].ids;
+      auto it = std::lower_bound(ids.begin(), ids.end(), bw);
+      auto end = std::lower_bound(it, ids.end(), bw + len);
+      for (; it != end; ++it) sim[*it - bw] = maps[s][b.Body()[*it]];
+    }
+    Span sp;
+    sp.copy = true;
+    sp.slot = s;
+    sp.src = bw;
+    sp.len = len;
+    const uint32_t* tgt = t.Body() + tw;
+    for (uint32_t i = 0; i < len; ++i) {
+      if (sim[i] != tgt[i]) sp.patches.push_back({i, tgt[i], sim[i]});
+    }
+    out->copied += len;
+    out->spans.push_back(std::move(sp));
+    at = tw + len;
+  }
+  if (at < body) {
+    Span lit;
+    lit.len = body - at;
+    out->spans.push_back(std::move(lit));
+    out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + body);
+  }
+  out->use = true;
+}
+
+// ---- Command stream ---------------------------------------------------------
+void EncodeDelta(const DeltaPlan& dp, uint32_t g, RangeEncoder& rc,
+                 Models& md) {
+  EncGamma(rc, md.num_bases, static_cast<uint32_t>(dp.bases.size()));
+  for (const BasePlan& b : dp.bases) EncGamma(rc, md.base_dist, g - b.local);
+  rc.EncodeBit(md.same_hdr, dp.same_hdr ? 1 : 0);
+  if (!dp.same_hdr) {
+    EncFull(rc, md.hdr_word, dp.w1);
+    EncFull(rc, md.hdr_word, dp.w2);
+    EncFull(rc, md.hdr_word, dp.w4);
+  }
+  EncFull(rc, md.bound_delta, ZigZag(dp.bound_delta));
+  for (const BasePlan& b : dp.bases) {
+    rc.EncodeBit(md.uses_remap, b.remap ? 1 : 0);
+    if (!b.remap) continue;
+    EncU32(rc, md.num_runs, static_cast<uint32_t>(b.runs.size()));
+    uint32_t prev_end = 0, prev_d = 0;
+    for (const Run& r : b.runs) {
+      EncU32(rc, md.run_skip, r.start - prev_end);
+      EncGamma(rc, md.run_count, r.count);
+      EncFull(rc, md.run_ddelta,
+              ZigZag(static_cast<int32_t>(static_cast<uint32_t>(r.delta) -
+                                          prev_d)));
+      prev_end = r.start + r.count;
+      prev_d = static_cast<uint32_t>(r.delta);
+    }
+    EncU32(rc, md.num_overrides, static_cast<uint32_t>(b.ovs.size()));
+    uint32_t prev = 0, prev_od = 0;
+    for (size_t i = 0; i < b.ovs.size(); ++i) {
+      const Override& o = b.ovs[i];
+      EncU32(rc, md.ov_skip, i == 0 ? o.id : o.id - prev - 1);
+      const uint32_t d = o.target - o.id;
+      EncFull(rc, md.ov_delta, ZigZag(static_cast<int32_t>(d - prev_od)));
+      prev = o.id;
+      prev_od = d;
+    }
+  }
+  const size_t nb = dp.bases.size();
+  std::vector<uint32_t> expected(nb, 0), pdelta(nb, 0);
+  uint32_t cur = 0;
+  int prev_copy = 0;
+  for (const Span& sp : dp.spans) {
+    rc.EncodeBit(md.span_is_copy[prev_copy], sp.copy ? 1 : 0);
+    prev_copy = sp.copy ? 1 : 0;
+    if (!sp.copy) {
+      EncGamma(rc, md.span_len[0], sp.len);
+      continue;
+    }
+    if (nb > 1) {
+      rc.EncodeBit(md.switch_base, sp.slot != cur ? 1 : 0);
+      if (sp.slot != cur) {
+        EncU32(rc, md.base_slot, sp.slot);
+        cur = sp.slot;
+      }
+    }
+    EncGamma(rc, md.span_len[1], sp.len);
+    const uint32_t sdiff = sp.src - expected[cur];
+    rc.EncodeBit(md.src_is_expected, sdiff == 0 ? 1 : 0);
+    if (sdiff) EncFull(rc, md.src_delta, ZigZag(static_cast<int32_t>(sdiff)));
+    expected[cur] = sp.src + sp.len;
+    rc.EncodeBit(md.has_patches, sp.patches.empty() ? 0 : 1);
+    if (sp.patches.empty()) continue;
+    EncGamma(rc, md.num_patches, static_cast<uint32_t>(sp.patches.size()));
+    uint32_t prev = 0;
+    for (size_t i = 0; i < sp.patches.size(); ++i) {
+      const Patch& p = sp.patches[i];
+      EncU32(rc, md.patch_skip, i == 0 ? p.off : p.off - prev - 1);
+      prev = p.off;
+      const uint32_t delta = p.new_word - p.cur_word;
+      if (delta == pdelta[cur]) {
+        rc.EncodeBit(md.patch_same_delta, 1);
+      } else {
+        rc.EncodeBit(md.patch_same_delta, 0);
+        EncFull(rc, md.patch_delta, ZigZag(static_cast<int32_t>(delta)));
+        pdelta[cur] = delta;
+      }
+    }
+  }
+}
+
+bool Arx2Encode(const uint8_t* data, size_t size, std::vector<uint8_t>* out) {
+  size_t cap = arixv_encode_bound(size, nullptr);
+  if (cap == 0) return false;
+  out->resize(cap);
+  if (arixv_encode(data, size, out->data(), &cap, nullptr) != ARIXV_STATUS_OK) {
+    return false;
+  }
+  out->resize(cap);
+  return true;
+}
+
+enum Kind : uint8_t { kEmpty, kDup, kDelta, kArx2 };
+
+// Codes one block. `shared` are the stage-1 modules (global indices
+// [0, ns)); `members` the block's modules in coding order. Returns false
+// only on an internal error.
+bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
+                 const std::vector<uint32_t>& shared,
+                 const std::vector<uint32_t>& members,
+                 std::vector<std::vector<uint8_t>>& arx2,
+                 std::vector<uint8_t>* payload, EncodeStats* st) {
+  const uint32_t ns = static_cast<uint32_t>(shared.size());
+  const uint32_t m = static_cast<uint32_t>(members.size());
+  Matcher matcher;
+  std::vector<uint32_t> local_of(mods.size(), kNone);
+  std::vector<uint32_t> visible;  // global index -> module
+  std::vector<BaseView> views(ns + m);
+  std::vector<std::vector<uint32_t>> inherited(m);  // delta members' IDs
+  for (uint32_t s = 0; s < ns; ++s) {
+    const Mod& sm = mods[shared[s]];
+    local_of[shared[s]] = s;
+    visible.push_back(shared[s]);
+    views[s] = {&sm, &sm.ids, sm.max_id};
+    matcher.AddBase(s, views[s]);
+  }
+  // Visible members by content hash, for duplicates.
+  Index seen;
+  for (uint32_t s = 0; s < ns; ++s) seen.Add(mods[shared[s]].hash, {s, 0});
+  std::vector<Kind> kind(m, kArx2);
+  std::vector<uint32_t> dup_src(m, 0);
+  std::vector<DeltaPlan> plans(m);
+  for (uint32_t k = 0; k < m; ++k) {
+    const uint32_t u = members[k];
+    const uint32_t g = ns + k;
+    const Mod& t = mods[u];
+    visible.push_back(u);
+    local_of[u] = g;
+    if (t.size == 0) {
+      kind[k] = kEmpty;
+      continue;
+    }
+    bool dup = false;
+    if (const auto* same = seen.Find(t.hash)) {
+      for (const Index::Site& sv : *same) {
+        if (SameBytes(mods[visible[sv.base]], t)) {
+          kind[k] = kDup;
+          dup_src[k] = sv.base;
+          dup = true;
+          break;
+        }
+      }
+    }
+    if (dup) continue;
+    seen.Add(t.hash, {g, 0});
+    if (arx2[u].empty() && !Arx2Encode(t.data, t.size, &arx2[u])) return false;
+    const size_t sa = arx2[u].size();
+    const int64_t bpw = t.BodyWords() ? static_cast<int64_t>(sa) * 1000 /
+                                            t.BodyWords()
+                                      : 550;
+    uint32_t hint = kNone;
+    if (ord.parent[u] >= 0) hint = local_of[static_cast<size_t>(ord.parent[u])];
+    if (hint != kNone && hint >= g) hint = kNone;
+    matcher.Plan(t, hint, bpw, &plans[k]);
+    DeltaPlan& dp = plans[k];
+    if (dp.use) {
+      const int64_t cmd = static_cast<int64_t>(EstimateBytes(dp, g)) * 720;
+      const int64_t res =
+          static_cast<int64_t>(dp.residual.size()) * bpw * 115 / 100;
+      if (cmd + res >= static_cast<int64_t>(sa) * 1000 + 4000) dp.use = false;
+    }
+    views[g] = {&t, &t.ids, t.max_id};
+    if (dp.use) {
+      kind[k] = kDelta;
+      // ID positions exactly as the decoder derives them (§6.2).
+      std::vector<uint32_t>& pos = inherited[k];
+      uint32_t max_id = 0, at = 0;
+      const uint8_t* body = reinterpret_cast<const uint8_t*>(t.Body());
+      for (const Span& sp : dp.spans) {
+        if (!sp.copy) {
+          ScanRange(body, at, sp.len, &pos, &max_id);
+        } else {
+          const std::vector<uint32_t>& ids = *views[dp.bases[sp.slot].local].ids;
+          auto it = std::lower_bound(ids.begin(), ids.end(), sp.src);
+          for (; it != ids.end() && *it - sp.src < sp.len; ++it) {
+            const uint32_t q = at + (*it - sp.src);
+            const uint32_t v = t.Body()[q];
+            if (v < kMaxMapId) {
+              pos.push_back(q);
+              max_id = std::max(max_id, v);
+            }
+          }
+        }
+        at += sp.len;
+      }
+      views[g] = {&t, &pos, max_id};
+    }
+    matcher.AddBase(g, views[g]);
+  }
+  // Shared residual: a synthetic SPIR-V module of every literal span.
+  std::vector<uint32_t> res;
+  uint32_t bound = 1;
+  for (uint32_t k = 0; k < m; ++k) {
+    if (kind[k] != kDelta || plans[k].residual.empty()) continue;
+    const Mod& t = mods[members[k]];
+    if (res.empty()) res = {kSpirvMagic, t.words[1], t.words[2], 0, 0};
+    bound = std::max(bound, t.words[3]);
+    res.insert(res.end(), plans[k].residual.begin(), plans[k].residual.end());
+  }
+  std::vector<uint8_t> res_blob;
+  if (!res.empty()) {
+    res[3] = bound;
+    if (!Arx2Encode(reinterpret_cast<const uint8_t*>(res.data()),
+                    res.size() * 4, &res_blob)) {
+      return false;
+    }
+  }
+  std::vector<uint8_t> cmd;
+  {
+    RangeEncoder rc(cmd);
+    std::vector<Models> storage(1);
+    Models& md = storage[0];
+    rc.EncodeBit(md.has_residual, res.empty() ? 0 : 1);
+    if (!res.empty()) {
+      EncGamma(rc, md.residual_words, static_cast<uint32_t>(res.size() - 5));
+      EncGamma(rc, md.residual_len, static_cast<uint32_t>(res_blob.size()));
+    }
+    for (uint32_t k = 0; k < m; ++k) {
+      const uint32_t g = ns + k;
+      const Mod& t = mods[members[k]];
+      if (kind[k] == kEmpty) continue;
+      if (g > 0) rc.EncodeBit(md.dup, kind[k] == kDup ? 1 : 0);
+      if (kind[k] == kDup) {
+        EncGamma(rc, md.dup_dist, g - dup_src[k]);
+        continue;
+      }
+      if (t.size >= 20 && t.size % 4 == 0) {
+        rc.EncodeBit(md.delta, kind[k] == kDelta ? 1 : 0);
+      }
+      if (kind[k] == kDelta) {
+        EncodeDelta(plans[k], g, rc, md);
+      } else {
+        EncGamma(rc, md.arx2_len,
+                 static_cast<uint32_t>(arx2[members[k]].size()));
+      }
+    }
+    rc.Flush();
+  }
+  payload->clear();
+  PutVar(*payload, cmd.size());
+  payload->insert(payload->end(), cmd.begin(), cmd.end());
+  payload->insert(payload->end(), res_blob.begin(), res_blob.end());
+  for (uint32_t k = 0; k < m; ++k) {
+    if (kind[k] != kArx2) continue;
+    const auto& b = arx2[members[k]];
+    payload->insert(payload->end(), b.begin(), b.end());
+  }
+  if (st) {
+    st->bulk_cmd_bytes += cmd.size();
+    st->bulk_residual_bytes += res_blob.size();
+    if (!res.empty()) st->bulk_residual_words += res.size() - 5;
+    for (uint32_t k = 0; k < m; ++k) {
+      switch (kind[k]) {
+        case kDup: ++st->bulk_dup; break;
+        case kDelta:
+          ++st->bulk_delta;
+          st->bulk_copied_words += plans[k].copied;
+          st->bulk_multi_base += plans[k].bases.size() > 1;
+          for (const BasePlan& b : plans[k].bases) {
+            st->bulk_remap_bases += b.remap;
+          }
+          for (const Span& sp : plans[k].spans) {
+            st->bulk_patches += sp.patches.size();
+          }
+          break;
+        case kArx2:
+          ++st->bulk_arx2;
+          st->bulk_arx2_bytes += arx2[members[k]].size();
+          break;
+        default: break;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+arixv_status Encode(const ModuleView* modules, size_t count,
+                    const EncodeParams& params, std::vector<uint8_t>* out,
+                    EncodeStats* stats) {
+  EncodeStats local;
+  EncodeStats& st = stats ? *stats : local;
+  st = EncodeStats{};
+  out->clear();
+  std::vector<Mod> mods(count);
+  uint64_t total = 0, largest = 0;
+  for (size_t k = 0; k < count; ++k) {
+    Analyze(modules[k], &mods[k]);
+    total += modules[k].size;
+    largest = std::max<uint64_t>(largest, modules[k].size);
+  }
+  const Order ord = SimilarityOrder(mods);
+  const uint64_t par = std::min<uint64_t>(
+      params.parallelism ? params.parallelism : kDefaultParallelism, count);
+  const uint64_t budget =
+      params.latency_budget_pct ? params.latency_budget_pct : kDefaultBudgetPct;
+  // Stage 1: the modules most copied from (support), one per block, at most
+  // P/2 and a quarter of the set, each within (B - 1) * F bytes.
+  std::vector<uint32_t> s1;
+  std::vector<uint8_t> in_s1(count, 0);
+  if (par > 1 && count >= 4) {
+    std::vector<uint64_t> support(count, 0);
+    for (size_t i = 0; i < count; ++i) {
+      if (ord.parent[i] >= 0) {
+        support[static_cast<size_t>(ord.parent[i])] += ord.weight[i];
+      }
+    }
+    std::vector<uint32_t> idx(count);
+    std::iota(idx.begin(), idx.end(), 0u);
+    std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
+      return support[a] != support[b] ? support[a] > support[b] : a < b;
+    });
+    uint64_t want = std::max<uint64_t>(par / 2, 1);
+    want = std::min<uint64_t>(want, std::min<uint64_t>(count / 4, count - 1));
+    const uint64_t floor_bytes = std::max<uint64_t>(largest, total / par);
+    const uint64_t limit = ScalePct(floor_bytes, budget - 100);
+    if (limit == 0) want = 0;
+    for (size_t j = 0; j < count && s1.size() < want; ++j) {
+      const uint32_t u = idx[j];
+      if (support[u] == 0) break;
+      if (!mods[u].structural || modules[u].size > limit) continue;
+      in_s1[u] = 1;
+      s1.push_back(u);
+    }
+    // Largest first (block numbering), then index.
+    std::sort(s1.begin(), s1.end(), [&](uint32_t a, uint32_t b) {
+      return modules[a].size != modules[b].size
+                 ? modules[a].size > modules[b].size
+                 : a < b;
+    });
+  }
+  // Stage 2: the rest in similarity order, about P blocks of similar size,
+  // each within max_block_bytes.
+  std::vector<std::vector<uint32_t>> s2;
+  {
+    std::vector<uint32_t> rest;
+    uint64_t rest_bytes = 0;
+    for (uint32_t u : ord.order) {
+      if (in_s1[u]) continue;
+      rest.push_back(u);
+      rest_bytes += modules[u].size;
+    }
+    const uint64_t target_blocks =
+        std::max<uint64_t>(1, std::min<uint64_t>(par, rest.size()));
+    const uint64_t target = std::max<uint64_t>(1, rest_bytes / target_blocks);
+    const uint64_t cap = params.max_block_bytes;
+    std::vector<uint32_t> cur;
+    uint64_t cur_bytes = 0;
+    for (uint32_t u : rest) {
+      const uint64_t sz = modules[u].size;
+      const bool by_policy = s2.size() + 1 < target_blocks &&
+                             cur_bytes + sz / 2 > target;
+      const bool by_cap = cap && sz > cap - std::min(cur_bytes, cap);
+      if (!cur.empty() && (by_policy || by_cap)) {
+        s2.push_back(std::move(cur));
+        cur.clear();
+        cur_bytes = 0;
+      }
+      cur.push_back(u);
+      cur_bytes += sz;
+    }
+    if (!cur.empty()) s2.push_back(std::move(cur));
+  }
+  // Code every block; stage-2 blocks see every stage-1 module as shared.
+  const uint64_t max_coded = std::min<uint64_t>(kMaxBulkBlockBytes, kMaxSpan / 4);
+  std::vector<std::vector<uint8_t>> arx2(count);
+  auto bytes_of = [&](const std::vector<uint32_t>& b) {
+    uint64_t s = 0;
+    for (uint32_t k : b) s += modules[k].size;
+    return s;
+  };
+  struct Coded {
+    std::vector<uint32_t> members;
+    std::vector<uint8_t> payload;
+    bool stored = false;
+  };
+  auto code = [&](const std::vector<uint32_t>& shared,
+                  std::vector<uint32_t> members, Coded* c) {
+    c->members = std::move(members);
+    const uint64_t raw = bytes_of(c->members);
+    st.largest_block_bytes = std::max(st.largest_block_bytes, raw);
+    c->stored = raw > max_coded;
+    if (!c->stored) {
+      EncodeStats bs;
+      if (!EncodeBlock(mods, ord, shared, c->members, arx2, &c->payload, &bs)) {
+        return false;
+      }
+      c->stored = c->payload.size() >= raw;
+      if (!c->stored) {
+        st.bulk_delta += bs.bulk_delta;
+        st.bulk_multi_base += bs.bulk_multi_base;
+        st.bulk_remap_bases += bs.bulk_remap_bases;
+        st.bulk_patches += bs.bulk_patches;
+        st.bulk_dup += bs.bulk_dup;
+        st.bulk_arx2 += bs.bulk_arx2;
+        st.bulk_copied_words += bs.bulk_copied_words;
+        st.bulk_residual_words += bs.bulk_residual_words;
+        st.bulk_cmd_bytes += bs.bulk_cmd_bytes;
+        st.bulk_residual_bytes += bs.bulk_residual_bytes;
+        st.bulk_arx2_bytes += bs.bulk_arx2_bytes;
+      }
+    }
+    if (c->stored) {
+      c->payload.clear();
+      for (uint32_t k : c->members) {
+        c->payload.insert(c->payload.end(), modules[k].data,
+                          modules[k].data + modules[k].size);
+      }
+      ++st.stored_blocks;
+    }
+    return true;
+  };
+  std::vector<Coded> blocks(s1.size() + s2.size());
+  for (size_t i = 0; i < s1.size(); ++i) {
+    if (!code({}, {s1[i]}, &blocks[i])) return ARIXV_STATUS_INVALID_ARGUMENT;
+    st.stage1_bytes += modules[s1[i]].size;
+  }
+  for (size_t i = 0; i < s2.size(); ++i) {
+    if (!code(s1, std::move(s2[i]), &blocks[s1.size() + i])) {
+      return ARIXV_STATUS_INVALID_ARGUMENT;
+    }
+  }
+  // Stage-2 blocks largest first (their payloads do not depend on order);
+  // blocks are disjoint, so first members break ties.
+  std::sort(blocks.begin() + static_cast<std::ptrdiff_t>(s1.size()),
+            blocks.end(), [&](const Coded& a, const Coded& b) {
+              const uint64_t sa = bytes_of(a.members), sb = bytes_of(b.members);
+              return sa != sb ? sa > sb : a.members[0] < b.members[0];
+            });
+  std::vector<std::vector<uint32_t>> layout;
+  std::vector<std::vector<uint8_t>> payloads;
+  std::vector<uint8_t> stored;
+  for (Coded& c : blocks) {
+    layout.push_back(std::move(c.members));
+    payloads.push_back(std::move(c.payload));
+    stored.push_back(c.stored ? 1 : 0);
+  }
+  st.stage1_blocks = static_cast<uint32_t>(s1.size());
+  st.stage2_blocks = static_cast<uint32_t>(s2.size());
+  st.header_bytes = WriteContainer(kVersionBulk, 0, modules, count, layout,
+                                   st.stage1_blocks, payloads, stored, out);
+  st.version = kVersionBulk;
+  return ARIXV_STATUS_OK;
+}
+
+}  // namespace bulk
+}  // namespace pack
+}  // namespace v1
+}  // namespace arixv

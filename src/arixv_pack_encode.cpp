@@ -74,7 +74,15 @@ bool ValidOptions(const arixv_pack_encode_options* o) {
                             o->struct_size)) {
     return false;
   }
-  if ((o->flags & ~uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE}) != 0) return false;
+  constexpr uint32_t kBulkFlags =
+      ARIXV_PACK_ENCODE_BULK | ARIXV_PACK_ENCODE_BULK_ONLY;
+  constexpr uint32_t kKnown =
+      ARIXV_PACK_ENCODE_FAST_DECODE | kBulkFlags | ARIXV_PACK_ENCODE_V1;
+  if ((o->flags & ~kKnown) != 0) return false;
+  // V1 forces the frozen format; a v2 request alongside it is contradictory.
+  if ((o->flags & ARIXV_PACK_ENCODE_V1) && (o->flags & kBulkFlags)) {
+    return false;
+  }
   return o->latency_budget_pct == 0 ||
          (o->latency_budget_pct >= 100 && o->latency_budget_pct <= 100000);
 }
@@ -113,9 +121,9 @@ uint64_t BoundOf(const size_t* sizes, uint32_t count) {
 //  - Blocks are numbered largest first; members are coded in ascending
 //    module order. Blocks that do not compress are stored.
 // All arithmetic is integer, so layout is identical on every host.
-arixv_status Encode(const ModuleView* modules, size_t count,
-                    const EncodeParams& params, std::vector<uint8_t>* out_ptr,
-                    EncodeStats* stats) {
+arixv_status EncodeV1(const ModuleView* modules, size_t count,
+                      const EncodeParams& params, std::vector<uint8_t>* out_ptr,
+                      EncodeStats* stats) {
   std::vector<uint8_t>& out = *out_ptr;
   EncodeStats local;
   EncodeStats& st = stats ? *stats : local;
@@ -402,27 +410,45 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   // Header.
   const uint32_t s1 = static_cast<uint32_t>(s1_blocks.size());
   const uint32_t s2 = static_cast<uint32_t>(s2_blocks.size());
+  std::vector<std::vector<uint32_t>> layout = std::move(s1_blocks);
+  for (auto& b : s2_blocks) layout.push_back(std::move(b));
+  st.header_bytes =
+      WriteContainer(kVersion, codec, modules, count, layout, s1, payloads,
+                     stored, &out);
+  for (uint8_t s : stored) st.stored_blocks += s;
+  st.stage1_blocks = s1;
+  st.stage2_blocks = s2;
+  st.version = kVersion;
+  return ARIXV_STATUS_OK;
+}
+
+uint64_t WriteContainer(uint8_t version, uint8_t codec,
+                        const ModuleView* modules, size_t count,
+                        const std::vector<std::vector<uint32_t>>& blocks,
+                        uint32_t s1,
+                        const std::vector<std::vector<uint8_t>>& payloads,
+                        const std::vector<uint8_t>& stored,
+                        std::vector<uint8_t>* out_ptr) {
+  std::vector<uint8_t>& out = *out_ptr;
+  out.clear();
   std::vector<uint32_t> block_of(count), order_of(count);
   bool implicit = true;
-  uint32_t gb = 0;
-  for (const auto* list : {&s1_blocks, &s2_blocks}) {
-    for (const auto& b : *list) {
-      for (uint32_t j = 0; j < b.size(); ++j) {
-        block_of[b[j]] = gb;
-        order_of[b[j]] = j;
-        if (j && b[j] < b[j - 1]) implicit = false;
-      }
-      ++gb;
+  for (uint32_t gb = 0; gb < blocks.size(); ++gb) {
+    const auto& b = blocks[gb];
+    for (uint32_t j = 0; j < b.size(); ++j) {
+      block_of[b[j]] = gb;
+      order_of[b[j]] = j;
+      if (j && b[j] < b[j - 1]) implicit = false;
     }
   }
   out.insert(out.end(), kMagic, kMagic + 4);
-  out.push_back(kVersion);
+  out.push_back(version);
   out.push_back(implicit ? kPackImplicitOrder : 0);
   out.push_back(codec);
   out.push_back(0);
   PutVar(out, count);
   PutVar(out, s1);
-  PutVar(out, s2);
+  PutVar(out, blocks.size() - s1);
   for (size_t k = 0; k < count; ++k) {
     PutVar(out, modules[k].size);
     PutVar(out, block_of[k]);
@@ -434,11 +460,28 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     PutVar(out, (uint64_t{payloads[b].size()} << 1) | stored[b]);
   }
   PutLe64(out, Fnv1a(out.data(), out.size()));
-  st.header_bytes = out.size();
+  const uint64_t header = out.size();
   for (const auto& p : payloads) out.insert(out.end(), p.begin(), p.end());
-  for (uint8_t s : stored) st.stored_blocks += s;
-  st.stage1_blocks = s1;
-  st.stage2_blocks = s2;
+  return header;
+}
+
+// Version policy (EncodeParams::bulk) over the v1 and v2 encoders.
+arixv_status Encode(const ModuleView* modules, size_t count,
+                    const EncodeParams& params, std::vector<uint8_t>* out,
+                    EncodeStats* stats) {
+  if (params.bulk == kBulkOnly) {
+    return bulk::Encode(modules, count, params, out, stats);
+  }
+  arixv_status st = EncodeV1(modules, count, params, out, stats);
+  if (st != ARIXV_STATUS_OK || params.bulk != kBulkAuto) return st;
+  std::vector<uint8_t> v2;
+  EncodeStats v2_stats;
+  st = bulk::Encode(modules, count, params, &v2, &v2_stats);
+  if (st != ARIXV_STATUS_OK) return st;
+  if (v2.size() <= out->size()) {
+    *out = std::move(v2);
+    if (stats) *stats = v2_stats;
+  }
   return ARIXV_STATUS_OK;
 }
 
@@ -460,12 +503,18 @@ arixv_status EncodeImpl(const void* const* modules, const size_t* sizes,
     views[k] = {static_cast<const uint8_t*>(modules[k]), sizes[k]};
   }
   EncodeParams p;
+  p.bulk = kBulkAuto;  // default: the smaller of v1 and v2 (v2 on ties)
   if (opts) {
     p.parallelism = opts->parallelism;
     p.latency_budget_pct = opts->latency_budget_pct;
     p.max_block_bytes = opts->max_block_bytes;
     if (opts->flags & ARIXV_PACK_ENCODE_FAST_DECODE) {
       p.codec_flags |= kCodecFastDecode;
+    }
+    if (opts->flags & ARIXV_PACK_ENCODE_V1) {
+      p.bulk = kBulkOff;
+    } else if (opts->flags & ARIXV_PACK_ENCODE_BULK_ONLY) {
+      p.bulk = kBulkOnly;
     }
   }
   std::vector<uint8_t> encoded;

@@ -431,7 +431,8 @@ void PrintUsage(std::ostream& os, const char* argv0) {
 #if ARIXV_HAS_PACK_
      << "  " << argv0
      << " pack [-q|-v] [--parallelism N] [--latency-budget PCT]\n"
-     << "       [--max-block-bytes N] [--fast-decode] <out.arxp> <files...>\n"
+     << "       [--max-block-bytes N] [--fast-decode] [--format=auto|v1|v2]\n"
+     << "       <out.arxp> <files...>\n"
      << "  " << argv0
      << " unpack [-q|-v] [--max-size <bytes>] <in.arxp> <out-dir>\n"
 #endif
@@ -445,7 +446,13 @@ void PrintUsage(std::ostream& os, const char* argv0) {
 #if ARIXV_HAS_PACK_
      << "  pack codes the files, in order, into one ARXP shader pack; unpack\n"
      << "  writes <out-dir>/<index>.spv (SPIR-V) or <index>.bin per module and\n"
-     << "  never overwrites existing files.\n"
+     << "  never overwrites existing files. pack writes whichever of ARXP v1 and\n"
+     << "  the provisional v2 (copy-and-patch) is smaller, v2 on ties\n"
+     << "  (--format=auto, the default; --bulk is an alias). --format=v1 forces\n"
+     << "  the frozen v1 format (readable by every ARXP decoder; --fast-decode\n"
+     << "  then always applies); --format=v2 (alias --bulk-only) always writes\n"
+     << "  v2, even when larger, and ignores --fast-decode. --format=v1 cannot be\n"
+     << "  combined with a v2 request.\n"
 #endif
      ;
 }
@@ -809,6 +816,7 @@ bool PrintPackInfo(const std::string& path, bool* all_ok) {
             << "\tstage2_blocks=" << info.stage2_block_count
             << "\tscratch=" << info.scratch_size
             << ((info.flags & ARIXV_PACK_INFO_FAST_DECODE) ? "\tfast_decode" : "")
+            << ((info.flags & ARIXV_PACK_INFO_BULK) ? "\tbulk" : "")
             << "\tcompressed=" << data.size()
             << "\tuncompressed=" << info.total_output_size
             << "\tratio=" << FormatRatio(data.size(), info.total_output_size)
@@ -823,8 +831,30 @@ bool ParseUint32Arg(const std::string& s, uint32_t* value) {
   return true;
 }
 
+// Requested pack version. kAuto (the default, also spelled --bulk) is the
+// weakest request: an explicit v1 or v2 refines it, while v1 and v2 together
+// are contradictory.
+enum class PackFormat { kAuto, kV1, kV2 };
+
+// Applies a version request; false when it contradicts an earlier one.
+bool RequestPackFormat(PackFormat* current, PackFormat req) {
+  if (req == PackFormat::kAuto) return true;
+  if (*current != PackFormat::kAuto && *current != req) return false;
+  *current = req;
+  return true;
+}
+
+bool ParsePackFormat(const std::string& v, PackFormat* out) {
+  if (v == "auto") *out = PackFormat::kAuto;
+  else if (v == "v1") *out = PackFormat::kV1;
+  else if (v == "v2") *out = PackFormat::kV2;
+  else return false;
+  return true;
+}
+
 int RunPack(const char* argv0, int argc, char** argv) {
   bool verbose = false;
+  PackFormat format = PackFormat::kAuto;
   arixv_pack_encode_options opts{};
   opts.struct_size = sizeof(opts);
   std::vector<std::string> positional;
@@ -846,6 +876,29 @@ int RunPack(const char* argv0, int argc, char** argv) {
         verbose = false;
       } else if (arg == "--fast-decode") {
         opts.flags |= ARIXV_PACK_ENCODE_FAST_DECODE;
+      } else if (arg == "--bulk" || arg == "--bulk-only" ||
+                 arg == "--format" || arg.rfind("--format=", 0) == 0) {
+        PackFormat req = PackFormat::kAuto;
+        if (arg == "--bulk-only") {
+          req = PackFormat::kV2;
+        } else if (arg != "--bulk") {
+          const bool eq = arg.size() > 8;
+          if (!eq && !has_next) {
+            std::cerr << "error: --format requires auto, v1 or v2\n";
+            return kExitUsage;
+          }
+          if (!ParsePackFormat(eq ? arg.substr(9) : std::string(argv[++i]),
+                               &req)) {
+            std::cerr << "error: --format requires auto, v1 or v2\n";
+            return kExitUsage;
+          }
+        }
+        if (!RequestPackFormat(&format, req)) {
+          std::cerr << "error: conflicting pack formats: --format=v1 cannot be "
+                       "combined with --format=v2, --bulk-only or an earlier "
+                       "request for v2\n";
+          return kExitUsage;
+        }
       } else if (arg == "--parallelism") {
         if (!has_next || !ParseUint32Arg(argv[++i], &opts.parallelism)) {
           std::cerr << "error: --parallelism requires a count\n";
@@ -879,6 +932,8 @@ int RunPack(const char* argv0, int argc, char** argv) {
     PrintUsage(std::cerr, argv0);
     return kExitUsage;
   }
+  if (format == PackFormat::kV1) opts.flags |= ARIXV_PACK_ENCODE_V1;
+  if (format == PackFormat::kV2) opts.flags |= ARIXV_PACK_ENCODE_BULK_ONLY;
   const size_t count = positional.size() - 1;
   if (count > (size_t{1} << 20)) {
     std::cerr << "error: too many modules for one pack (limit 1048576)\n";

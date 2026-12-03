@@ -278,7 +278,10 @@ ARIXV_API arixv_status ARIXV_CALL arixv_encode(const void* in, size_t in_size,
   ((uint32_t)(offsetof(arixv_pack_outputs, caps) + sizeof(const size_t*)))
 
 /* arixv_pack_info::flags */
-enum { ARIXV_PACK_INFO_FAST_DECODE = 1u << 0 }; /* encoded with FAST_DECODE */
+enum {
+  ARIXV_PACK_INFO_FAST_DECODE = 1u << 0, /* encoded with FAST_DECODE */
+  ARIXV_PACK_INFO_BULK = 1u << 1         /* ARXP v2: bulk copy-and-patch blocks */
+};
 
 /* arixv_pack_module_info::stage */
 enum { ARIXV_PACK_STAGE_1 = 1, ARIXV_PACK_STAGE_2 = 2 };
@@ -307,7 +310,9 @@ typedef struct arixv_pack_module_info {
  * outs[i] and caps[i] are indexed by original module index. A call reads
  * only its own block's entries, so other entries may be NULL or unset. An
  * output may be NULL only when its module is 0 bytes; outputs need no
- * alignment (Vulkan callers use uint32_t-aligned storage). */
+ * alignment (Vulkan callers use uint32_t-aligned storage). Outputs must not
+ * overlap each other or the input: a bulk (v2) block reads its earlier
+ * modules back from their outputs while it decodes. */
 typedef struct arixv_pack_outputs {
   uint32_t struct_size;   /* caller sets (ARIXV_PACK_OUTPUTS_V1_SIZE or sizeof) */
   uint32_t module_count;  /* must equal arixv_pack_info::module_count */
@@ -395,19 +400,41 @@ ARIXV_API arixv_status ARIXV_CALL arixv_pack_decode(
 enum {
   /* Copied instructions skip probability training: faster decode, slightly
    * larger packs. */
-  ARIXV_PACK_ENCODE_FAST_DECODE = 1u << 0
+  ARIXV_PACK_ENCODE_FAST_DECODE = 1u << 0,
+  /* (1.1) Explicit spelling of the default: try both versions and emit the
+   * smaller complete pack, ARXP v2 on ties (see "Pack version" below). */
+  ARIXV_PACK_ENCODE_BULK = 1u << 1,
+  /* (1.1) Always emit ARXP v2 (bulk copy-and-patch), even when larger than
+   * v1 (implies BULK): for callers who prefer decode speed to size. */
+  ARIXV_PACK_ENCODE_BULK_ONLY = 1u << 2,
+  /* (1.1) Always emit the frozen ARXP v1, byte-identical to what the v1
+   * encoder produced before v2 existed (FAST_DECODE included). Mutually
+   * exclusive with BULK and BULK_ONLY: any combination is INVALID_ARGUMENT. */
+  ARIXV_PACK_ENCODE_V1 = 1u << 3
 };
 
 typedef struct arixv_pack_encode_options {
   uint32_t struct_size;         /* caller sets (v1: 24); same rules as arixv_encode_options */
-  uint32_t flags;               /* ARIXV_PACK_ENCODE_*; other bits 0 */
+  uint32_t flags;               /* ARIXV_PACK_ENCODE_*; 0 = defaults; other bits 0 */
   uint32_t parallelism;         /* decode-width hint: 0 = library default (8 in 1.1),
                                    1 = solid, N = aim for N workers */
   uint32_t latency_budget_pct;  /* 0 = default (150), else 100..100000: see below */
   uint64_t max_block_bytes;     /* 0 = none: close a block before it would exceed this */
 } arixv_pack_encode_options;
 
-/* Encoder layout semantics (heuristics, not decode-time guarantees):
+/* Pack version (1.1). By default (opts == NULL, or none of BULK_ONLY / V1
+ * set) the encoder builds both a v1 and a v2 pack with the same options and
+ * emits the smaller; v2 wins ties. The cost is two encode passes (v2 encodes
+ * faster than v1). v1 is the frozen format; v2 is provisional until its
+ * remaining investigation is complete, so its layout and encoder output may
+ * change between releases while it stays decodable by this decoder. Decoders
+ * built before v2 reject a v2 pack with UNSUPPORTED_FORMAT: a caller that must
+ * feed such decoders, or that needs the locked v1 bytes, passes
+ * ARIXV_PACK_ENCODE_V1. FAST_DECODE applies to v1 only: when v2 is smaller
+ * the pack is v2 (see arixv_pack_info::flags); with V1 it always produces a
+ * fast-decode v1 pack.
+ *
+ * Encoder layout semantics (heuristics, not decode-time guarantees):
  * - `parallelism` is a hint for the decode width, not a block count; values
  *   above the module count act as the module count.
  * - `latency_budget_pct` trades size for decode latency: the allowed
