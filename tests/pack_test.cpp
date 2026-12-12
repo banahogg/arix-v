@@ -260,7 +260,7 @@ Bytes MustEncode(const std::vector<const Bytes*>& ms,
   CHECK(pk::Encode(v.data(), v.size(), p, &again, nullptr) == ARIXV_STATUS_OK);
   CHECK(again == out);
   if ((p.codec_flags & pk::kCodecWarm) && !p.reverse_coding_order &&
-      p.stage1_chains == 0) {
+      p.stage1_chains == 0 && !p.balance_stage2_work) {
     std::vector<const void*> ptrs;
     std::vector<size_t> sizes;
     for (const Bytes* m : ms) {
@@ -1430,6 +1430,46 @@ void CheckBlockProfile(const std::vector<const Bytes*>& inputs,
   CHECK(copies == totals.bulk_copied_words && residual == totals.bulk_residual_words);
 }
 
+void TestWorkPartition() {
+  auto inputs = Stage1ChainInputs();
+  for (uint32_t seed = 2; seed < 14; ++seed) {
+    inputs.push_back(ShaderLike(seed, true));
+  }
+  std::vector<const Bytes*> modules;
+  size_t largest = 0;
+  for (const auto& input : inputs) {
+    modules.push_back(&input);
+    largest = std::max(largest, input.size());
+  }
+  for (bool capped : {false, true}) {
+    auto params = Bulk(8, 400);
+    params.max_block_bytes = capped ? 2 * largest : 0;
+    pk::EncodeStats before, after;
+    const auto baseline = MustEncode(modules, params, &before);
+    params.balance_stage2_work = true;
+    const auto candidate = MustEncode(modules, params, &after);
+    MustRoundTrip(modules, candidate);
+    CheckBlockProfile(modules, params, candidate);
+    CHECK(before.stage1_blocks && before.stage1_blocks == after.stage1_blocks);
+    CHECK(before.stage1_bytes == after.stage1_bytes);
+    if (capped) CHECK(after.largest_block_bytes <= params.max_block_bytes);
+    else CHECK(candidate != baseline);
+    std::vector<pk::bulk::BlockProfile> profile;
+    const auto views = Views(modules);
+    Bytes replay;
+    CHECK(pk::bulk::Encode(views.data(), views.size(), params, &replay, nullptr,
+                           &profile) == ARIXV_STATUS_OK);
+    size_t length = 0;
+    for (size_t index = 0; index < before.stage1_blocks; ++index) {
+      length += profile[index].payload_bytes;
+    }
+    CHECK(before.header_bytes + length <= baseline.size());
+    CHECK(after.header_bytes + length <= candidate.size());
+    CHECK(std::memcmp(baseline.data() + before.header_bytes,
+                      candidate.data() + after.header_bytes, length) == 0);
+  }
+}
+
 // Regression test for the stage-1 publish mismatch
 // (docs/development/pack-algorithm-next-steps.md): stage-2 blocks copied
 // from stage-1 delta members with the positions of a full scan, while the
@@ -2000,6 +2040,7 @@ void TestBulk(const std::vector<Bytes>& fx) {
   }
   TestBulkMalformed(fx);
   TestStage1Chains();
+  TestWorkPartition();
   TestDupOfDeltaBase(fx);
   TestReferenceChecks(fx);
   TestTamperedScratch();

@@ -6,6 +6,7 @@
 //
 //   arixv_pack_api_bench [--parallelism 1,4,8,16] [--workers 1,4,8,16]
 //                        [--runs N] [--budget PCT] [--fast-decode]
+//                        [--profile-blocks | --two-pass]
 //                        [--v1 | --bulk | --bulk-only] [--id ID] -- A.spv ... | @list
 //
 // With none of --v1 / --bulk / --bulk-only the library default applies (the
@@ -264,6 +265,7 @@ int main(int argc, char** argv) {
   uint32_t budget = 0;
   uint32_t flags = 0;
   bool profile = false;
+  bool two_pass = false;
 
   std::string id;
   int i = 1;
@@ -272,6 +274,10 @@ int main(int argc, char** argv) {
     if (s == "--") {
       ++i;
       break;
+    }
+    if (s == "--two-pass") {
+      two_pass = profile = true;
+      continue;
     }
     if (s == "--profile-blocks") {
       profile = true;
@@ -303,7 +309,7 @@ int main(int argc, char** argv) {
   }
   if (runs < 1) return 2;
   if (profile && !(flags & ARIXV_PACK_ENCODE_BULK_ONLY)) {
-    std::fprintf(stderr, "--profile-blocks requires --bulk-only\n");
+    std::fprintf(stderr, "--profile-blocks and --two-pass require --bulk-only\n");
     return 2;
   }
   std::vector<std::vector<uint8_t>> mods;
@@ -380,16 +386,8 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "encode failed: %s\n", arixv_status_string(est));
       return 1;
     }
-    const double encode_total_ms = NowMs() - te;
+    double encode_total_ms = NowMs() - te;
     pack.resize(pack_size);
-    arixv_pack_info info{};
-    info.struct_size = sizeof(info);
-    if (arixv_pack_inspect(pack.data(), pack.size(), &info) != ARIXV_STATUS_OK) {
-      return 1;
-    }
-    std::vector<arixv_pack_module_info> mi(info.module_count);
-    if (arixv_pack_inspect_modules(pack.data(), pack.size(), mi.data(),
-                                   info.module_count) != ARIXV_STATUS_OK) return 1;
     std::vector<pk::bulk::BlockProfile> blocks;
     pk::EncodeStats totals;
     if (profile) {
@@ -398,13 +396,29 @@ int main(int argc, char** argv) {
       pk::EncodeParams params;
       params.parallelism = opt.parallelism;
       params.latency_budget_pct = budget;
+      params.balance_stage2_work = two_pass;
       std::vector<uint8_t> replay;
+      const double start = NowMs();
       if (pk::bulk::Encode(views.data(), count, params, &replay, &totals,
-                           &blocks) != ARIXV_STATUS_OK || replay != pack ||
-          blocks.size() != info.stage1_block_count + info.stage2_block_count) {
+                           &blocks) != ARIXV_STATUS_OK) return 1;
+      if (two_pass) {
+        encode_total_ms = NowMs() - start;
+        pack.swap(replay);
+      } else if (replay != pack) {
         std::fprintf(stderr, "profile replay disagrees with public encode\n");
         return 1;
       }
+    }
+    arixv_pack_info info{};
+    info.struct_size = sizeof(info);
+    if (arixv_pack_inspect(pack.data(), pack.size(), &info) != ARIXV_STATUS_OK) {
+      return 1;
+    }
+    std::vector<arixv_pack_module_info> mi(info.module_count);
+    if (arixv_pack_inspect_modules(pack.data(), pack.size(), mi.data(),
+                                   info.module_count) != ARIXV_STATUS_OK) return 1;
+    if (profile) {
+      if (blocks.size() != info.stage1_block_count + info.stage2_block_count) return 1;
       uint64_t bytes = totals.header_bytes;
       for (const auto& block : blocks) bytes += block.payload_bytes;
       if (bytes != pack.size()) return 1;
@@ -567,7 +581,8 @@ int main(int argc, char** argv) {
       std::printf("}");
     }
     if (profile) {
-      std::printf("],\"header_bytes\":%llu,\"blocks\":[",
+      std::printf("],\"two_pass\":%s,\"header_bytes\":%llu,\"blocks\":[",
+                  two_pass ? "true" : "false",
                   static_cast<unsigned long long>(totals.header_bytes));
       for (size_t job = 0; job < blocks.size(); ++job) {
         if (job) std::printf(",");

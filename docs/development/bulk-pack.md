@@ -224,6 +224,72 @@ Do not treat the Ryzen fit as a timer: absolute errors summed to 70% of
 total measured time on Jetson. These are serial rankings of existing
 blocks, not evidence of parallel speedup after repartitioning.
 
+### Two-pass stage-2 experiment
+
+The benchmark's `--two-pass` implies `--profile-blocks` and requires
+`--bulk-only`. It keeps stage 1 and its published bases, walks the same
+similarity order, and uses the same largest-raw-block-first dispatch order.
+The first stage-2 encode scores each member as raw bytes plus 15 times its
+ARX2 root or residual bytes. Stored blocks revert to raw bytes. The second
+pass applies the usual greedy cuts to these costs, still enforcing the raw
+byte cap. P is a target. For example, 0 A.D. at P=16 went from 16 blocks
+to 13. The final encode reuses cached ARX2 blobs and recomputes deltas
+with the new base availability. Only final blocks enter the profile.
+
+```bash
+for list in corpus/packs/*.list; do
+  for mode in --profile-blocks --two-pass; do
+    taskset -c 0-15 build/release-lto/arixv_pack_api_bench "$mode" \
+      --bulk-only --parallelism 8,16 --workers 4,8,16 --runs 7 \
+      --id "$(basename "$list" .list)" -- @"$list" || exit 1
+  done
+done > build/part-ryzen.jsonl
+python3 scripts/bench/pack_partition.py build/part-ryzen.jsonl
+```
+
+Supply additional files from the same host as extra arguments for repeated
+runs. The script takes the median per layout before computing percentage
+changes. Negative means smaller or faster. Work and slowest serial job
+refer to stage 2. Worker columns include the complete two-stage decode.
+Peak is private heap for the largest allocation peak of any one job.
+Encode time is approximate. The baseline times the public encoder and
+the candidate times the internal two-pass encode with profiling after
+a public encode, so cache state and wrapper overhead differ.
+
+On 10 packs at P=8 and 16, all profiles verified and both machines
+agreed on pack sizes and block counters. Ryzen 5950X ran twice in opposite
+mode orders, Jetson AGX once on CPUs 0–3 with four workers. Each entry
+below is a median change across 20 paired layouts, using the fastest of
+seven full decodes per run.
+
+| Host | Encode | Slowest stage-2 job | 4 workers | 8 workers | 16 workers |
+|---|---:|---:|---:|---:|---:|
+| Ryzen | +31.0% | −25.6% | −8.5% | −14.5% | −16.6% |
+| Jetson | +14.8% | −30.0% | −10.9% | — | — |
+
+Median pack size fell 0.7%. Total estimated stage-2 work rose 0.2%
+while the heaviest block's estimated work fell 29.2%. At four workers
+17 of 20 layouts ran faster on each host. There are important exceptions.
+
+- Lumos P=8 gained a block with 129,824 root bytes and 6,176 residual
+  words. Maximum work rose 38%, pack size rose 8.9%, and four-worker
+  latency rose 12.5% on Ryzen and 6.9% on Jetson.
+- Wicked P=16 saved 0.5% in bytes and 15.5% in Ryzen 16-worker latency,
+  but peak private heap for one job rose from 2,077,010 to 3,942,066 bytes.
+
+A separate contention probe repeated Wicked, 0 A.D., Xenia and Skia
+once per mode with a busy loop pinned to each even CPU in the benchmark
+affinity mask. Four-worker median latency fell 5.8% on Ryzen and 2.6%
+on Jetson. On Jetson, 0 A.D. P=8 took 25.5% longer despite its slowest
+serial stage-2 job taking 63.5% less time. Treat these single runs as
+sensitivity checks. A static cost model cannot predict descheduling.
+
+Keep the baseline as a candidate. Requiring both a smaller or equal pack
+and lower maximum final stage-2 work would select 14 of 20 candidates.
+Of those, 13 improved four-worker latency on Ryzen and 12 on Jetson.
+This retrospective check still misses regressions. Evaluate final block
+scheduling across worker counts and check memory before adopting a policy.
+
 ## Limitations
 
 - **Inherited ID positions.** A delta member's ID positions (§6.2) are

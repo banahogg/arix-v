@@ -1004,7 +1004,7 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
                  const std::vector<uint32_t>& members,
                  std::vector<std::vector<uint8_t>>& arx2,
                  std::vector<uint8_t>* payload, EncodeStats* st,
-                 BlockProfile* profile) {
+                 BlockProfile* profile, std::vector<uint64_t>* work = nullptr) {
   const uint32_t ns = static_cast<uint32_t>(shared.size());
   const uint32_t m = static_cast<uint32_t>(members.size());
   if (published.size() != ns) return false;
@@ -1119,6 +1119,13 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
   std::vector<uint32_t> res;
   uint32_t bound = 1;
   for (uint32_t k = 0; k < m; ++k) {
+    if (work) {
+      const uint32_t member = members[k];
+      // Raw bytes already carry unit cost. Entropy-coded bytes cost 16.
+      const uint64_t entropy_bytes =
+          kind[k] == kArx2 ? mods[member].size : 4ull * plans[k].residual.size();
+      (*work)[member] += 15 * entropy_bytes;
+    }
     if (kind[k] != kDelta || plans[k].residual.empty()) continue;
     const Mod& t = mods[members[k]];
     if (res.empty()) res = {kSpirvMagic, t.words[1], t.words[2], 0, 0};
@@ -1347,36 +1354,40 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   }
   // Stage 2: the rest in similarity order, about P blocks of similar size,
   // each within max_block_bytes.
-  std::vector<std::vector<uint32_t>> s2;
-  {
+  auto partition = [&](const std::vector<uint64_t>& work) {
+    std::vector<std::vector<uint32_t>> result;
     std::vector<uint32_t> rest;
-    uint64_t rest_bytes = 0;
+    uint64_t remaining = 0;
     for (uint32_t u : ord.order) {
       if (in_s1[u]) continue;
       rest.push_back(u);
-      rest_bytes += modules[u].size;
+      remaining += work.empty() ? modules[u].size : work[u];
     }
     const uint64_t target_blocks =
         std::max<uint64_t>(1, std::min<uint64_t>(par, rest.size()));
-    const uint64_t target = std::max<uint64_t>(1, rest_bytes / target_blocks);
+    const uint64_t target = std::max<uint64_t>(1, remaining / target_blocks);
     const uint64_t cap = params.max_block_bytes;
     std::vector<uint32_t> cur;
-    uint64_t cur_bytes = 0;
+    uint64_t cur_bytes = 0, cur_work = 0;
     for (uint32_t u : rest) {
       const uint64_t sz = modules[u].size;
-      const bool by_policy = s2.size() + 1 < target_blocks &&
-                             cur_bytes + sz / 2 > target;
+      const uint64_t cost = work.empty() ? sz : work[u];
+      const bool by_policy = result.size() + 1 < target_blocks &&
+                             cur_work + cost / 2 > target;
       const bool by_cap = cap && sz > cap - std::min(cur_bytes, cap);
       if (!cur.empty() && (by_policy || by_cap)) {
-        s2.push_back(std::move(cur));
+        result.push_back(std::move(cur));
         cur.clear();
-        cur_bytes = 0;
+        cur_bytes = cur_work = 0;
       }
       cur.push_back(u);
       cur_bytes += sz;
+      cur_work += cost;
     }
-    if (!cur.empty()) s2.push_back(std::move(cur));
-  }
+    if (!cur.empty()) result.push_back(std::move(cur));
+    return result;
+  };
+  auto s2 = partition({});
   // Code every block; stage-2 blocks see every stage-1 module as shared.
   const uint64_t max_coded = std::min<uint64_t>(kMaxBulkBlockBytes, kMaxSpan / 4);
   std::vector<std::vector<uint8_t>> arx2(count);
@@ -1452,6 +1463,26 @@ arixv_status Encode(const ModuleView* modules, size_t count,
                       modules, &published)) {
       return ARIXV_STATUS_INVALID_ARGUMENT;
     }
+  }
+  if (params.balance_stage2_work && s2.size() > 1) {
+    // Reuse published bases and cached ARX2 blobs. Discard trial payloads
+    // and count only final blocks in the reported stats and profile.
+    std::vector<uint64_t> work(count);
+    for (const auto& members : s2) {
+      for (uint32_t member : members) work[member] = modules[member].size;
+      const uint64_t raw = bytes_of(members);
+      if (raw > max_coded) continue;
+      std::vector<uint8_t> payload;
+      if (!EncodeBlock(mods, ord, s1_modules, published, members, arx2,
+                       &payload, nullptr, nullptr, &work)) {
+        return ARIXV_STATUS_INVALID_ARGUMENT;
+      }
+      if (payload.size() >= raw) {
+        for (uint32_t member : members) work[member] = modules[member].size;
+      }
+    }
+    s2 = partition(work);
+    blocks.resize(nb1 + s2.size());
   }
   for (size_t i = 0; i < s2.size(); ++i) {
     if (!code(s1_modules, published, std::move(s2[i]), &blocks[nb1 + i])) {
