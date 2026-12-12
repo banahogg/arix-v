@@ -553,6 +553,38 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
     )
   endif()
 
+  # ARXP v2 decision traces for entropy and prediction experiments
+  # (docs/development/arxp-trace.md). The CLI links the per-instruction cost
+  # library for oracle data; arxp_trace_test runs against the production
+  # configuration, arxp_trace_oracle_test against the cost library.
+  if(ARIXV_BUILD_PACK)
+    if(NOT TARGET arixv_internal)
+      arixv_add_internal_lib(arixv_internal)
+    endif()
+    add_executable(arixv_arxp_trace tools/research/arxp_trace.cpp
+      tools/research/arxp_trace_main.cpp)
+    arixv_apply_compile_options(arixv_arxp_trace)
+    target_include_directories(arixv_arxp_trace PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools/research)
+    target_link_libraries(arixv_arxp_trace PRIVATE arixv_internal_research_cost)
+    foreach(_trace_test arxp_trace_test arxp_trace_oracle_test)
+      add_executable(${_trace_test} tests/arxp_trace_test.cpp
+        tools/research/arxp_trace.cpp)
+      arixv_apply_compile_options(${_trace_test})
+      target_include_directories(${_trace_test} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/research
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      if(ARIXV_BUILD_TESTS)
+        add_test(NAME ${_trace_test}
+          COMMAND ${_trace_test}
+            --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+      endif()
+    endforeach()
+    target_link_libraries(arxp_trace_test PRIVATE arixv_internal)
+    target_link_libraries(arxp_trace_oracle_test PRIVATE
+      arixv_internal_research_cost)
+  endif()
+
   if(ARIXV_BUILD_LIBFUZZER)
     set(_rlf_flags -O1 -g -fno-crash-diagnostics -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
     add_library(arixv_internal_research_lf STATIC
