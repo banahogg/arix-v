@@ -38,7 +38,7 @@ Changes from the prototype:
   inheritance brought decode to 4.1 ms. The prototype did the same.
 - **Container reuse.** v2 is version byte 2 of the ARXP container. The
   header, module table, stored blocks, two-stage API, scratch protocol and
-  validation are shared with v1. v2 scratch is never larger than v1's.
+  validation are shared with v1. For identical stage-1 layouts, v2 uses at most as much scratch as v1.
 - **Bounds.** At most 16 bases per member, remap tables only for IDs below
   `2^18`, and every loop is bounded by declared sizes. Malformed payloads
   fail with `BAD_CONTAINER`/`TRUNCATED` (`pack_test` `TestBulkMalformed`,
@@ -56,11 +56,98 @@ Auto is the default; `V1` combined with `BULK` or `BULK_ONLY` is
 `INVALID_ARGUMENT`. In the CLI these are `--format=auto|v1|v2`
 (`--bulk` = auto, `--bulk-only` = v2). v1 is locked and v2 is provisional:
 decoders built before v2 reject it as `UNSUPPORTED_FORMAT`, so callers that
-feed them pass `V1`. The default costs the v1 encode plus the v2 encode. v2
-encodes 2–5× faster than v1. In the tables below, "v1 default" means the v1
-encoder without `FAST_DECODE`, i.e. `--v1` in the bench.
+feed them pass `V1`. The default costs the v1 encode plus the v2 encode.
+In the historical tables below, "v1 default" means the v1 encoder without `FAST_DECODE`, i.e. `--v1` in the bench.
 
-## Measurements
+## Bounded v2 planner
+
+For bulk encoding, the planner first writes the independent-hub layout.
+It stops there if the effective width P is below eight, the budget is
+100%, or there are no shared bases. Otherwise it tries three more layouts.
+The input analysis, similarity order and independent ARX2 encodes are
+shared. The caller still chooses the grouping, width and latency budget.
+
+| Layout | Hub target | Chain target | Stage-2 cut weight | Stage-2 target |
+|---|---:|---:|---|---:|
+| Initial | P/2 | Independent | Raw bytes | P |
+| 1 | P/2 | 1 | Raw bytes | P |
+| 2 | P/2 | 2 | Trial work | P |
+| 3 | P | 4 | Trial work | P + floor(P/2) |
+
+The initial layout uses the existing raw-byte allowance for stage 1.
+For alternatives, the memory guard replaces this allowance. A chain may
+grow up to twice the initial largest raw block. The caller's nonzero
+`max_block_bytes` still limits both stages, apart from indivisible modules.
+Each candidate must fit within twice the original largest raw block and
+twice the original scratch requirement from `arixv_pack_inspect`. These
+are limits on the chosen layout. They do not bound encoder allocations
+or the decoder's per-job private heap.
+
+For each final block, count raw bytes plus 15 times the ARX2 root and
+residual bytes before entropy coding. Simulate list scheduling with a
+barrier at 1, 4, floor(P/2) and P workers. Compare the worst ratio to
+the initial layout across those widths, rounded up to whole percent.
+Try largest-raw-block-first and largest-work-first stage-2 dispatch.
+Write the better order to the pack, keeping raw order on ties.
+
+Keep the smallest eligible pack, retaining the earlier choice on ties.
+A candidate saving at least 5% may use the full `latency_budget_pct`
+relative to the initial layout. Below 5%, scale the extra allowance
+linearly, rounding savings down to tenths of a percent and allowance
+down to whole percentage points. At the default 150%, a 1% saving
+allows up to 10% more estimated work. This heuristic avoids spending
+the full allowance on a few bytes. In an early test without this rule,
+one SPIRV-Tools pack saved 12 bytes for 47.5% more estimated work.
+Timing never participates in selection.
+
+### Comparing initial and selected layouts
+
+```bash
+for list in corpus/packs/*.list; do
+  for mode in --initial-layout --profile-blocks; do
+    taskset -c 0-15 build/release-lto/arixv_pack_api_bench \
+      --bulk-only "$mode" --parallelism 8,16 --workers 4,8,16 --runs 7 \
+      --id "$(basename "$list" .list)" -- @"$list" || exit 1
+  done
+done > build/planner-pairs.jsonl
+python3 scripts/bench/pack_partition.py --planner build/planner-pairs.jsonl
+```
+
+The script independently checks size, scratch, largest block and work
+limits from the JSON counters. Its work and slowest-job columns describe
+stage 2. Worker timings include both stages. The initial timing uses the
+internal encoder with counters. The production timing uses the public
+encoder followed by an untimed replay that must reproduce the bytes.
+
+### Production comparison
+
+At the default 150% setting, seven passes per layout, the public encoder
+and the forced initial layout both round-tripped in all 56 cases on each
+host. Pack fingerprints (FNV-1a), block counters, scratch and largest
+block matched across CPUs. The first ten packs are the sweep corpus.
+For an additional check, group `corpus/manifest.tsv` by source in file
+order, excluding SHA-256 hashes present in any of the ten packs. This
+leaves 142 smol-v, 353 SPIRV-Database, 88 SPIRV-Tools and 491 Vulkan
+Samples modules. Those groups informed the proportional savings guard,
+so they are no longer an independent test of the final policy.
+
+| Packs | P | Smaller | Total bytes | Ryzen encode | Jetson encode |
+|---|---:|---:|---:|---:|---:|
+| Original ten | 8 | 7/10 | −1.33% | 2.70× | 2.55× |
+| Original ten | 16 | 4/10 | −7.83% | 2.99× | 3.03× |
+| Additional four | 8 | 1/4 | −0.66% | 3.13× | 2.64× |
+| Additional four | 16 | 0/4 | unchanged | 3.54× | 3.49× |
+
+These are ratios of summed bytes and summed encode times. Decode times
+are the best of seven runs on each host. At P=16, median full decode
+time on the original ten changed by +0.2% on 16 Ryzen workers and −0.7%
+on four Jetson workers. Individual tradeoffs were larger. Wicked went
+from 639,247 to 551,238 bytes with 31.5% more time on 16 Ryzen workers
+and 0.5% more on four Jetson workers. ANGLE saved 11.5% but took 47.6%
+longer on eight Ryzen workers. Short timings vary even for unchanged
+outputs. The search costs bake time even when the original layout wins.
+
+## Measurements before the bounded planner
 
 Conditions:
 - AMD Ryzen 9 5950X (16C/32T), Linux 7.0.0-44;
@@ -238,7 +325,7 @@ with the new base availability. Only final blocks enter the profile.
 
 ```bash
 for list in corpus/packs/*.list; do
-  for mode in --profile-blocks --two-pass; do
+  for mode in --initial-layout --two-pass; do
     taskset -c 0-15 build/release-lto/arixv_pack_api_bench "$mode" \
       --bulk-only --parallelism 8,16 --workers 4,8,16 --runs 7 \
       --id "$(basename "$list" .list)" -- @"$list" || exit 1
@@ -252,9 +339,9 @@ runs. The script takes the median per layout before computing percentage
 changes. Negative means smaller or faster. Work and slowest serial job
 refer to stage 2. Worker columns include the complete two-stage decode.
 Peak is private heap for the largest allocation peak of any one job.
-Encode time is approximate. The baseline times the public encoder and
-the candidate times the internal two-pass encode with profiling after
-a public encode, so cache state and wrapper overhead differ.
+Encode time is approximate. The original experiment timed the public baseline and
+an internal two-pass encode. The reproduction command now uses the
+internal encoder for both layouts to isolate the cut policy.
 
 On 10 packs at P=8 and 16, all profiles verified and both machines
 agreed on pack sizes and block counters. Ryzen 5950X ran twice in opposite
@@ -289,6 +376,117 @@ and lower maximum final stage-2 work would select 14 of 20 candidates.
 Of those, 13 improved four-worker latency on Ryzen and 12 on Jetson.
 This retrospective check still misses regressions. Evaluate final block
 scheduling across worker counts and check memory before adopting a policy.
+
+### Stage-1 chain sweep and candidate evaluation
+
+`--sweep` is an offline benchmark mode for `--bulk-only`. A row is one
+verified encode, with the independent-hub layout first. At P=16 the sweep
+tries 38 layouts. It varies the hub target (0, P/2, P, 2P), independent
+roots or 1, 2, 4, 8 target chains, and raw or two-pass stage-2 cuts. It
+skips chain targets at least as large as the hub target. For independent
+P/2 hubs and P hubs in four chains it also tries 1.5P and 2P stage-2
+blocks. This is a bounded sample of the search space. Support, the
+quarter-of-members limit and the stage-1 byte limit still apply. Consult
+the actual block counts. Different requests can produce identical layouts.
+
+The benchmark measures index order and descending final stage-2 work
+(`work_ms`) on the same pack. It alternates which order runs first and
+checks the decoded bytes for both orders on the first pass. Stage 1 always
+runs in index order. A job system can dispatch by work in this experiment
+because the benchmark has the encoder profile. A production encoder could
+write the stage-2 blocks in that order. No new public options or pack
+fields are needed.
+
+```bash
+for list in corpus/packs/*.list; do
+  taskset -c 0-15 build/release-lto/arixv_pack_api_bench \
+    --bulk-only --sweep --parallelism 16,8 --workers 4,8,16 --runs 5 \
+    --id "$(basename "$list" .list)" -- @"$list" || exit 1
+done > build/sweep-ryzen.jsonl
+python3 scripts/bench/pack_frontier.py build/sweep-ryzen.jsonl > build/frontier.jsonl
+python3 scripts/bench/pack_frontier.py build/sweep-ryzen.jsonl --summary
+python3 -m unittest tests/pack_frontier_test.py
+```
+
+The evaluator also accepts one paired two-pass profile file. Use a separate
+input file for each host, repetition and encoder budget. For each pack and
+P it reports all candidates, predicted and observed size/latency frontiers,
+and the smallest eligible candidate at each budget. The baseline is always
+available. Selection uses only counters from the final encode.
+
+- Score each block in bytes as above. List-schedule both stages separately
+  on 1, 4, P/2 and P workers (clamped to P), then sum the stage times.
+  Take the worst ratio to the baseline across widths. The evaluator's
+  `--budgets 100 110 125 150` allow 0%, 10%, 25% and 50% predicted slowdown.
+  These are relative to baseline work, separate from the encoder's
+  `--budget` parameter that limits raw stage-1 bytes.
+- The experimental `--memory-pct 200` guard limits largest raw block and
+  scratch separately to twice baseline. With zero baseline scratch this
+  excludes shared hubs. Neither measure bounds all private allocations.
+  Report measured per-job peak separately and never use it for selection.
+- The observed frontier uses the worst full-decode ratio across measured
+  worker counts on that host. A miss means the selected layout exceeded
+  the budget at any measured width. The observed minimum (`oracle_bytes`)
+  is optimistic because it picks among many noisy timings. It only covers
+  tested layouts. The work model omits dispatch costs, cache interference
+  and contention.
+
+#### Sweep results
+
+The default sweep covered ten packs with 34 requests at P=8 and 38 at
+P=16 on Ryzen 5950X (five passes, 4/8/16 workers), plus P=16 on Jetson
+AGX (three passes, four workers). At the default 2× memory guard, the
+following percentages compare total pack bytes and median decode times
+against each pack's public bulk baseline. Miss counts use all measured
+widths, including 16 workers for P=8.
+
+| Ryzen P | Allowed slowdown | Total bytes | 4 workers | 8 workers | 16 workers | Misses |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 0% | −0.98% | −3.6% | −11.3% | −8.1% | 2/10 |
+| 8 | 10% | −1.44% | −3.6% | −4.9% | −4.4% | 3/10 |
+| 8 | 25% | −1.56% | −2.8% | −0.3% | −1.4% | 0/10 |
+| 16 | 0% | −1.31% | −1.2% | 0.0% | −1.4% | 2/10 |
+| 16 | 10% | −1.38% | −0.5% | 0.0% | −3.4% | 1/10 |
+| 16 | 25% | −5.34% | −1.6% | +3.6% | +0.6% | 1/10 |
+
+All 380 P=16 profiles matched between hosts on pack size, block counters,
+scratch and largest block. All 40 layout and dispatch choices matched.
+On Jetson at 0%, 10% and 25% allowed slowdown, median four-worker time
+changed by 0.0%, −1.7% and −2.0% with 2, 0 and 0 misses respectively.
+
+Xenia P=16 shows the risk of interpreting these budgets as guarantees.
+The 25% choice predicted +1.3% worst slowdown. At 16 workers it measured
++38.8%, then −8.9% on a repeat with 11 passes. The repeat's worst case
+was +13.2% at eight workers. Keep the baseline available and validate
+decisions with repeated runs before shipping a selector.
+
+A retrospective `--shortlist` scores four existing rows per pack. These
+are the baseline, P/2 hubs in one target chain with raw cuts, P/2 hubs
+in two target chains with work cuts, and P hubs in four chains with
+work cuts targeting 1.5P blocks. At 25% it saved 5.22% at P=16 and
+1.20% at P=8. Summed encode timings were 4.72× and 4.76× baseline
+respectively, before sharing any work across candidates. This is a subset
+chosen after viewing results on these packs. It needs independent validation.
+
+#### Stage-1 byte limit
+
+A separate Ryzen run used `--budget 400 --parallelism 16` on Wicked,
+0 A.D., Xenia and Skia. On Wicked the default 150% encoder budget split
+16 hubs targeting four chains into six blocks (611,819 bytes with raw
+cuts). At 400% the same request gave four blocks and 574,136 bytes.
+The earlier temporary rescan experiment reported 558,548 bytes. Treat
+that historical number as a reference because the encoder has also changed.
+
+With `--memory-pct 250 --budgets 110`, the relaxed sweep selected eight
+Wicked hubs in a single chain with work cuts. Size fell from 639,247 to
+545,090 bytes (−14.7%). Full decode changed by −6.0%, +2.6% and +7.9%
+at 4, 8 and 16 workers respectively. Scratch stayed near 2.92 MB, but
+largest block grew from 1.34 to 3.07 MB and peak private heap from
+2.08 to 3.94 MB. The 2× guard correctly excludes this candidate.
+Across those four packs the 2.5× guard saved 15.21% in total at 10%
+allowed slowdown, with one miss (Skia at +11.0%). This smaller sample
+and looser resource limit should be evaluated separately from the main
+sweep.
 
 ## Limitations
 

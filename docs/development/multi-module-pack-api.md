@@ -595,6 +595,8 @@ Semantics:
     of the size/latency curve.
   - `1` requests solid, split only by `max_block_bytes`.
   - Values above the module count act as the module count.
+  - For the current v2 encoder, see the [bounded planner](bulk-pack.md#bounded-v2-planner).
+    It also scores final decode work relative to the initial layout.
   - The research policy (policy 2), measured in §9. Budget B is
     `latency_budget_pct / 100`, and F the floor above:
     - **Stage 1:** up to P/2 modules the whole-set plan copies most from

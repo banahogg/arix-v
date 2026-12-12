@@ -6,7 +6,7 @@
 //
 //   arixv_pack_api_bench [--parallelism 1,4,8,16] [--workers 1,4,8,16]
 //                        [--runs N] [--budget PCT] [--fast-decode]
-//                        [--profile-blocks | --two-pass]
+//                        [--profile-blocks | --initial-layout | --two-pass | --sweep]
 //                        [--v1 | --bulk | --bulk-only] [--id ID] -- A.spv ... | @list
 //
 // With none of --v1 / --bulk / --bulk-only the library default applies (the
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
   uint32_t budget = 0;
   uint32_t flags = 0;
   bool profile = false;
-  bool two_pass = false;
+  bool initial = false, two_pass = false, sweep = false;
 
   std::string id;
   int i = 1;
@@ -274,6 +274,14 @@ int main(int argc, char** argv) {
     if (s == "--") {
       ++i;
       break;
+    }
+    if (s == "--initial-layout") {
+      initial = profile = true;
+      continue;
+    }
+    if (s == "--sweep") {
+      sweep = profile = true;
+      continue;
     }
     if (s == "--two-pass") {
       two_pass = profile = true;
@@ -307,9 +315,9 @@ int main(int argc, char** argv) {
     else if (s == "--budget") budget = static_cast<uint32_t>(std::atoi(argv[++i]));
     else return 2;
   }
-  if (runs < 1) return 2;
+  if (runs < 1 || initial + sweep + two_pass > 1) return 2;
   if (profile && !(flags & ARIXV_PACK_ENCODE_BULK_ONLY)) {
-    std::fprintf(stderr, "--profile-blocks and --two-pass require --bulk-only\n");
+    std::fprintf(stderr, "profile modes require --bulk-only\n");
     return 2;
   }
   std::vector<std::vector<uint8_t>> mods;
@@ -372,22 +380,54 @@ int main(int argc, char** argv) {
     }
   }
 
-  for (uint64_t par : pars) {
+  struct Layout {
+    uint32_t par, hubs, chains, target;
+    bool balance;
+  };
+  std::vector<Layout> layouts;
+  for (uint64_t width : pars) {
+    if (width > UINT32_MAX || (sweep && (!width || width > UINT32_MAX / 2))) return 2;
+    const auto p = static_cast<uint32_t>(width);
+    layouts.push_back({p, UINT32_MAX, 0, 0, two_pass});
+    if (!sweep || p == 1) continue;
+    // Cross chain counts with cuts, then probe extra blocks on two layouts.
+    layouts.push_back({p, UINT32_MAX, 0, 0, true});
+    for (bool balance : {false, true}) {
+      layouts.push_back({p, 0, 0, p, balance});
+      for (uint32_t hubs : {p / 2, p, 2 * p}) {
+        for (uint32_t chains : {0u, 1u, 2u, 4u, 8u}) {
+          if ((chains == 0 && hubs == p / 2) || (chains && chains >= hubs)) continue;
+          layouts.push_back({p, hubs, chains, p, balance});
+        }
+      }
+      for (uint32_t target : {p + p / 2, 2 * p}) {
+        layouts.push_back({p, p / 2, 0, target, balance});
+        layouts.push_back({p, p, 4, target, balance});
+      }
+    }
+  }
+  for (const auto& layout : layouts) {
+    const uint64_t par = layout.par;
+    const bool experimental = initial || sweep || layout.balance;
     const arixv_pack_encode_options opt = {
         sizeof(arixv_pack_encode_options), flags, static_cast<uint32_t>(par),
         budget, 0};
     const uint32_t count = static_cast<uint32_t>(mods.size());
-    size_t pack_size = arixv_pack_encode_bound(sizes.data(), count, &opt);
-    std::vector<uint8_t> pack(pack_size);
-    const double te = NowMs();
-    const arixv_status est = arixv_pack_encode(
-        ptrs.data(), sizes.data(), count, pack.data(), &pack_size, &opt);
-    if (est != ARIXV_STATUS_OK) {
-      std::fprintf(stderr, "encode failed: %s\n", arixv_status_string(est));
-      return 1;
+    std::vector<uint8_t> pack;
+    double encode_total_ms = 0;
+    if (!experimental) {
+      size_t pack_size = arixv_pack_encode_bound(sizes.data(), count, &opt);
+      pack.resize(pack_size);
+      const double te = NowMs();
+      const arixv_status est = arixv_pack_encode(
+          ptrs.data(), sizes.data(), count, pack.data(), &pack_size, &opt);
+      if (est != ARIXV_STATUS_OK) {
+        std::fprintf(stderr, "encode failed: %s\n", arixv_status_string(est));
+        return 1;
+      }
+      encode_total_ms = NowMs() - te;
+      pack.resize(pack_size);
     }
-    double encode_total_ms = NowMs() - te;
-    pack.resize(pack_size);
     std::vector<pk::bulk::BlockProfile> blocks;
     pk::EncodeStats totals;
     if (profile) {
@@ -396,12 +436,16 @@ int main(int argc, char** argv) {
       pk::EncodeParams params;
       params.parallelism = opt.parallelism;
       params.latency_budget_pct = budget;
-      params.balance_stage2_work = two_pass;
+      params.single_layout = experimental;
+      params.balance_stage2_work = layout.balance;
+      params.hub_target = layout.hubs;
+      params.stage1_chains = layout.chains;
+      params.stage2_target = layout.target;
       std::vector<uint8_t> replay;
       const double start = NowMs();
       if (pk::bulk::Encode(views.data(), count, params, &replay, &totals,
                            &blocks) != ARIXV_STATUS_OK) return 1;
-      if (two_pass) {
+      if (experimental) {
         encode_total_ms = NowMs() - start;
         pack.swap(replay);
       } else if (replay != pack) {
@@ -514,35 +558,53 @@ int main(int argc, char** argv) {
         single_ms = std::min(single_ms, NowMs() - t);
       }
     }
-    // Timed: reset, stage 1, join, stage 2 (index order = largest first).
+    // Measure both stage-2 dispatch orders on the same encoded bytes.
+    std::vector<uint32_t> order(t2.size());
+    for (uint32_t j = 0; j < order.size(); ++j) order[j] = j;
+    if (sweep) {
+      auto work = [&](uint32_t j) {
+        const auto& b = blocks[t1.size() + j];
+        return s2_bytes[j] + 15 * (b.root_raw_bytes + 4 * b.stats.bulk_residual_words);
+      };
+      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return work(a) > work(b);
+      });
+    }
+    std::vector<double> work_ms(workers.size(), 1e300);
     std::vector<double> ms(workers.size(), 1e300);
     std::vector<double> reset_ms(workers.size()), stage1_ms(workers.size()),
         stage2_ms(workers.size());
     for (int run = 0; ok && run < runs; ++run) {
-      for (size_t wi = 0; wi < workers.size(); ++wi) {
-        Outputs o;
-        MakeOutputs(mi, &o);
-        const double t = NowMs();
-        arixv_pack_reset_scratch(pack.data(), pack.size(), sp, ss);
-        const double ready = profile ? NowMs() : 0;
-        pools[wi]->Run(info.stage1_block_count, [&](size_t b) {
-          arixv_pack_decode_stage1(pack.data(), pack.size(),
-                                   static_cast<uint32_t>(b), &o.view, sp, ss,
-                                   nullptr);
-        });
-        const double joined = profile ? NowMs() : 0;
-        pools[wi]->Run(info.stage2_block_count, [&](size_t b) {
-          arixv_pack_decode_stage2(pack.data(), pack.size(),
-                                   static_cast<uint32_t>(b), &o.view, sp, ss,
-                                   nullptr);
-        });
-        const double done = NowMs();
-        if (done - t < ms[wi]) {
-          ms[wi] = done - t;
-          if (profile) {
-            reset_ms[wi] = ready - t;
-            stage1_ms[wi] = joined - ready;
-            stage2_ms[wi] = done - joined;
+      for (int pass = 0; pass < (sweep ? 2 : 1); ++pass) {
+        const bool by_work = sweep && (run + pass) % 2;
+        for (size_t wi = 0; wi < workers.size(); ++wi) {
+          Outputs o;
+          MakeOutputs(mi, &o);
+          const double t = NowMs();
+          arixv_pack_reset_scratch(pack.data(), pack.size(), sp, ss);
+          const double ready = profile ? NowMs() : 0;
+          pools[wi]->Run(info.stage1_block_count, [&](size_t b) {
+            arixv_pack_decode_stage1(pack.data(), pack.size(),
+                                     static_cast<uint32_t>(b), &o.view, sp, ss,
+                                     nullptr);
+          });
+          const double joined = profile ? NowMs() : 0;
+          pools[wi]->Run(info.stage2_block_count, [&](size_t b) {
+            const auto job = by_work ? order[b] : static_cast<uint32_t>(b);
+            arixv_pack_decode_stage2(pack.data(), pack.size(), job,
+                                     &o.view, sp, ss, nullptr);
+          });
+          const double done = NowMs();
+          if (sweep && run == 0 && o.data != mods) return 1;
+          if (by_work) {
+            work_ms[wi] = std::min(work_ms[wi], done - t);
+          } else if (done - t < ms[wi]) {
+            ms[wi] = done - t;
+            if (profile) {
+              reset_ms[wi] = ready - t;
+              stage1_ms[wi] = joined - ready;
+              stage2_ms[wi] = done - joined;
+            }
           }
         }
       }
@@ -574,6 +636,7 @@ int main(int argc, char** argv) {
                   wi ? "," : "", static_cast<unsigned long long>(workers[wi]),
                   ms[wi], arx2_ms[wi],
                   makespan(t1, workers[wi]) + makespan(t2, workers[wi]));
+      if (sweep) std::printf(",\"work_ms\":%.6f", work_ms[wi]);
       if (profile) {
         std::printf(",\"reset_ms\":%.6f,\"stage1_ms\":%.6f,\"stage2_ms\":%.6f",
                     reset_ms[wi], stage1_ms[wi], stage2_ms[wi]);
@@ -581,8 +644,18 @@ int main(int argc, char** argv) {
       std::printf("}");
     }
     if (profile) {
-      std::printf("],\"two_pass\":%s,\"header_bytes\":%llu,\"blocks\":[",
-                  two_pass ? "true" : "false",
+      if (sweep) {
+        std::printf("],\"hub_target\":%u,\"chains\":%u,\"target\":%u",
+                    layout.hubs == UINT32_MAX ? layout.par / 2 : layout.hubs,
+                    layout.chains, layout.target ? layout.target : layout.par);
+      } else {
+        std::printf("]");
+      }
+      std::printf(",\"pack_fnv64\":\"%016llx\",\"single_layout\":%s",
+                  static_cast<unsigned long long>(pk::Fnv1a(pack.data(), pack.size())),
+                  experimental ? "true" : "false");
+      std::printf(",\"two_pass\":%s,\"header_bytes\":%llu,\"blocks\":[",
+                  layout.balance ? "true" : "false",
                   static_cast<unsigned long long>(totals.header_bytes));
       for (size_t job = 0; job < blocks.size(); ++job) {
         if (job) std::printf(",");

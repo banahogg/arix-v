@@ -233,6 +233,11 @@ and an optional size/latency dial (`latency_budget_pct`); see
 `arixv_pack_encode` in the header and the integration notes in
 [`docs/development/multi-module-pack-api.md`](docs/development/multi-module-pack-api.md).
 
+At decode widths of eight or more, the [bulk planner](docs/development/bulk-pack.md#bounded-v2-planner)
+can try up to four layouts at bake time. It keeps the smallest one within
+its estimated decode-work and memory limits. A budget of 100 disables
+shared bases and the extra search.
+
 By default the encoder builds both the locked v1 pack and the provisional
 bulk format (`ARXP` v2), which rebuilds related modules by copying and
 patching earlier ones, and keeps whichever is smaller (v2 on ties). On packs

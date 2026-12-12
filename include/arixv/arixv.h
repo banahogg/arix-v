@@ -437,12 +437,12 @@ typedef struct arixv_pack_encode_options {
  * Encoder layout semantics (heuristics, not decode-time guarantees):
  * - `parallelism` is a hint for the decode width, not a block count; values
  *   above the module count act as the module count.
- * - `latency_budget_pct` trades size for decode latency: the allowed
- *   critical path (stage 1 plus stage 2) as a percent of an ideal estimate
- *   for `parallelism` workers, modelling decode time as proportional to
- *   decoded bytes. 100 means no stage 1 and the most, smallest blocks;
- *   larger values buy larger blocks and a shared stage 1. Measured decode
- *   times depend on content and hardware and may exceed the budget.
+ * - `latency_budget_pct` trades size for decode latency. 100 disables
+ *   stage 1. Higher values allow shared bases and larger blocks. v1 and
+ *   the initial v2 layout use a decoded-byte estimate. At widths of 8 or
+ *   more, v2 can also try chained bases. Their estimated decode work at
+ *   each tested width may be at most this percentage of the initial
+ *   layout's (default 150%). Actual latency depends on data and hardware.
  * - Exact duplicates are coded as references where reachable; zero-byte,
  *   header-only and non-SPIR-V modules are accepted; incompressible blocks
  *   are stored.

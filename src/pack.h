@@ -143,8 +143,12 @@ struct EncodeParams {
   // the chain into about n blocks of similar size, each within the stage-1
   // size limit.
   uint32_t stage1_chains = 0;
-  // Benchmark only. Recut stage 2 using work measured during a trial encode.
+  // Recut stage 2 using work measured during a trial encode.
   bool balance_stage2_work = false;
+  // Explicit layouts bypass the bounded search (tests and benchmarks).
+  bool single_layout = false;
+  uint32_t hub_target = UINT32_MAX;
+  uint32_t stage2_target = 0;
 };
 inline constexpr uint8_t kBulkOff = 0, kBulkAuto = 1, kBulkOnly = 2;
 struct EncodeStats {

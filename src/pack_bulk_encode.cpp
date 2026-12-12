@@ -9,10 +9,9 @@
 //     instruction tokens (IDs masked).
 //  2. Similarity order: a maximum spanning forest over shared
 //     3-instruction n-grams, exact duplicates after their first occurrence.
-//  3. Layout: up to P/2 most-copied-from modules as single-module stage-1
-//     blocks (or chained, EncodeParams::stage1_chains); the rest in
-//     similarity order, cut into about P stage-2 blocks of similar byte
-//     size. Each coded stage-1 block is decoded again, and stage 2 plans
+//  3. Layout: compare independent hubs with three chained alternatives.
+//     Stage 2 cuts similarity order by raw bytes or trial decode work.
+//     Each coded stage-1 block is decoded again, and stage 2 plans
 //     against the ID positions the decoder publishes (PublishStage1).
 //  4. Per member, in coding order: duplicate, delta (copy spans against up
 //     to kMaxBases earlier members, ID remap tables, sparse patches, literal
@@ -23,10 +22,13 @@
 // every host.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <numeric>
+#include <queue>
 #include <utility>
 #include <vector>
 
@@ -1256,29 +1258,83 @@ bool PublishBlock(const std::vector<uint8_t>& payload, bool stored,
   return true;
 }
 
-}  // namespace
-
-arixv_status Encode(const ModuleView* modules, size_t count,
-                    const EncodeParams& params, std::vector<uint8_t>* out,
-                    EncodeStats* stats, std::vector<BlockProfile>* profile) {
-  EncodeStats local;
-  EncodeStats& st = stats ? *stats : local;
-  st = EncodeStats{};
-  out->clear();
-  std::vector<Mod> mods(count);
-  uint64_t total = 0, largest = 0;
-  for (size_t k = 0; k < count; ++k) {
-    Analyze(modules[k], &mods[k]);
-    total += modules[k].size;
-    largest = std::max<uint64_t>(largest, modules[k].size);
+// List scheduling with a barrier between stages. Jobs are in wire order.
+uint64_t Schedule(const std::vector<uint64_t>& jobs, size_t workers) {
+  if (jobs.empty()) return 0;
+  if (workers == 1) return std::accumulate(jobs.begin(), jobs.end(), uint64_t{0});
+  if (workers >= jobs.size()) return *std::max_element(jobs.begin(), jobs.end());
+  std::priority_queue<uint64_t, std::vector<uint64_t>, std::greater<uint64_t>>
+      loads(std::greater<uint64_t>{}, std::vector<uint64_t>(workers));
+  uint64_t end = 0;
+  for (uint64_t job : jobs) {
+    const uint64_t finish = loads.top() + job;
+    loads.pop();
+    loads.push(finish);
+    end = std::max(end, finish);
   }
-  const Order ord = SimilarityOrder(mods);
-  const uint64_t par = std::min<uint64_t>(
-      params.parallelism ? params.parallelism : kDefaultParallelism, count);
-  const uint64_t budget =
-      params.latency_budget_pct ? params.latency_budget_pct : kDefaultBudgetPct;
-  // Stage 1: the modules most copied from (support), one per block, at most
-  // P/2 and a quarter of the set, each within (B - 1) * F bytes.
+  return end;
+}
+
+struct Search {
+  std::array<size_t, 4> widths;
+  std::array<uint64_t, 4> baseline{};
+  uint64_t block_limit = 0;
+  uint64_t cost_pct = 100;
+
+  // Reserve the full slowdown allowance for savings of at least 5%.
+  // A 1% reduction can spend a fifth of the allowance. Pack bytes
+  // (at most 2^52 plus framing) fit at 1000x.
+  bool Worthwhile(uint64_t initial, uint64_t candidate, uint64_t budget) const {
+    const uint64_t saved = 1000 * (initial - candidate) / initial;
+    return cost_pct <= 100 + (budget - 100) * std::min<uint64_t>(50, saved) / 50;
+  }
+
+  // Compare both stage-2 dispatch orders to the same baseline at each
+  // width. Return true if descending work wins. Ties retain byte order.
+  bool Score(const std::vector<uint64_t>& first, std::vector<uint64_t> second) {
+    std::array<uint64_t, 4> stage1;
+    for (size_t i = 0; i < widths.size(); ++i) {
+      stage1[i] = Schedule(first, widths[i]);
+      if (!block_limit) baseline[i] = stage1[i] + Schedule(second, widths[i]);
+    }
+    if (!block_limit) return false;
+    auto worst_pct = [&] {
+      uint64_t worst = 0;
+      for (size_t i = 0; i < widths.size(); ++i) {
+        const uint64_t cost = stage1[i] + Schedule(second, widths[i]);
+        // At most 2^20 modules of <2^32 bytes at weight 16, so even
+        // rounding up the percentage fits in uint64_t.
+        worst = std::max(worst, (100 * cost + baseline[i] - 1) / baseline[i]);
+      }
+      return worst;
+    };
+    const uint64_t index = worst_pct();
+    std::stable_sort(second.begin(), second.end(), std::greater<uint64_t>());
+    const uint64_t work = worst_pct();
+    cost_pct = std::min(index, work);
+    return work < index;
+  }
+};
+
+// Analysis and standalone ARX2 streams are independent of layout.
+struct Planner {
+  const ModuleView* modules;
+  size_t count, par;
+  uint64_t budget, total, largest;
+  const std::vector<Mod>& mods;
+  const Order& ord;
+  std::vector<std::vector<uint8_t>> arx2;
+
+  arixv_status Layout(const EncodeParams& params, std::vector<uint8_t>* out,
+                      EncodeStats& st, std::vector<BlockProfile>* profile,
+                      Search* search);
+};
+
+arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* out,
+                             EncodeStats& st, std::vector<BlockProfile>* profile,
+                             Search* search) {
+  // Rank potential hubs by support. The initial layout takes at most P/2,
+  // and all layouts reserve at least three quarters of the set for stage 2.
   std::vector<uint32_t> s1;
   std::vector<uint8_t> in_s1(count, 0);
   uint64_t s1_limit = 0;
@@ -1294,10 +1350,15 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
       return support[a] != support[b] ? support[a] > support[b] : a < b;
     });
-    uint64_t want = std::max<uint64_t>(par / 2, 1);
+    uint64_t want = params.hub_target == UINT32_MAX
+                        ? std::max<uint64_t>(par / 2, 1) : params.hub_target;
     want = std::min<uint64_t>(want, std::min<uint64_t>(count / 4, count - 1));
     const uint64_t floor_bytes = std::max<uint64_t>(largest, total / par);
-    const uint64_t limit = ScalePct(floor_bytes, budget - 100);
+    // Trial chains may exceed the old byte allowance. Their actual work
+    // is checked after coding. Always respect the caller's block cap.
+    uint64_t limit = search && search->block_limit
+                         ? search->block_limit : ScalePct(floor_bytes, budget - 100);
+    if (params.max_block_bytes) limit = std::min(limit, params.max_block_bytes);
     s1_limit = limit;
     if (limit == 0) want = 0;
     for (size_t j = 0; j < count && s1.size() < want; ++j) {
@@ -1352,8 +1413,8 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   for (const std::vector<uint32_t>& b : s1_blocks) {
     s1_modules.insert(s1_modules.end(), b.begin(), b.end());
   }
-  // Stage 2: the rest in similarity order, about P blocks of similar size,
-  // each within max_block_bytes.
+  // Stage 2: the rest in similarity order, cut by bytes or trial work.
+  // A single oversize module must occupy a block of its own.
   auto partition = [&](const std::vector<uint64_t>& work) {
     std::vector<std::vector<uint32_t>> result;
     std::vector<uint32_t> rest;
@@ -1363,8 +1424,9 @@ arixv_status Encode(const ModuleView* modules, size_t count,
       rest.push_back(u);
       remaining += work.empty() ? modules[u].size : work[u];
     }
+    const uint64_t requested = params.stage2_target ? params.stage2_target : par;
     const uint64_t target_blocks =
-        std::max<uint64_t>(1, std::min<uint64_t>(par, rest.size()));
+        std::max<uint64_t>(1, std::min<uint64_t>(requested, rest.size()));
     const uint64_t target = std::max<uint64_t>(1, remaining / target_blocks);
     const uint64_t cap = params.max_block_bytes;
     std::vector<uint32_t> cur;
@@ -1390,7 +1452,7 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   auto s2 = partition({});
   // Code every block; stage-2 blocks see every stage-1 module as shared.
   const uint64_t max_coded = std::min<uint64_t>(kMaxBulkBlockBytes, kMaxSpan / 4);
-  std::vector<std::vector<uint8_t>> arx2(count);
+
   auto bytes_of = [&](const std::vector<uint32_t>& b) {
     uint64_t s = 0;
     for (uint32_t k : b) s += modules[k].size;
@@ -1401,18 +1463,21 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     std::vector<uint8_t> payload;
     bool stored = false;
     uint32_t profile_index = 0;
+    uint64_t work = 0;
   };
   std::vector<BlockProfile> coded_profiles;
   auto code = [&](const std::vector<uint32_t>& shared,
                   const std::vector<Published>& published,
                   std::vector<uint32_t> members, Coded* c) {
     c->members = std::move(members);
-    BlockProfile* record = nullptr;
+    BlockProfile trial;
+    BlockProfile* record = search ? &trial : nullptr;
     if (profile) {
       c->profile_index = static_cast<uint32_t>(coded_profiles.size());
       record = &coded_profiles.emplace_back();
     }
     const uint64_t raw = bytes_of(c->members);
+    c->work = raw;
     st.largest_block_bytes = std::max(st.largest_block_bytes, raw);
     c->stored = raw > max_coded;
     if (!c->stored) {
@@ -1423,7 +1488,10 @@ arixv_status Encode(const ModuleView* modules, size_t count,
       }
       c->stored = c->payload.size() >= raw;
       if (!c->stored) {
-        if (record) record->stats = bs;
+        if (record) {
+          record->stats = bs;
+          c->work += 15 * (record->root_raw_bytes + 4 * bs.bulk_residual_words);
+        }
         st.bulk_delta += bs.bulk_delta;
         st.bulk_multi_base += bs.bulk_multi_base;
         st.bulk_remap_bases += bs.bulk_remap_bases;
@@ -1496,6 +1564,19 @@ arixv_status Encode(const ModuleView* modules, size_t count,
               const uint64_t sa = bytes_of(a.members), sb = bytes_of(b.members);
               return sa != sb ? sa > sb : a.members[0] < b.members[0];
             });
+  if (search) {
+    std::vector<uint64_t> first, second;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      (i < nb1 ? first : second).push_back(blocks[i].work);
+    }
+    if (search->Score(first, std::move(second))) {
+      std::stable_sort(blocks.begin() + static_cast<std::ptrdiff_t>(nb1),
+                       blocks.end(), [](const Coded& a, const Coded& b) {
+                         return a.work > b.work;
+                       });
+    }
+    if (search->cost_pct > budget) return ARIXV_STATUS_OK;
+  }
   std::vector<std::vector<uint32_t>> layout;
   std::vector<std::vector<uint8_t>> payloads;
   std::vector<uint8_t> stored;
@@ -1516,6 +1597,75 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   st.header_bytes = WriteContainer(kVersionBulk, 0, modules, count, layout,
                                    st.stage1_blocks, payloads, stored, out);
   st.version = kVersionBulk;
+  return ARIXV_STATUS_OK;
+}
+
+}  // namespace
+
+arixv_status Encode(const ModuleView* modules, size_t count,
+                    const EncodeParams& params, std::vector<uint8_t>* out,
+                    EncodeStats* stats, std::vector<BlockProfile>* profile) {
+  EncodeStats local;
+  EncodeStats& st = stats ? *stats : local;
+  st = EncodeStats{};
+  out->clear();
+  std::vector<Mod> mods(count);
+  uint64_t total = 0, largest = 0;
+  for (size_t k = 0; k < count; ++k) {
+    Analyze(modules[k], &mods[k]);
+    total += modules[k].size;
+    largest = std::max<uint64_t>(largest, modules[k].size);
+  }
+  const Order ord = SimilarityOrder(mods);
+  const uint64_t par = std::min<uint64_t>(
+      params.parallelism ? params.parallelism : kDefaultParallelism, count);
+  const uint64_t budget =
+      params.latency_budget_pct ? params.latency_budget_pct : kDefaultBudgetPct;
+  Planner planner{modules, count, static_cast<size_t>(par), budget, total,
+                  largest, mods, ord, std::vector<std::vector<uint8_t>>(count)};
+  if (par < 8 || budget == 100 || params.single_layout || params.stage1_chains ||
+      params.balance_stage2_work || params.hub_target != UINT32_MAX ||
+      params.stage2_target) {
+    return planner.Layout(params, out, st, profile, nullptr);
+  }
+
+  const auto p = static_cast<uint32_t>(par);
+  Search search{{1, 4, p / 2, p}};
+  auto status = planner.Layout(params, out, st, profile, &search);
+  if (status != ARIXV_STATUS_OK || !st.stage1_blocks) return status;
+  search.block_limit = 2 * st.largest_block_bytes;
+  // Inspect the actual container to use exactly the decoder's scratch rule.
+  arixv_pack_info info{};
+  info.struct_size = sizeof(info);
+  status = arixv_pack_inspect(out->data(), out->size(), &info);
+  if (status != ARIXV_STATUS_OK) return status;
+  const uint64_t scratch_limit = 2 * info.scratch_size;
+  const uint64_t initial = out->size();
+
+  for (uint32_t chains : {1u, 2u, 4u}) {
+    EncodeParams trial = params;
+    trial.stage1_chains = chains;
+    trial.balance_stage2_work = chains != 1;
+    if (chains == 4) {
+      trial.hub_target = p;
+      trial.stage2_target = p + p / 2;
+    }
+    EncodeStats candidate;
+    std::vector<uint8_t> bytes;
+    std::vector<BlockProfile> records;
+    status = planner.Layout(trial, &bytes, candidate, profile ? &records : nullptr,
+                            &search);
+    if (status != ARIXV_STATUS_OK) return status;
+    if (bytes.empty() || bytes.size() >= out->size() ||
+        candidate.largest_block_bytes > search.block_limit ||
+        !search.Worthwhile(initial, bytes.size(), budget)) continue;
+    status = arixv_pack_inspect(bytes.data(), bytes.size(), &info);
+    if (status != ARIXV_STATUS_OK) return status;
+    if (info.scratch_size > scratch_limit) continue;
+    out->swap(bytes);
+    st = candidate;
+    if (profile) profile->swap(records);
+  }
   return ARIXV_STATUS_OK;
 }
 

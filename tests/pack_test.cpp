@@ -260,7 +260,8 @@ Bytes MustEncode(const std::vector<const Bytes*>& ms,
   CHECK(pk::Encode(v.data(), v.size(), p, &again, nullptr) == ARIXV_STATUS_OK);
   CHECK(again == out);
   if ((p.codec_flags & pk::kCodecWarm) && !p.reverse_coding_order &&
-      p.stage1_chains == 0 && !p.balance_stage2_work) {
+      p.stage1_chains == 0 && !p.balance_stage2_work &&
+      p.hub_target == UINT32_MAX && p.stage2_target == 0 && !p.single_layout) {
     std::vector<const void*> ptrs;
     std::vector<size_t> sizes;
     for (const Bytes* m : ms) {
@@ -1441,8 +1442,57 @@ void TestWorkPartition() {
     modules.push_back(&input);
     largest = std::max(largest, input.size());
   }
+  for (uint32_t pct : {100u, 101u, 150u, 400u, 100000u}) {
+    auto options = Bulk(8, pct);
+    options.single_layout = true;
+    pk::EncodeStats initial, selected;
+    const auto original = MustEncode(modules, options, &initial);
+    options.single_layout = false;
+    const auto result = MustEncode(modules, options, &selected);
+    MustRoundTrip(modules, result);
+    CheckBlockProfile(modules, options, result);
+    CHECK(result.size() <= original.size());
+    CHECK(selected.largest_block_bytes <= 2 * initial.largest_block_bytes);
+    CHECK(Inspect(result).scratch_size <= 2 * Inspect(original).scratch_size);
+    if (pct == 100) CHECK(result == original);
+    if (pct == 400) CHECK(result.size() < original.size());
+  }
+  // Force the cap below the uncut chain size, including the case where
+  // a module itself cannot fit. Only singletons can exceed the cap.
+  for (size_t cap : {largest, largest / 2}) {
+    auto options = Bulk(8, 1000);
+    options.max_block_bytes = cap;
+    const auto pack = MustEncode(modules, options);
+    MustRoundTrip(modules, pack);
+    const auto info = Inspect(pack);
+    std::vector<uint64_t> sizes(info.stage1_block_count + info.stage2_block_count);
+    std::vector<uint32_t> counts(sizes.size());
+    for (const auto& mod : Modules(pack, info.module_count)) {
+      const auto index = mod.block_index +
+          (mod.stage == ARIXV_PACK_STAGE_1 ? 0 : info.stage1_block_count);
+      sizes[index] += mod.size;
+      ++counts[index];
+      CHECK(sizes[index] <= cap || counts[index] == 1);
+    }
+  }
+  // Sweep overrides are independent of the requested decode width.
+  auto sweep = Bulk(8, 400);
+  sweep.hub_target = 0;
+  sweep.stage2_target = 1;
+  pk::EncodeStats stats;
+  MustRoundTrip(modules, MustEncode(modules, sweep, &stats));
+  CHECK(stats.stage1_blocks == 0 && stats.stage2_blocks == 1);
+  sweep.hub_target = 2;
+  sweep.stage1_chains = 1;
+  sweep.stage2_target = 16;
+  sweep.balance_stage2_work = true;
+  const auto chained = MustEncode(modules, sweep, &stats);
+  MustRoundTrip(modules, chained);
+  CheckBlockProfile(modules, sweep, chained);
+  CHECK(stats.stage1_blocks == 1 && stats.stage2_blocks > 1);
   for (bool capped : {false, true}) {
     auto params = Bulk(8, 400);
+    params.single_layout = true;
     params.max_block_bytes = capped ? 2 * largest : 0;
     pk::EncodeStats before, after;
     const auto baseline = MustEncode(modules, params, &before);
