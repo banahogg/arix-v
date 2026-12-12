@@ -1086,6 +1086,30 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
         }
         at += sp.len;
       }
+#if ARIXV_PACK_CHECKS_ON
+      {
+        // The planner's copy of the rule against the reference (§6.2).
+        std::vector<check::Span> hist;
+        for (const Span& sp : dp.spans) {
+          hist.push_back({sp.len, sp.copy ? sp.slot : check::kLiteral,
+                          sp.src});
+        }
+        std::vector<check::Base> bs;
+        for (const BasePlan& bp : dp.bases) {
+          const BaseView& bv = views[bp.local];
+          bs.push_back({bv.ids->data(), static_cast<uint32_t>(bv.ids->size()),
+                        bv.mod->BodyWords()});
+        }
+        ARIXV_PACK_REQUIRE(
+            check::VerifyDerived(body, t.BodyWords(), hist.data(),
+                                 hist.size(), bs.data(),
+                                 static_cast<uint32_t>(bs.size()), pos.data(),
+                                 static_cast<uint32_t>(pos.size()),
+                                 max_id) == check::Result::kOk,
+            "encoder: a delta member's ID positions or max_id differ from "
+            "its coding history (format-arxp.md 6.2)");
+      }
+#endif
       views[g] = {&t, &pos, max_id};
     }
     matcher.AddBase(g, views[g]);

@@ -10,9 +10,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "arixv/arixv.h"
@@ -192,6 +196,96 @@ void ScanRange(const uint8_t* body, uint32_t begin, uint32_t len,
   (void)WalkIds(body, begin, begin + len, false, true, ids, max_id, nullptr);
 }
 
+// ---- Reference checks (§6.2) ----------------------------------------------
+namespace check {
+namespace {
+
+bool Overlaps(const void* a, size_t an, const void* b, size_t bn) {
+  const uintptr_t x = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t y = reinterpret_cast<uintptr_t>(b);
+  return an != 0 && bn != 0 && x < y + bn && y < x + an;
+}
+
+// Strictly ascending positions below `limit`.
+bool AscendingBelow(const uint32_t* ids, size_t n, uint32_t limit) {
+  for (size_t i = 0; i < n; ++i) {
+    if (ids[i] >= limit || (i != 0 && ids[i] <= ids[i - 1])) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+Result VerifyDerived(const uint8_t* body, uint32_t body_words,
+                     const Span* spans, size_t nspans, const Base* bases,
+                     uint32_t nbases, const uint32_t* ids, uint32_t nids,
+                     uint32_t max_id) {
+  for (uint32_t b = 0; b < nbases; ++b) {
+    const Base& bs = bases[b];
+    if (Overlaps(bs.ids, 4 * size_t{bs.nids}, body, 4 * size_t{body_words}) ||
+        !AscendingBelow(bs.ids, bs.nids, bs.body_words)) {
+      return Result::kSkipped;
+    }
+  }
+  std::vector<uint32_t> ref;
+  uint32_t ref_max = 0;
+  uint64_t at = 0;
+  for (size_t s = 0; s < nspans; ++s) {
+    const Span& sp = spans[s];
+    if (at + sp.len > body_words) return Result::kMismatch;
+    const uint32_t a = static_cast<uint32_t>(at);
+    if (sp.slot == kLiteral) {
+      // The operand walk alone: independent of the decoder's fast path.
+      (void)WalkIds(body, a, a + sp.len, false, false, &ref, &ref_max,
+                    nullptr);
+    } else {
+      if (sp.slot >= nbases) return Result::kMismatch;
+      const Base& bs = bases[sp.slot];
+      const uint64_t end = uint64_t{sp.src} + sp.len;
+      if (end > bs.body_words) return Result::kMismatch;
+      const uint32_t* p = std::lower_bound(bs.ids, bs.ids + bs.nids, sp.src);
+      for (; p != bs.ids + bs.nids && *p < end; ++p) {
+        const uint32_t q = a + (*p - sp.src);
+        const uint32_t v = LoadWord(body + 4 * size_t{q});
+        if (v < kMaxMapId) {
+          ref.push_back(q);
+          if (v > ref_max) ref_max = v;
+        }
+      }
+    }
+    at += sp.len;
+  }
+  if (at != body_words || !AscendingBelow(ref.data(), ref.size(), body_words) ||
+      ref.size() != nids || ref_max != max_id ||
+      !std::equal(ref.begin(), ref.end(), ids)) {
+    return Result::kMismatch;
+  }
+  return Result::kOk;
+}
+
+Result VerifyScanned(const uint8_t* bytes, uint64_t size, bool indexed,
+                     const uint32_t* ids, uint32_t nids, uint32_t max_id) {
+  std::vector<uint32_t> ref;
+  uint32_t ref_max = 0;
+  const bool ok = static_cast<uint64_t>(static_cast<size_t>(size)) == size &&
+                  ScanIdsImpl(bytes, static_cast<size_t>(size), &ref,
+                              &ref_max, nullptr, false);
+  if (ok != indexed) return Result::kMismatch;
+  if (ok && (ref.size() != nids || ref_max != max_id ||
+             !std::equal(ref.begin(), ref.end(), ids))) {
+    return Result::kMismatch;
+  }
+  return Result::kOk;
+}
+
+void Fail(const char* what, const char* file, int line) {
+  std::fprintf(stderr, "ARXP check failed: %s (%s:%d)\n", what, file, line);
+  std::fflush(stderr);
+  std::abort();
+}
+
+}  // namespace check
+
 void EnsureScanned(Member* m, OwnScan* storage) {
   if (m->scanned) return;
   m->scanned = true;
@@ -201,10 +295,46 @@ void EnsureScanned(Member* m, OwnScan* storage) {
   m->ids = storage->ids.data();
   m->nids = static_cast<uint32_t>(storage->ids.size());
   m->max_id = max_id;
+#if ARIXV_PACK_CHECKS_ON
+  // Duplicates included: their positions are the scan of their bytes, never
+  // their source's positions.
+  ARIXV_PACK_REQUIRE(
+      check::VerifyScanned(m->bytes, m->size, m->indexed, m->ids, m->nids,
+                           m->max_id) == check::Result::kOk,
+      "cached ID positions or max_id of a non-delta member differ from the "
+      "scan of its bytes (format-arxp.md 6.2)");
+#endif
 }
 
 void PublishStage1(Member* m, OwnScan* storage) {
+#if ARIXV_PACK_CHECKS_ON
+  // A delta member publishes the positions it was decoded with (checked
+  // against its coding history then), not a rescan. A stage-1 block has no
+  // shared bases, so they are well formed whatever the outputs hold.
+  const bool delta = m->kind == features::kDelta;
+  const Member derived = *m;
+  if (delta) {
+    ARIXV_PACK_REQUIRE(
+        m->scanned && m->indexed && m->size >= 20 &&
+            m->ids == storage->ids.data() &&
+            m->nids == storage->ids.size() && m->max_id < kMaxMapId &&
+            check::AscendingBelow(m->ids, m->nids,
+                                  static_cast<uint32_t>(m->size / 4 - 5)),
+        "a stage-1 delta member has no well-formed derived ID positions "
+        "(format-arxp.md 6.2)");
+  }
+#endif
   EnsureScanned(m, storage);
+#if ARIXV_PACK_CHECKS_ON
+  ARIXV_PACK_REQUIRE(
+      m->scanned && m->ids == storage->ids.data() &&
+          m->nids == storage->ids.size() &&
+          (!delta || (m->indexed && m->ids == derived.ids &&
+                      m->nids == derived.nids &&
+                      m->max_id == derived.max_id)),
+      "a stage-1 member does not publish its own cached ID positions, or a "
+      "delta member not its derived ones (format-arxp.md 6.2)");
+#endif
 }
 
 namespace {
@@ -404,6 +534,20 @@ class BlockDecoder {
     return p;
   }
   arixv_status Delta(uint32_t j, uint64_t g, uint8_t* out, uint64_t size);
+  // Coding history of the current delta member, for the reference check.
+  void NoteSpan(uint32_t len, uint32_t slot, uint32_t src) {
+#if ARIXV_PACK_CHECKS_ON
+    check_spans_.push_back({len, slot, src});
+#else
+    (void)len;
+    (void)slot;
+    (void)src;
+#endif
+  }
+#if ARIXV_PACK_CHECKS_ON
+  void CheckDelta(uint32_t j, uint32_t nb, const uint8_t* body,
+                  uint32_t body_words, const Member& self);
+#endif
 
   const uint8_t* payload_;
   size_t n_;
@@ -423,12 +567,92 @@ class BlockDecoder {
 #if ARIXV_PACK_FEATURES_ON
   FeatureSlot ft_slots_[kMaxBases];
 #endif
+#if ARIXV_PACK_CHECKS_ON
+  std::vector<check::Span> check_spans_;
+  // Per own member: its positions derive from a shared base. Stage 2 reads
+  // shared members from caller scratch, which may hold anything.
+  std::vector<uint8_t> check_untrusted_;
+  // Per own member: its cached positions were checked against its bytes.
+  std::vector<uint8_t> check_rescanned_;
+  int check_disjoint_ = -1;  // this block's outputs do not overlap (lazy)
+#endif
 };
+
+#if ARIXV_PACK_CHECKS_ON
+// Member j's ID positions and max_id against its coding history (§6.2).
+// The check may skip only when a base's positions came, directly or
+// through earlier delta members of this block, from a shared member: in
+// stage 2 those are caller scratch. Positions this block derived from its
+// own members alone are always well formed.
+void BlockDecoder::CheckDelta(uint32_t j, uint32_t nb, const uint8_t* body,
+                              uint32_t body_words, const Member& self) {
+  if (check_untrusted_.size() != count_) {
+    check_untrusted_.assign(count_, 0);
+    check_rescanned_.assign(count_, 0);
+  }
+  if (check_disjoint_ < 0) {
+    // Outputs that overlap (a caller error) may change a member's bytes
+    // after its positions were cached; its rescan is then skipped.
+    std::vector<std::pair<uintptr_t, uint64_t>> r;
+    for (uint32_t i = 0; i < count_; ++i) {
+      if (sizes_[i]) {
+        r.push_back({reinterpret_cast<uintptr_t>(outs_[i]), sizes_[i]});
+      }
+    }
+    std::sort(r.begin(), r.end());
+    check_disjoint_ = 1;
+    for (size_t i = 1; i < r.size(); ++i) {
+      if (r[i].first - r[i - 1].first < r[i - 1].second) check_disjoint_ = 0;
+    }
+  }
+  check::Base bases[kMaxBases];
+  bool trusted = true;
+  const std::less<const Member*> lt;
+  for (uint32_t b = 0; b < nb; ++b) {
+    const Member* m = sc_.slots[b].base;
+    bases[b] = {m->ids, m->nids, static_cast<uint32_t>(m->size / 4 - 5)};
+    if (!lt(m, shared_) && lt(m, shared_ + ns_)) {
+      trusted = false;
+      continue;
+    }
+    const size_t k = static_cast<size_t>(m - own_.data());
+    if (check_untrusted_[k]) trusted = false;
+    // An in-block base caches its own positions: derived if it is a delta
+    // member (checked when it was decoded), else the scan of its bytes,
+    // whatever it duplicates.
+    ARIXV_PACK_REQUIRE(m->scanned && m->ids == scans_[k].ids.data() &&
+                           m->nids == scans_[k].ids.size(),
+                       "an in-block base does not use its own cached ID "
+                       "positions (format-arxp.md 6.2)");
+    if (m->kind != ft::kDelta && check_disjoint_ && !check_rescanned_[k]) {
+      check_rescanned_[k] = 1;
+      ARIXV_PACK_REQUIRE(
+          check::VerifyScanned(m->bytes, m->size, m->indexed, m->ids,
+                               m->nids, m->max_id) == check::Result::kOk,
+          "an in-block non-delta base's ID positions or max_id differ from "
+          "the scan of its bytes (format-arxp.md 6.2)");
+    }
+  }
+  check_untrusted_[j] = trusted ? 0 : 1;
+  const check::Result r = check::VerifyDerived(
+      body, body_words, check_spans_.data(), check_spans_.size(), bases, nb,
+      self.ids, self.nids, self.max_id);
+  ARIXV_PACK_REQUIRE(r != check::Result::kMismatch,
+                     "derived ID positions or max_id of a delta member "
+                     "differ from its coding history (format-arxp.md 6.2)");
+  ARIXV_PACK_REQUIRE(r == check::Result::kOk || !trusted,
+                     "a delta member's in-block bases have malformed ID "
+                     "positions (format-arxp.md 6.2)");
+}
+#endif
 
 arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
                                  uint64_t size) {
   RangeDecoder& rc = *rc_;
   Models& md = *md_;
+#if ARIXV_PACK_CHECKS_ON
+  check_spans_.clear();
+#endif
   const uint32_t nb = DecGamma(rc, md.num_bases);
   if (nb == 0 || nb > kMaxBases || nb > g) return kBad;
   if (nb > 1) ft::Hit(ft::kMultiBase);
@@ -498,6 +722,7 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
       std::memcpy(body + 4 * size_t{at}, residual_.data() + res_pos_,
                   4 * size_t{len});
       ScanRange(body, at, len, &pos, &max_id);
+      NoteSpan(len, check::kLiteral, 0);
       res_pos_ += len;
       at += len;
       continue;
@@ -517,6 +742,7 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
     }
     if (uint64_t{src} + len > sl.body_words) return kBad;
     sl.expected = src + len;
+    NoteSpan(len, cur, src);
     uint8_t* dst = body + 4 * size_t{at};
     uint32_t ib = 0, ie = 0;
     if (!CopySpan(dst, len, sl, src,
@@ -556,6 +782,9 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
   self.ids = pos.data();
   self.nids = static_cast<uint32_t>(pos.size());
   self.max_id = max_id;
+#if ARIXV_PACK_CHECKS_ON
+  CheckDelta(j, nb, body, body_words, self);
+#endif
   return ARIXV_STATUS_OK;
 }
 

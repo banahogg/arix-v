@@ -61,6 +61,49 @@ Before the stage-1 fix, the gate failed on `member.stage1.delta`,
 `base.shared.delta` and `base.shared.positions-not-scan`. That flagged
 the untested layout before any test or fuzzer reached it.
 
+## Reference checks of ID positions
+
+Feature coverage says a layout round-tripped. The reference checks say
+that every member's ID positions and `max_id` (§6.2) were the ones the
+rule gives, including where the output bytes do not depend on them yet.
+They recompute each list independently and compare
+(`bulk::check` in `src/pack_bulk.h`):
+- **Delta members**, when decoded and when the encoder plans them: from
+  the coding history. Each literal span is a range scan by the operand
+  walk alone (no fixed-word-count fast path); each copy span inherits its
+  base's positions in the copied range, kept when the final word, after
+  remap and patches, is below `2^18`. Never a full scan.
+- **Other members** (ARX2, duplicates, stored): the scan of their bytes,
+  when they are scanned and once more when an in-block delta first copies
+  from them. An in-block base must use its own cached positions, so a
+  duplicate never takes its source's.
+- **Stage-1 publication:** a delta member publishes the positions it was
+  decoded with, the others their scan, and the slice entry reads back
+  as exactly those and passes stage 2's descriptor check.
+
+They run where `ARIXV_PACK_CHECKS_ON` is 1: by default unless `NDEBUG`
+(the `asan` preset, Debug builds), and always in `pack_feature_gate` and
+the libFuzzer library, which set `ARIXV_PACK_CHECKS=1`. A failure prints
+`ARXP check failed: ...` and aborts. Release builds compile the hooks to
+nothing.
+
+Hostile input must never make a check fail:
+- Stage 2 reads stage-1 members from caller scratch, which may hold
+  anything. A check that finds a base's positions out of order or past its
+  body, or sharing memory with the member's output, skips instead of
+  failing. It may skip only when that base is a stage-1 member, or an
+  in-block delta member derived from one.
+- A check reads only memory that the decoder itself read or just wrote:
+  rescans of an in-block base are skipped when the block's outputs
+  overlap, and stage 1 reads back only the descriptor and positions it
+  just wrote.
+
+`pack_test` checks the verify functions on hand-made histories,
+`TestDupOfDeltaBase` covers a duplicate of a delta member used as a base,
+and `TestTamperedScratch` runs stage 2 against corrupted stage-1 slices.
+The pack fuzz harnesses also run stage 2 once more per input against
+scratch with a few bytes changed.
+
 ## Fuzzing
 
 The libFuzzer pack harnesses (`fuzz_pack_rt_lf`, `fuzz_pack_dec_lf`) link

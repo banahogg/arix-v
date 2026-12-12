@@ -364,6 +364,10 @@ A member **can be a base** if its scan succeeded, or if it is a delta
 member. Its **`max_id`** is the largest word value at its ID positions (0
 if there are none).
 
+Debug and fuzz builds of the reference codec check every member's
+positions and `max_id`, as derived, cached and published, against an
+independent recomputation (`docs/development/pack-feature-coverage.md`).
+
 ### 6.3 Members
 
 Members are coded in coding order, with global indices as in §3.1:

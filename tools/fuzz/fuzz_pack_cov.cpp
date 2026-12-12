@@ -14,6 +14,11 @@
 //   checksum (ARIXV_FUZZ_NO_PACK_CHECKSUM) so mutations reach the structural
 //   validation and the block decoder behind it.
 //
+// Both modes then run stage 2 once more against a copy of the stage-1
+// scratch with a few bytes changed (picked from the input), as a caller
+// with corrupt scratch would: it must not crash, and the ARXP v2 reference
+// checks (ARIXV_PACK_CHECKS, on in the fuzz library) must not fire.
+//
 // With ARIXV_PACK_FEATURES (the CMake fuzz library sets it), the v2 format
 // features of each decode that succeeded (RT: reproduced the modules) are
 // also libFuzzer extra counters, so inputs that reach a new combination of
@@ -23,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "arixv/arixv.h"
@@ -75,9 +81,12 @@ Outputs Make(const std::vector<arixv_pack_module_info>& mi) {
 }
 
 // Decodes through both paths. Returns false if the pack is out of budget
-// or invalid; on success `single` holds the modules.
+// or invalid; on success `single` holds the modules. `scratch_out` (if
+// set) receives the scratch from its 64-aligned base (where the decoder
+// lays it out) after every stage-1 block succeeded, else stays empty.
 bool DecodeBoth(const uint8_t* data, size_t size, Outputs* single,
-                arixv_status* st_single, arixv_status* st_staged) {
+                arixv_status* st_single, arixv_status* st_staged,
+                Bytes* scratch_out = nullptr) {
   arixv_pack_info info{};
   info.struct_size = sizeof(info);
   if (arixv_pack_inspect(data, size, &info) != ARIXV_STATUS_OK) return false;
@@ -104,6 +113,13 @@ bool DecodeBoth(const uint8_t* data, size_t size, Outputs* single,
        ++b) {
     st = arixv_pack_decode_stage1(data, size, b, &staged.view, sp, ss, nullptr);
   }
+  if (scratch_out && st == ARIXV_STATUS_OK && ss) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(sp);
+    const size_t skip = static_cast<size_t>(((p + 63) & ~uintptr_t{63}) - p);
+    if (skip < ss) {
+      scratch_out->assign(scratch.begin() + 3 + skip, scratch.end());
+    }
+  }
   for (uint32_t b = info.stage2_block_count;
        st == ARIXV_STATUS_OK && b-- > 0;) {
     st = arixv_pack_decode_stage2(data, size, b, &staged.view, sp, ss, nullptr);
@@ -119,6 +135,42 @@ bool DecodeBoth(const uint8_t* data, size_t size, Outputs* single,
     Fail("single-call and two-stage outputs differ", st);
   }
   return true;
+}
+
+// Stage 2 of every block against `scratch` (a stage-1 result of this pack,
+// from its aligned base) with 1 to 4 bytes changed at offsets drawn from
+// `data`. Any status is fine; crashes and check failures are not.
+void TamperedStage2(const uint8_t* pack, size_t pack_size, Bytes scratch,
+                    const uint8_t* data, size_t size) {
+  if (scratch.empty()) return;
+  arixv_pack_info info{};
+  info.struct_size = sizeof(info);
+  if (arixv_pack_inspect(pack, pack_size, &info) != ARIXV_STATUS_OK) return;
+  std::vector<arixv_pack_module_info> mi(info.module_count);
+  if (arixv_pack_inspect_modules(pack, pack_size, mi.data(),
+                                 info.module_count) != ARIXV_STATUS_OK) {
+    return;
+  }
+  uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a of the input
+  for (size_t i = 0; i < size; ++i) h = (h ^ data[i]) * 0x100000001b3ull;
+  const int n = 1 + static_cast<int>(h & 3);
+  for (int k = 0; k < n; ++k) {
+    h = h * 6364136223846793005ull + 1442695040888963407ull;
+    const size_t at = static_cast<size_t>((h >> 16) % scratch.size());
+    scratch[at] ^= static_cast<uint8_t>(1 + ((h >> 56) % 255));
+  }
+  // At a 64-aligned address, so the decoder finds the same layout.
+  const size_t ss = static_cast<size_t>(info.scratch_size);
+  if (scratch.size() > ss) return;
+  Bytes buf(ss + 64);
+  const uintptr_t p = reinterpret_cast<uintptr_t>(buf.data());
+  uint8_t* sp = buf.data() + (((p + 63) & ~uintptr_t{63}) - p);
+  std::memcpy(sp, scratch.data(), scratch.size());
+  Outputs out = Make(mi);
+  for (uint32_t b = 0; b < info.stage2_block_count; ++b) {
+    (void)arixv_pack_decode_stage2(pack, pack_size, b, &out.view, sp, ss,
+                                   nullptr);
+  }
 }
 
 }  // namespace
@@ -168,12 +220,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   TakeFeatures(false);
   Outputs out;
   arixv_status s1 = ARIXV_STATUS_OK, s2 = ARIXV_STATUS_OK;
-  if (!DecodeBoth(pack.data(), pack.size(), &out, &s1, &s2)) {
+  Bytes scratch;
+  if (!DecodeBoth(pack.data(), pack.size(), &out, &s1, &s2, &scratch)) {
     Fail("encoded pack rejected by inspection", ARIXV_STATUS_OK);
   }
   if (s1 != ARIXV_STATUS_OK) Fail("round-trip decode failed", s1);
   if (out.data != mods) Fail("round trip changed the modules", s1);
   TakeFeatures(true);
+  // Its features are dropped by the next input's TakeFeatures(false).
+  TamperedStage2(pack.data(), pack.size(), std::move(scratch), data, size);
   return 0;
 }
 #elif defined(ARIXV_PACK_FUZZ_DEC)
@@ -181,8 +236,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   TakeFeatures(false);
   Outputs out;
   arixv_status s1 = ARIXV_STATUS_OK, s2 = ARIXV_STATUS_OK;
-  const bool decoded = DecodeBoth(data, size, &out, &s1, &s2);
+  Bytes scratch;
+  const bool decoded = DecodeBoth(data, size, &out, &s1, &s2, &scratch);
   TakeFeatures(decoded && s1 == ARIXV_STATUS_OK);
+  TamperedStage2(data, size, std::move(scratch), data, size);
   return 0;
 }
 #else

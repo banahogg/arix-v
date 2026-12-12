@@ -254,6 +254,86 @@ void EnsureScanned(Member* m, OwnScan* storage);
 // and the encoder's stage-2 planning call it.
 void PublishStage1(Member* m, OwnScan* storage);
 
+// ---- Reference checks of ID positions (§6.2) -------------------------------
+// Independent recomputations of the ID positions and max_id that members
+// derive, cache and publish, compared with what the codec computed. They
+// run where ARIXV_PACK_CHECKS_ON is 1: by default when NDEBUG is not
+// defined (like assert), and always in the libFuzzer library and
+// pack_feature_gate, which set ARIXV_PACK_CHECKS=1. A failure prints the
+// check and aborts. ARIXV_PACK_CHECKS=0 turns them off. Release builds
+// compile the hooks to nothing; the verify functions below are plain
+// functions that tests call directly in every build.
+#if defined(ARIXV_PACK_CHECKS)
+#if ARIXV_PACK_CHECKS
+#define ARIXV_PACK_CHECKS_ON 1
+#else
+#define ARIXV_PACK_CHECKS_ON 0
+#endif
+#elif !defined(NDEBUG)
+#define ARIXV_PACK_CHECKS_ON 1
+#else
+#define ARIXV_PACK_CHECKS_ON 0
+#endif
+
+namespace check {
+
+inline constexpr bool kOn = ARIXV_PACK_CHECKS_ON != 0;
+
+// One span of a delta member's coding history (§6.3), in coding order.
+inline constexpr uint32_t kLiteral = 0xffffffffu;
+struct Span {
+  uint32_t len;
+  uint32_t slot;  // base slot of a copy span, or kLiteral
+  uint32_t src;   // first base body word of a copy span
+};
+
+// A copy base as a check sees it: its ID positions and body size.
+struct Base {
+  const uint32_t* ids;
+  uint32_t nids;
+  uint32_t body_words;
+};
+
+enum class Result {
+  kOk,
+  // The inputs cannot be trusted, so nothing was compared: a base whose ID
+  // positions are not ascending within its body (only from caller scratch
+  // that stage 1 did not write), or one whose positions share memory with
+  // the member's output.
+  kSkipped,
+  kMismatch,
+};
+
+// A delta member's positions and max_id against a recomputation from its
+// coding history and final body words (body word 0 at `body`): each
+// literal span's range scan by the operand walk (no fixed-word-count fast
+// path), each copy span's base positions within the copied range, shifted
+// to the member and kept when the final word (after remap and patches) is
+// below kMaxMapId. Never a full scan of the member. Reads only the body,
+// within `body_words`, and the base positions, within `nids`.
+Result VerifyDerived(const uint8_t* body, uint32_t body_words,
+                     const Span* spans, size_t nspans, const Base* bases,
+                     uint32_t nbases, const uint32_t* ids, uint32_t nids,
+                     uint32_t max_id);
+
+// Any other member's cached positions against the operand-walk scan of its
+// bytes: `indexed` must match the scan's success and, if set, the
+// positions and max_id its result.
+Result VerifyScanned(const uint8_t* bytes, uint64_t size, bool indexed,
+                     const uint32_t* ids, uint32_t nids, uint32_t max_id);
+
+// Prints "ARXP check failed" with `what` and the location, then aborts.
+[[noreturn]] void Fail(const char* what, const char* file, int line);
+
+}  // namespace check
+
+#define ARIXV_PACK_REQUIRE(cond, what)                                    \
+  do {                                                                    \
+    if (!(cond)) {                                                        \
+      ::arixv::pack::bulk::check::Fail(what, __FILE__, __LINE__);         \
+    }                                                                     \
+  } while (0)
+
 }  // namespace bulk
 }  // namespace pack
 }  // namespace v1

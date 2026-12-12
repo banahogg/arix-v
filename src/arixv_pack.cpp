@@ -100,6 +100,15 @@ static_assert(sizeof(BulkDesc) == 24, "8-aligned bulk slice descriptor");
 uint64_t BulkMemberBytes(uint64_t size) {
   return sizeof(BulkDesc) + Pad8(size) + Pad8(4 * (size / 4));
 }
+// Stage 2's sanity check of a slice descriptor against the header (else
+// DEPENDENCY_INCOMPLETE): the size matches, and an indexed member's ID
+// positions fit its body and its max_id a remap table.
+bool BulkDescUsable(const BulkDesc& d, uint64_t size) {
+  if (d.size != size) return false;
+  return !d.indexed || (size >= 20 && size % 4 == 0 &&
+                        d.nids <= (size - 20) / 4 &&
+                        d.max_id < bulk::kMaxMapId);
+}
 
 struct Record {
   uint64_t magic;
@@ -585,6 +594,23 @@ arixv_status BulkStage1(const uint8_t* in, const Header& h,
       std::memcpy(bytes + Pad8(size), m.ids, size_t{m.nids} * 4);
     }
     std::memcpy(p, &d, sizeof d);
+#if ARIXV_PACK_CHECKS_ON
+    {
+      // Representation (§6.6): stage 2 accepts the entry and reads back
+      // exactly the published positions and max_id. Only what was just
+      // written from this call's own memory is read back.
+      const BulkDesc rd = Load<BulkDesc>(p);
+      ARIXV_PACK_REQUIRE(
+          BulkDescUsable(rd, size) && (rd.indexed != 0) == m.indexed &&
+              (!m.indexed ||
+               (rd.nids == m.nids && rd.max_id == m.max_id &&
+                (m.nids == 0 ||
+                 std::memcmp(bytes + Pad8(size), m.ids,
+                             size_t{m.nids} * 4) == 0))),
+          "a stage-1 slice entry does not read back as the published ID "
+          "positions (format-arxp.md 6.6)");
+    }
+#endif
     p += BulkMemberBytes(size);
   }
   const Record r{kRecordMagic, h.checksum, block_index, 0};
@@ -607,12 +633,7 @@ arixv_status BulkStage2(const uint8_t* in, const Header& h,
     for (uint32_t j = 0; j < blk.count; ++j, ++vi) {
       const uint64_t size = h.mods[h.members[blk.first + j]].size;
       const BulkDesc d = Load<BulkDesc>(p);
-      if (d.size != size) return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
-      if (d.indexed && (size < 20 || size % 4 != 0 ||
-                        d.nids > (size - 20) / 4 ||
-                        d.max_id >= bulk::kMaxMapId)) {
-        return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
-      }
+      if (!BulkDescUsable(d, size)) return ARIXV_STATUS_DEPENDENCY_INCOMPLETE;
       bulk::Member& m = view[vi];
       m.bytes = p + sizeof(BulkDesc);
       m.size = size;
