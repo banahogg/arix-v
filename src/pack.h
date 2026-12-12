@@ -149,8 +149,18 @@ struct EncodeParams {
   bool single_layout = false;
   uint32_t hub_target = UINT32_MAX;
   uint32_t stage2_target = 0;
+  // Version 2 span-planning policy (internal):
+  //   kSpanPlanAuto:   post-remap extend/cut using latency_budget_pct
+  //   kSpanPlanLegacy: pre-Phase-1 greedy spans without post-remap refinement
+  //   kSpanPlanSize:   post-remap extend/cut weighted for bytes only
+  //   kSpanPlanFast:   post-remap extend/cut with fixed low-latency weight
+  //   kSpanPlanFastAccept: kSpanPlanFast plus time-weighted delta-vs-ARX2
+  uint8_t span_plan = 0;
 };
 inline constexpr uint8_t kBulkOff = 0, kBulkAuto = 1, kBulkOnly = 2;
+inline constexpr uint8_t kSpanPlanAuto = 0, kSpanPlanLegacy = 1,
+                         kSpanPlanSize = 2, kSpanPlanFast = 3,
+                         kSpanPlanFastAccept = 4;
 struct EncodeStats {
   uint32_t stage1_blocks = 0, stage2_blocks = 0, stored_blocks = 0;
   uint64_t stage1_bytes = 0, largest_block_bytes = 0, header_bytes = 0;

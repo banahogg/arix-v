@@ -147,6 +147,67 @@ and 0.5% more on four Jetson workers. ANGLE saved 11.5% but took 47.6%
 longer on eight Ryzen workers. Short timings vary even for unchanged
 outputs. The search costs bake time even when the original layout wins.
 
+## Time-weighted post-remap span planning
+
+After `BuildRemap` builds each base's ID remap table, `Matcher::Plan` refines
+the greedy copy spans against the exact post-remap differences on target
+instruction boundaries:
+
+1. **Edge extension:** extend each copy span forward and backward across
+   adjacent literal instructions while the cumulative gain stays within a
+   bounded drawdown.
+2. **Gap bridging:** coalesce touching same-base copy spans and merge
+   equal-word-count literal gaps between two same-base copy spans when patching
+   the gap is cheaper than cutting and restarting the copy span.
+3. **Cut DP:** run a two-state dynamic program over each patched copy span to
+   cut dense-patch instructions into the shared ARX2 residual when residual
+   coding beats patching, pruning any base slots whose spans are all cut.
+
+Every decision uses deterministic integer arithmetic in milli-bytes plus a
+time-weight term derived from `latency_budget_pct` (`time_w = 0` for budgets
+`>= 200`, scaling linearly to `4` at the default `150` and `8` at `100`).
+Each avoided residual word saves `max(550, bpw * 135 / 100)` milli-bytes plus
+`60 * time_w` work units (matching the 16:1 block work model), while each
+patch pays an estimated range-coded byte cost (`PatchBytesMb`) plus
+`PatchWork * time_w` (`25` units for a repeated delta, `60` for small deltas,
+rising with bit width for larger deltas). No format, decoder or public API
+changes are required.
+
+### Comparing legacy and refined span planning
+
+```bash
+for list in corpus/packs/*.list; do
+  for mode in legacy auto; do
+    taskset -c 0-15 build/release-lto/arixv_pack_api_bench \
+      --bulk-only --initial-layout --span-plan "$mode" \
+      --parallelism 1,8,16 --workers 1,4,8,16 --runs 9 \
+      --id "$(basename "$list" .list)" -- @"$list" || exit 1
+  done
+done > build/span-plan-pairs.jsonl
+```
+
+Across the ten corpus packs (Ryzen 9 5950X, Release + LTO, median of three
+alternating nine-run passes), isolating span planning (`--initial-layout`)
+against the legacy greedy planner (`--span-plan legacy`, byte-identical to
+parent commit `3038fd2`) gave:
+
+| Mode | P | Smaller | Total bytes | Sum encode | Median w1 | Median w4 | Median w8 | Median w16 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Isolated (`--initial-layout`) | 1 | 9/10 | −2.04% | +1.5% | −2.4% | −2.4% | −2.5% | −2.3% |
+| Isolated (`--initial-layout`) | 8 | 9/10 | −1.73% | +1.2% | −3.2% | −1.6% | −2.7% | −2.9% |
+| Isolated (`--initial-layout`) | 16 | 10/10 | −1.25% | +0.8% | −1.8% | −1.6% | −1.5% | −2.2% |
+| Production (`--profile-blocks`) | 1 | 9/10 | −2.04% | +1.4% | −1.2% | −2.4% | −2.5% | −2.7% |
+| Production (`--profile-blocks`) | 8 | 9/10 | −2.51% | +2.5% | −1.6% | −1.3% | +3.6% | +1.0% |
+| Production (`--profile-blocks`) | 16 | 10/10 | −1.77% | +1.7% | −4.1% | −1.9% | +0.9% | +0.7% |
+
+On Wicked at `P = 16` production, full pack size fell from 551,238 to 536,305
+bytes (−2.71%) with 16-worker decode improving from 16.48 to 15.28 ms (−7.3%).
+At `P = 8` production, Wicked's smaller chained candidate entered the 150%
+latency allowance (`4/8 -> 1/8`), reducing size from 578,907 to 556,667 bytes
+(−3.84%) with 1-worker decode −10.5% and 8/16-worker decode +7.5%/+10.2%.
+The only size increase across all 30 isolated pack×P cases was `quake3e`
+(+6 B at `P = 1`, +24 B at `P = 8`; −50 B at `P = 16`).
+
 ## Measurements before the bounded planner
 
 Conditions:

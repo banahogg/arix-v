@@ -261,7 +261,8 @@ Bytes MustEncode(const std::vector<const Bytes*>& ms,
   CHECK(again == out);
   if ((p.codec_flags & pk::kCodecWarm) && !p.reverse_coding_order &&
       p.stage1_chains == 0 && !p.balance_stage2_work &&
-      p.hub_target == UINT32_MAX && p.stage2_target == 0 && !p.single_layout) {
+      p.hub_target == UINT32_MAX && p.stage2_target == 0 && !p.single_layout &&
+      p.span_plan == pk::kSpanPlanAuto) {
     std::vector<const void*> ptrs;
     std::vector<size_t> sizes;
     for (const Bytes* m : ms) {
@@ -1924,6 +1925,175 @@ void TestTamperedScratch() {
   CHECK(reached > runs / 2 && wrong > 0);
 }
 
+// Focused regression tests for ARXP v2 post-remap span planning:
+//  1. Extending/bridging copy spans across consecutive literal-diff
+//     instructions instead of cutting them into the ARX2 residual.
+//  2. Cutting high-patch copy spans into the residual when dense patches
+//     cost more than residual coding.
+//  3. Shifting the copy/patch vs residual balance with latency_budget_pct.
+//  4. Pruning base slots whose copy spans are all cut, and verifying
+//     determinism and round trips across all internal span-plan modes.
+void TestSpanPlanning(const std::vector<Bytes>& fx) {
+  auto make_shader = [](const std::vector<uint32_t>& extra, uint32_t bound) {
+    std::vector<uint32_t> b;
+    b.insert(b.end(), {Op(17, 2), 1});
+    b.push_back(Op(11, 6));
+    b.push_back(1);
+    AppendString("GLSL.std.450", b);
+    b.insert(b.end(), {Op(14, 3), 0, 1});
+    b.push_back(Op(15, 5));
+    b.push_back(4);
+    b.push_back(5);
+    AppendString("main", b);
+    b.insert(b.end(), {Op(16, 3), 5, 7});
+    b.insert(b.end(), {Op(19, 2), 2});
+    b.insert(b.end(), {Op(33, 3), 3, 2});
+    b.insert(b.end(), {Op(22, 3), 6, 32});
+    b.insert(b.end(), {Op(23, 4), 7, 6, 4});
+    b.insert(b.end(), {Op(32, 4), 8, 3, 7});
+    b.insert(b.end(), {Op(32, 4), 9, 1, 7});
+    b.insert(b.end(), {Op(59, 4), 8, 10, 3});
+    b.insert(b.end(), {Op(59, 4), 9, 11, 1});
+    b.insert(b.end(), {Op(54, 5), 2, 5, 0, 3});
+    b.insert(b.end(), {Op(248, 2), 14});
+    b.insert(b.end(), {Op(61, 4), 7, 15, 11});
+    for (uint32_t i = 0; i < 12; ++i) {
+      b.insert(b.end(), {Op(129, 5), 7, 20 + i, 15, 15});  // OpFAdd prefix
+    }
+    b.insert(b.end(), extra.begin(), extra.end());
+    for (uint32_t i = 0; i < 12; ++i) {
+      b.insert(b.end(), {Op(133, 5), 7, 40 + i, 15, 20 + i});  // OpFMul suffix
+    }
+    b.insert(b.end(), {Op(62, 3), 10, 40});
+    b.insert(b.end(), {Op(253, 1), Op(56, 1)});
+    return Module(b, 0x00010300u, (8u << 16) | 11u, bound);
+  };
+
+  // 1. Extending/bridging across consecutive 1-literal-diff instructions.
+  {
+    std::vector<uint32_t> eb, ev;
+    for (uint32_t i = 0; i < 8; ++i) {
+      // OpVectorShuffle (9 words): 2 ID operands + 4 literal component indices.
+      eb.insert(eb.end(), {Op(79, 9), 7, 60 + i, 15, 20 + i, 0, 1, 2, 3});
+      ev.insert(ev.end(), {Op(79, 9), 7, 60 + i, 15, 20 + i, 0, 1, 2, 2});
+    }
+    const Bytes base = make_shader(eb, 100);
+    const Bytes var = make_shader(ev, 100);
+    std::vector<const Bytes*> ms = {&base, &var};
+    pk::EncodeParams pl = Bulk(1);
+    pl.span_plan = pk::kSpanPlanLegacy;
+    pk::EncodeStats stl, sta;
+    const Bytes pack_l = MustEncode(ms, pl, &stl);
+    const Bytes pack_a = MustEncode(ms, Bulk(1), &sta);
+    MustRoundTrip(ms, pack_l);
+    MustRoundTrip(ms, pack_a);
+    CheckBlockProfile(ms, Bulk(1), pack_a);
+    CHECK(sta.bulk_delta == 1 && stl.bulk_delta == 1);
+    CHECK(sta.bulk_residual_words < stl.bulk_residual_words);
+    CHECK(sta.bulk_copied_words > stl.bulk_copied_words);
+    CHECK(sta.bulk_patches > stl.bulk_patches);
+  }
+
+  // 2. Cutting dense-patch copy regions into the residual.
+  {
+    std::vector<uint32_t> eb, ev;
+    for (uint32_t i = 0; i < 16; ++i) {
+      // Same opcode & masks (SameStrict matches), but each base ID maps to
+      // many conflicting large target IDs so remap cannot cover them.
+      eb.insert(eb.end(), {Op(129, 5), 7, 60, 15, 20});
+      ev.insert(ev.end(), {Op(129, 5), 7, 500 + 97 * i, 4000 + 131 * i,
+                           9000 + 173 * i});
+    }
+    const Bytes base = make_shader(eb, 16000);
+    const Bytes var = make_shader(ev, 16000);
+    std::vector<const Bytes*> ms = {&base, &var};
+    pk::EncodeParams pl = Bulk(1);
+    pl.span_plan = pk::kSpanPlanLegacy;
+    pk::EncodeParams ps = Bulk(1);
+    ps.span_plan = pk::kSpanPlanSize;
+    pk::EncodeStats stl, sts;
+    const Bytes pack_l = MustEncode(ms, pl, &stl);
+    const Bytes pack_s = MustEncode(ms, ps, &sts);
+    MustRoundTrip(ms, pack_l);
+    MustRoundTrip(ms, pack_s);
+    CHECK(sts.bulk_delta == 1 && stl.bulk_delta == 1);
+    CHECK(sts.bulk_patches < stl.bulk_patches);
+    CHECK(sts.bulk_residual_words > stl.bulk_residual_words);
+  }
+
+  // 3. latency_budget_pct shifts the copy+patch vs residual balance.
+  {
+    std::vector<uint32_t> eb, ev;
+    for (uint32_t i = 0; i < 16; ++i) {
+      // Two distinct ~7-9 bit ID patches per 5-word instruction:
+      // byte-only (budget >= 200) cuts to residual; low-latency (budget 100)
+      // keeps them as copied words with patches.
+      eb.insert(eb.end(), {Op(129, 5), 7, 60, 15, 20});
+      ev.insert(ev.end(), {Op(129, 5), 7, 60, 70 + 7 * i, 90 + 9 * i});
+    }
+    const Bytes base = make_shader(eb, 400);
+    const Bytes var = make_shader(ev, 400);
+    std::vector<const Bytes*> ms = {&base, &var};
+    pk::EncodeStats st100, st200;
+    const Bytes p100 = MustEncode(ms, Bulk(1, 100), &st100);
+    const Bytes p200 = MustEncode(ms, Bulk(1, 200), &st200);
+    MustRoundTrip(ms, p100);
+    MustRoundTrip(ms, p200);
+    CHECK(p100 == MustEncode(ms, Bulk(1, 100)));
+    CHECK(p200 == MustEncode(ms, Bulk(1, 200)));
+    CHECK(st100.bulk_copied_words > st200.bulk_copied_words);
+    CHECK(st100.bulk_residual_words < st200.bulk_residual_words);
+    CHECK(st100.bulk_patches > st200.bulk_patches);
+  }
+
+  // 4. Base-slot pruning: a two-base target where one base's only span has
+  // dense unremappable patches, so Cut DP drops that base's spans cleanly.
+  {
+    std::vector<uint32_t> e0, e1, et;
+    for (uint32_t i = 0; i < 10; ++i) {
+      e0.insert(e0.end(), {Op(131, 5), 7, 80 + i, 15, 20 + i});  // OpFSub
+      e1.insert(e1.end(), {Op(136, 5), 7, 60, 15, 20});          // OpFDiv
+      et.insert(et.end(), {Op(136, 5), 7, 500 + 97 * i, 4000 + 131 * i,
+                           9000 + 173 * i});
+    }
+    // b0 matches prefix/suffix + e0; b1 only matches e1 (different prefix).
+    const Bytes b0 = make_shader(e0, 16000);
+    std::vector<uint32_t> b1_body;
+    b1_body.insert(b1_body.end(), {Op(17, 2), 1});
+    b1_body.insert(b1_body.end(), {Op(14, 3), 0, 1});
+    b1_body.insert(b1_body.end(), {Op(19, 2), 2, Op(22, 3), 6, 32,
+                                   Op(23, 4), 7, 6, 4});
+    b1_body.insert(b1_body.end(), e1.begin(), e1.end());
+    b1_body.insert(b1_body.end(), {Op(253, 1), Op(56, 1)});
+    const Bytes b1 = Module(b1_body, 0x00010300u, (8u << 16) | 11u, 16000);
+    const Bytes target = make_shader(et, 16000);
+    std::vector<const Bytes*> ms = {&b0, &b1, &target};
+    pk::EncodeParams ps = Bulk(1);
+    ps.span_plan = pk::kSpanPlanSize;
+    const Bytes pack = MustEncode(ms, ps);
+    MustRoundTrip(ms, pack);
+    CheckBlockProfile(ms, ps, pack);
+  }
+
+  // 4. All internal span-plan modes round-trip deterministically across
+  // single-stage, two-stage, and chained layouts (including base pruning).
+  const std::vector<Bytes> mods = ApiModules(fx);
+  std::vector<const Bytes*> ms;
+  for (const Bytes& m : mods) ms.push_back(&m);
+  for (uint8_t mode : {pk::kSpanPlanAuto, pk::kSpanPlanLegacy,
+                       pk::kSpanPlanSize, pk::kSpanPlanFast,
+                       pk::kSpanPlanFastAccept}) {
+    for (uint32_t par : {1u, 8u}) {
+      pk::EncodeParams p = Bulk(par, 150);
+      p.span_plan = mode;
+      const Bytes enc = MustEncode(ms, p);
+      CHECK(enc == MustEncode(ms, p));
+      MustRoundTrip(ms, enc);
+      CheckBlockProfile(ms, p, enc);
+    }
+  }
+}
+
 void TestBulk(const std::vector<Bytes>& fx) {
   TestScanEquivalence(fx);
   const std::vector<Bytes> mods = ApiModules(fx);
@@ -2091,6 +2261,7 @@ void TestBulk(const std::vector<Bytes>& fx) {
   TestBulkMalformed(fx);
   TestStage1Chains();
   TestWorkPartition();
+  TestSpanPlanning(fx);
   TestDupOfDeltaBase(fx);
   TestReferenceChecks(fx);
   TestTamperedScratch();

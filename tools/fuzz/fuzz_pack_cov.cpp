@@ -205,6 +205,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   // knob.
   p.bulk = static_cast<uint8_t>(size % 3);
   p.stage1_chains = static_cast<uint32_t>((size / 3) % 3);
+  p.span_plan = static_cast<uint8_t>((size / 9) % 5);
   Bytes pack, again;
   arixv_status st = pk::Encode(views.data(), views.size(), p, &pack, nullptr);
   if (st != ARIXV_STATUS_OK) Fail("encode failed", st);

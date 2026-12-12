@@ -266,6 +266,9 @@ int main(int argc, char** argv) {
   uint32_t flags = 0;
   bool profile = false;
   bool initial = false, two_pass = false, sweep = false;
+  bool span_plan_set = false;
+  uint8_t span_plan = pk::kSpanPlanAuto;
+  std::string span_plan_name = "default";
 
   std::string id;
   int i = 1;
@@ -313,6 +316,17 @@ int main(int argc, char** argv) {
     else if (s == "--runs") runs = std::atoi(argv[++i]);
     else if (s == "--id") id = argv[++i];
     else if (s == "--budget") budget = static_cast<uint32_t>(std::atoi(argv[++i]));
+    else if (s == "--span-plan") {
+      span_plan_name = argv[++i];
+      span_plan_set = true;
+      profile = true;
+      if (span_plan_name == "auto") span_plan = pk::kSpanPlanAuto;
+      else if (span_plan_name == "legacy") span_plan = pk::kSpanPlanLegacy;
+      else if (span_plan_name == "size") span_plan = pk::kSpanPlanSize;
+      else if (span_plan_name == "fast") span_plan = pk::kSpanPlanFast;
+      else if (span_plan_name == "fast-accept") span_plan = pk::kSpanPlanFastAccept;
+      else return 2;
+    }
     else return 2;
   }
   if (runs < 1 || initial + sweep + two_pass > 1) return 2;
@@ -408,7 +422,8 @@ int main(int argc, char** argv) {
   }
   for (const auto& layout : layouts) {
     const uint64_t par = layout.par;
-    const bool experimental = initial || sweep || layout.balance;
+    const bool single_layout = initial || sweep || layout.balance;
+    const bool experimental = single_layout || span_plan_set;
     const arixv_pack_encode_options opt = {
         sizeof(arixv_pack_encode_options), flags, static_cast<uint32_t>(par),
         budget, 0};
@@ -436,11 +451,12 @@ int main(int argc, char** argv) {
       pk::EncodeParams params;
       params.parallelism = opt.parallelism;
       params.latency_budget_pct = budget;
-      params.single_layout = experimental;
+      params.single_layout = single_layout;
       params.balance_stage2_work = layout.balance;
       params.hub_target = layout.hubs;
       params.stage1_chains = layout.chains;
       params.stage2_target = layout.target;
+      if (span_plan_set) params.span_plan = span_plan;
       std::vector<uint8_t> replay;
       const double start = NowMs();
       if (pk::bulk::Encode(views.data(), count, params, &replay, &totals,
@@ -651,9 +667,9 @@ int main(int argc, char** argv) {
       } else {
         std::printf("]");
       }
-      std::printf(",\"pack_fnv64\":\"%016llx\",\"single_layout\":%s",
+      std::printf(",\"pack_fnv64\":\"%016llx\",\"single_layout\":%s,\"span_plan\":\"%s\"",
                   static_cast<unsigned long long>(pk::Fnv1a(pack.data(), pack.size())),
-                  experimental ? "true" : "false");
+                  single_layout ? "true" : "false", span_plan_name.c_str());
       std::printf(",\"two_pass\":%s,\"header_bytes\":%llu,\"blocks\":[",
                   layout.balance ? "true" : "false",
                   static_cast<unsigned long long>(totals.header_bytes));

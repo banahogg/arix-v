@@ -641,6 +641,66 @@ class Index {
   size_t used_ = 0;
 };
 
+// Integer cost model for post-remap span planning (extending copy spans with
+// patches vs cutting them into the ARX2 residual). Costs are in milli-bytes;
+// work units match the block scheduler (60 = 15 * 4 extra units per residual
+// word relative to a copied word).
+struct SpanCost {
+  bool refine = false;
+  int64_t time_w = 0;        // milli-bytes per work unit (0 = pure size)
+  bool delta_time = false;   // apply time_w to the delta-vs-ARX2 decision
+};
+
+constexpr int64_t kResWordWork = 60;  // 15 * 4 bytes (block work model)
+
+SpanCost MakeSpanCost(uint8_t mode, uint64_t budget) {
+  switch (mode) {
+    case kSpanPlanLegacy:
+      return {false, 0, false};
+    case kSpanPlanSize:
+      return {true, 0, false};
+    case kSpanPlanFast:
+      return {true, 8, false};
+    case kSpanPlanFastAccept:
+      return {true, 4, true};
+    case kSpanPlanAuto:
+    default: {
+      // Higher latency_budget_pct shifts weight toward size; lower shifts
+      // toward decode speed. At default 150%, time_w = 4; at >=200%, 0;
+      // at 100%, 8.
+      const int64_t tw =
+          budget >= 200 ? 0
+                        : static_cast<int64_t>((200 - std::max<uint64_t>(100, budget)) * 8 / 100);
+      return {true, tw, false};
+    }
+  }
+}
+
+// Estimated range-coded bytes (milli-bytes) of one patch record.
+int64_t PatchBytesMb(uint32_t skip, uint32_t delta, bool same_delta) {
+  const uint32_t sbw = BitWidth(skip + 1u);
+  const int64_t skip_bits = skip == 0 ? 2 : static_cast<int64_t>(sbw) + 2;
+  if (same_delta) return (skip_bits + 1) * 125;
+  const uint32_t z = ZigZag(static_cast<int32_t>(delta));
+  const uint32_t bw = BitWidth(z);
+  const int64_t val_bits = bw >= 32 ? 33 : static_cast<int64_t>(bw) + 4;
+  return (skip_bits + 1 + val_bits) * 125;
+}
+
+// Estimated decode work units of one patch record (relative to kResWordWork).
+int64_t PatchWork(uint32_t delta, bool same_delta) {
+  if (same_delta) return 25;
+  const uint32_t z = ZigZag(static_cast<int32_t>(delta));
+  const uint32_t bw = BitWidth(z);
+  return 60 + (bw > 8 ? 4 * static_cast<int64_t>(bw - 8) : 0);
+}
+
+int64_t PatchCost(uint32_t skip, uint32_t delta, bool same_delta,
+                  const SpanCost& sc) {
+  return PatchBytesMb(skip, delta, same_delta) +
+         sc.time_w * PatchWork(delta, same_delta);
+}
+
 // A copy base as the decoder sees it: the module and its ID positions
 // (ScanIds for standalone members, inherited for delta members, §6.2).
 struct BaseView {
@@ -666,7 +726,8 @@ class Matcher {
     }
   }
   // `bpw` is the target's standalone ARX2 cost in milli-bytes per body word.
-  void Plan(const Mod& t, uint32_t hint, int64_t bpw, DeltaPlan* out) const;
+  void Plan(const Mod& t, uint32_t hint, int64_t bpw, const SpanCost& sc,
+            DeltaPlan* out) const;
 
  private:
   std::vector<const Mod*> bases_;
@@ -679,7 +740,7 @@ struct Cand {
 };
 
 void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
-                   DeltaPlan* out) const {
+                   const SpanCost& sc, DeltaPlan* out) const {
   *out = DeltaPlan{};
   if (!t.structural || t.frames.empty() || bases_.empty()) return;
   const uint32_t nf = static_cast<uint32_t>(t.frames.size());
@@ -854,40 +915,401 @@ void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
   }
   // Spans: literal gaps go to the residual; copies are simulated exactly as
   // the decoder runs them and every differing word becomes a patch.
-  uint32_t at = 0;
   const uint32_t body = t.BodyWords();
   std::vector<uint32_t> sim;
-  for (const Cand& c : copies) {
-    const uint32_t tw = t.frames[c.t_inst].begin;
-    const uint32_t len = static_cast<uint32_t>(words_of(c));
-    if (tw > at) {
-      Span lit;
-      lit.len = tw - at;
-      out->spans.push_back(std::move(lit));
-      out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + tw);
-    }
-    const uint32_t s = slot_of[c.base];
-    const Mod& b = *bases_[c.base];
-    const uint32_t bw = b.frames[c.b_inst].begin;
+  auto sim_range = [&](uint32_t base_local, uint32_t slot, uint32_t bw,
+                       uint32_t len) {
+    const Mod& b = *bases_[base_local];
     sim.assign(b.Body() + bw, b.Body() + bw + len);
-    if (out->bases[s].remap) {
-      const std::vector<uint32_t>& ids = *views_[c.base].ids;
+    if (out->bases[slot].remap) {
+      const std::vector<uint32_t>& ids = *views_[base_local].ids;
       auto it = std::lower_bound(ids.begin(), ids.end(), bw);
       auto end = std::lower_bound(it, ids.end(), bw + len);
-      for (; it != end; ++it) sim[*it - bw] = maps[s][b.Body()[*it]];
+      for (; it != end; ++it) sim[*it - bw] = maps[slot][b.Body()[*it]];
     }
+  };
+  if (!sc.refine) {
+    uint32_t at = 0;
+    for (const Cand& c : copies) {
+      const uint32_t tw = t.frames[c.t_inst].begin;
+      const uint32_t len = static_cast<uint32_t>(words_of(c));
+      if (tw > at) {
+        Span lit;
+        lit.len = tw - at;
+        out->spans.push_back(std::move(lit));
+        out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + tw);
+      }
+      const uint32_t s = slot_of[c.base];
+      const Mod& b = *bases_[c.base];
+      const uint32_t bw = b.frames[c.b_inst].begin;
+      sim_range(c.base, s, bw, len);
+      Span sp;
+      sp.copy = true;
+      sp.slot = s;
+      sp.src = bw;
+      sp.len = len;
+      const uint32_t* tgt = t.Body() + tw;
+      for (uint32_t i = 0; i < len; ++i) {
+        if (sim[i] != tgt[i]) sp.patches.push_back({i, tgt[i], sim[i]});
+      }
+      out->copied += len;
+      out->spans.push_back(std::move(sp));
+      at = tw + len;
+    }
+    if (at < body) {
+      Span lit;
+      lit.len = body - at;
+      out->spans.push_back(std::move(lit));
+      out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + body);
+    }
+    out->use = true;
+    return;
+  }
+
+  // Post-remap span refinement: using the exact remap tables, compare
+  // extending copy spans with patches (edge extension and same-base gap
+  // bridging) against cutting high-patch instructions into the residual.
+  const int64_t res_word_bytes = std::max<int64_t>(550, bpw * 135 / 100);
+  const int64_t res_word_cost = res_word_bytes + sc.time_w * kResWordWork;
+  const int64_t split_cost = 3200 + sc.time_w * 120;
+  const int64_t cut_open = split_cost / 2;
+  const int64_t edge_draw = 8000 + sc.time_w * 480;
+
+  auto mapped_word = [&](const Mod& b, uint32_t slot,
+                         const std::vector<uint32_t>& ids, size_t& id_idx,
+                         uint32_t pos) -> uint32_t {
+    uint32_t w = b.Body()[pos];
+    if (out->bases[slot].remap) {
+      while (id_idx < ids.size() && ids[id_idx] < pos) ++id_idx;
+      if (id_idx < ids.size() && ids[id_idx] == pos) w = maps[slot][w];
+    }
+    return w;
+  };
+  auto mapped_word_rev = [&](const Mod& b, uint32_t slot,
+                             const std::vector<uint32_t>& ids, size_t& id_idx,
+                             uint32_t pos) -> uint32_t {
+    uint32_t w = b.Body()[pos];
+    if (out->bases[slot].remap) {
+      while (id_idx > 0 && ids[id_idx - 1] > pos) --id_idx;
+      if (id_idx > 0 && ids[id_idx - 1] == pos) w = maps[slot][w];
+    }
+    return w;
+  };
+
+  struct WSpan {
+    uint32_t tw, bw, len, base, slot, t_inst, t_len;
+  };
+  std::vector<WSpan> wspans;
+  wspans.reserve(copies.size());
+  for (const Cand& c : copies) {
+    const uint32_t s = slot_of[c.base];
+    const Mod& b = *bases_[c.base];
+    wspans.push_back({t.frames[c.t_inst].begin, b.frames[c.b_inst].begin,
+                      static_cast<uint32_t>(words_of(c)), c.base, s, c.t_inst,
+                      c.t_len});
+  }
+
+  // 1. Extend copy spans forward and backward across adjacent literal
+  // instructions on target instruction boundaries.
+  for (size_t idx = 0; idx < wspans.size(); ++idx) {
+    WSpan& w = wspans[idx];
+    const Mod& b = *bases_[w.base];
+    const uint32_t b_body = b.BodyWords();
+    const std::vector<uint32_t>& ids = *views_[w.base].ids;
+    const uint32_t next_tw =
+        (idx + 1 < wspans.size()) ? wspans[idx + 1].tw : body;
+    if (w.tw + w.len < next_tw && w.bw + w.len < b_body) {
+      const uint32_t t_end = w.t_inst + w.t_len;
+      const uint32_t cur_bw = w.bw + w.len;
+      size_t id_idx = out->bases[w.slot].remap
+                          ? static_cast<size_t>(std::lower_bound(
+                                                    ids.begin(), ids.end(),
+                                                    cur_bw) -
+                                                ids.begin())
+                          : 0;
+      int64_t acc = 0, best_acc = 0;
+      uint32_t best_w = 0, best_i = 0, add_w = 0, add_i = 0;
+      uint32_t last_d = 0, prev_off = 0;
+      bool have_p = false;
+      while (t_end + add_i < t.frames.size()) {
+        const Frame& fr = t.frames[t_end + add_i];
+        if (fr.nwords > next_tw - fr.begin) break;
+        if (fr.nwords > b_body - (cur_bw + add_w)) break;
+        int64_t pcost = 0;
+        for (uint32_t i = 0; i < fr.nwords; ++i) {
+          const uint32_t mw =
+              mapped_word(b, w.slot, ids, id_idx, cur_bw + add_w + i);
+          const uint32_t tv = t.Body()[fr.begin + i];
+          if (mw != tv) {
+            const uint32_t off = add_w + i;
+            const uint32_t d = tv - mw;
+            const uint32_t skip = have_p ? off - prev_off - 1 : off;
+            const bool same = have_p && d == last_d;
+            pcost += PatchCost(skip, d, same, sc);
+            last_d = d;
+            prev_off = off;
+            have_p = true;
+          }
+        }
+        acc += int64_t{fr.nwords} * res_word_cost - pcost;
+        add_w += fr.nwords;
+        ++add_i;
+        if (acc > best_acc) {
+          best_acc = acc;
+          best_w = add_w;
+          best_i = add_i;
+        }
+        if (acc < best_acc - edge_draw) break;
+      }
+      if (best_w > 0) {
+        w.len += best_w;
+        w.t_len += best_i;
+      }
+    }
+    const uint32_t prev_tw =
+        idx > 0 ? wspans[idx - 1].tw + wspans[idx - 1].len : 0;
+    if (w.tw > prev_tw && w.bw > 0) {
+      size_t id_idx = out->bases[w.slot].remap
+                          ? static_cast<size_t>(std::lower_bound(
+                                                    ids.begin(), ids.end(),
+                                                    w.bw) -
+                                                ids.begin())
+                          : 0;
+      int64_t acc = 0, best_acc = 0;
+      uint32_t best_w = 0, best_i = 0, add_w = 0, add_i = 0;
+      uint32_t last_d = 0;
+      bool have_p = false;
+      while (w.t_inst > add_i) {
+        const Frame& fr = t.frames[w.t_inst - add_i - 1];
+        if (fr.begin < prev_tw) break;
+        if (fr.nwords > w.bw - add_w) break;
+        int64_t pcost = 0;
+        const uint32_t base_start = w.bw - add_w - fr.nwords;
+        for (uint32_t i = fr.nwords; i-- > 0;) {
+          const uint32_t mw =
+              mapped_word_rev(b, w.slot, ids, id_idx, base_start + i);
+          const uint32_t tv = t.Body()[fr.begin + i];
+          if (mw != tv) {
+            const uint32_t d = tv - mw;
+            const bool same = have_p && d == last_d;
+            pcost += PatchCost(1, d, same, sc);
+            last_d = d;
+            have_p = true;
+          }
+        }
+        acc += int64_t{fr.nwords} * res_word_cost - pcost;
+        add_w += fr.nwords;
+        ++add_i;
+        if (acc > best_acc) {
+          best_acc = acc;
+          best_w = add_w;
+          best_i = add_i;
+        }
+        if (acc < best_acc - edge_draw) break;
+      }
+      if (best_w > 0) {
+        w.tw -= best_w;
+        w.bw -= best_w;
+        w.len += best_w;
+        w.t_inst -= best_i;
+        w.t_len += best_i;
+      }
+    }
+  }
+
+  // 2. Coalesce touching same-base spans and bridge equal-word literal gaps
+  // when patching the gap beats cutting and restarting the copy span.
+  if (wspans.size() >= 2) {
+    std::vector<WSpan> merged;
+    merged.reserve(wspans.size());
+    for (const WSpan& w : wspans) {
+      if (!merged.empty() && merged.back().base == w.base) {
+        WSpan& prev = merged.back();
+        const uint32_t tw_end = prev.tw + prev.len;
+        const uint32_t bw_end = prev.bw + prev.len;
+        if (w.tw == tw_end && w.bw == bw_end) {
+          prev.len += w.len;
+          prev.t_len += w.t_len;
+          continue;
+        }
+        if (w.tw > tw_end && w.bw > bw_end &&
+            (w.tw - tw_end) == (w.bw - bw_end)) {
+          const uint32_t gap = w.tw - tw_end;
+          sim_range(w.base, w.slot, bw_end, gap);
+          int64_t patch_cost = 0;
+          uint32_t last_d = 0, prev_off = 0;
+          bool have_p = false;
+          for (uint32_t i = 0; i < gap; ++i) {
+            if (sim[i] != t.Body()[tw_end + i]) {
+              const uint32_t d = t.Body()[tw_end + i] - sim[i];
+              const uint32_t skip = have_p ? i - prev_off - 1 : i;
+              const bool same = have_p && d == last_d;
+              patch_cost += PatchCost(skip, d, same, sc);
+              last_d = d;
+              prev_off = i;
+              have_p = true;
+            }
+          }
+          if (patch_cost < split_cost + int64_t{gap} * res_word_cost) {
+            prev.len = (w.tw + w.len) - prev.tw;
+            prev.t_len = (w.t_inst + w.t_len) - prev.t_inst;
+            continue;
+          }
+        }
+      }
+      merged.push_back(w);
+    }
+    wspans.swap(merged);
+  }
+
+  // 3. Instruction-boundary 2-state DP: cut high-patch regions out of copy
+  // spans into literal spans when residual coding beats patching.
+  std::vector<WSpan> final_wspans;
+  final_wspans.reserve(wspans.size());
+  std::vector<int64_t> dp0, dp1;
+  std::vector<uint8_t> tr0, tr1, keep;
+  for (size_t wi = 0; wi < wspans.size(); ++wi) {
+    const WSpan& w = wspans[wi];
+    const uint32_t ninst = w.t_len;
+    if (ninst == 0 || w.t_inst + ninst > t.frames.size() ||
+        t.frames[w.t_inst].begin != w.tw ||
+        t.frames[w.t_inst + ninst - 1].begin +
+                t.frames[w.t_inst + ninst - 1].nwords !=
+            w.tw + w.len) {
+      final_wspans.push_back(w);
+      continue;
+    }
+    sim_range(w.base, w.slot, w.bw, w.len);
+    const uint32_t* tgt = t.Body() + w.tw;
+    uint32_t total_p = 0;
+    for (uint32_t i = 0; i < w.len; ++i) total_p += (sim[i] != tgt[i]);
+    if (total_p == 0) {
+      final_wspans.push_back(w);
+      continue;
+    }
+    const bool lit_before =
+        (wi == 0 ? w.tw > 0 : w.tw > wspans[wi - 1].tw + wspans[wi - 1].len);
+    const bool lit_after =
+        (wi + 1 == wspans.size() ? w.tw + w.len < body
+                                 : wspans[wi + 1].tw > w.tw + w.len);
+    dp0.resize(ninst + 1);
+    dp1.resize(ninst + 1);
+    tr0.resize(ninst);
+    tr1.resize(ninst);
+    dp0[0] = 0;
+    dp1[0] = lit_before ? 0 : cut_open;
+    uint32_t last_d = 0, prev_off = 0;
+    bool have_p = false;
+    for (uint32_t k = 0; k < ninst; ++k) {
+      const Frame& fr = t.frames[w.t_inst + k];
+      const uint32_t rel = fr.begin - w.tw;
+      int64_t c_copy = 0;
+      for (uint32_t i = 0; i < fr.nwords; ++i) {
+        const uint32_t idx = rel + i;
+        if (sim[idx] != tgt[idx]) {
+          const uint32_t d = tgt[idx] - sim[idx];
+          const uint32_t skip = have_p ? idx - prev_off - 1 : idx;
+          const bool same = have_p && d == last_d;
+          c_copy += PatchCost(skip, d, same, sc);
+          last_d = d;
+          prev_off = idx;
+          have_p = true;
+        }
+      }
+      const int64_t c_lit = int64_t{fr.nwords} * res_word_cost;
+      const int64_t f00 = dp0[k] + c_copy;
+      const int64_t f10 = dp1[k] + cut_open + c_copy;
+      if (f00 <= f10) {
+        dp0[k + 1] = f00;
+        tr0[k] = 0;
+      } else {
+        dp0[k + 1] = f10;
+        tr0[k] = 1;
+      }
+      const int64_t f11 = dp1[k] + c_lit;
+      const int64_t f01 = dp0[k] + cut_open + c_lit;
+      if (f11 <= f01) {
+        dp1[k + 1] = f11;
+        tr1[k] = 1;
+      } else {
+        dp1[k + 1] = f01;
+        tr1[k] = 0;
+      }
+    }
+    keep.resize(ninst);
+    const int64_t end1 = dp1[ninst] - (lit_after ? cut_open : 0);
+    int state = (dp0[ninst] <= end1) ? 0 : 1;
+    for (uint32_t k = ninst; k-- > 0;) {
+      keep[k] = (state == 0) ? 1 : 0;
+      state = (state == 0) ? tr0[k] : tr1[k];
+    }
+    for (uint32_t k = 0; k < ninst;) {
+      if (!keep[k]) {
+        ++k;
+        continue;
+      }
+      uint32_t e = k;
+      while (e < ninst && keep[e]) ++e;
+      const uint32_t tw0 = t.frames[w.t_inst + k].begin;
+      const Frame& fl = t.frames[w.t_inst + e - 1];
+      const uint32_t sub_len = (fl.begin + fl.nwords) - tw0;
+      final_wspans.push_back({tw0, w.bw + (tw0 - w.tw), sub_len, w.base, w.slot,
+                              w.t_inst + k, e - k});
+      k = e;
+    }
+  }
+
+  if (final_wspans.empty()) return;
+
+  // Prune any base slot whose copy spans were all cut into the residual.
+  {
+    std::vector<uint8_t> slot_used(out->bases.size(), 0);
+    for (const WSpan& w : final_wspans) slot_used[w.slot] = 1;
+    bool any_unused = false;
+    for (uint8_t u : slot_used) {
+      if (!u) any_unused = true;
+    }
+    if (any_unused) {
+      std::vector<uint32_t> remap_slot(out->bases.size(), kNone);
+      std::vector<BasePlan> kept_bases;
+      std::vector<std::vector<uint32_t>> kept_maps;
+      for (size_t s = 0; s < out->bases.size(); ++s) {
+        if (!slot_used[s]) continue;
+        remap_slot[s] = static_cast<uint32_t>(kept_bases.size());
+        kept_bases.push_back(std::move(out->bases[s]));
+        kept_maps.push_back(std::move(maps[s]));
+      }
+      out->bases.swap(kept_bases);
+      maps.swap(kept_maps);
+      for (WSpan& w : final_wspans) w.slot = remap_slot[w.slot];
+      const Mod& nb0 = *bases_[out->bases[0].local];
+      out->same_hdr = t.words[1] == nb0.words[1] &&
+                      t.words[2] == nb0.words[2] && t.words[4] == nb0.words[4];
+      out->bound_delta = static_cast<int32_t>(t.words[3] - nb0.words[3]);
+    }
+  }
+
+  uint32_t at = 0;
+  for (const WSpan& w : final_wspans) {
+    if (w.tw > at) {
+      Span lit;
+      lit.len = w.tw - at;
+      out->spans.push_back(std::move(lit));
+      out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + w.tw);
+    }
+    sim_range(w.base, w.slot, w.bw, w.len);
     Span sp;
     sp.copy = true;
-    sp.slot = s;
-    sp.src = bw;
-    sp.len = len;
-    const uint32_t* tgt = t.Body() + tw;
-    for (uint32_t i = 0; i < len; ++i) {
+    sp.slot = w.slot;
+    sp.src = w.bw;
+    sp.len = w.len;
+    const uint32_t* tgt = t.Body() + w.tw;
+    for (uint32_t i = 0; i < w.len; ++i) {
       if (sim[i] != tgt[i]) sp.patches.push_back({i, tgt[i], sim[i]});
     }
-    out->copied += len;
+    out->copied += w.len;
     out->spans.push_back(std::move(sp));
-    at = tw + len;
+    at = w.tw + w.len;
   }
   if (at < body) {
     Span lit;
@@ -1004,7 +1426,7 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
                  const std::vector<uint32_t>& shared,
                  const std::vector<Published>& published,
                  const std::vector<uint32_t>& members,
-                 std::vector<std::vector<uint8_t>>& arx2,
+                 std::vector<std::vector<uint8_t>>& arx2, const SpanCost& sc,
                  std::vector<uint8_t>* payload, EncodeStats* st,
                  BlockProfile* profile, std::vector<uint64_t>* work = nullptr) {
   const uint32_t ns = static_cast<uint32_t>(shared.size());
@@ -1059,13 +1481,35 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
     uint32_t hint = kNone;
     if (ord.parent[u] >= 0) hint = local_of[static_cast<size_t>(ord.parent[u])];
     if (hint != kNone && hint >= g) hint = kNone;
-    matcher.Plan(t, hint, bpw, &plans[k]);
+    matcher.Plan(t, hint, bpw, sc, &plans[k]);
     DeltaPlan& dp = plans[k];
     if (dp.use) {
       const int64_t cmd = static_cast<int64_t>(EstimateBytes(dp, g)) * 720;
       const int64_t res =
           static_cast<int64_t>(dp.residual.size()) * bpw * 115 / 100;
-      if (cmd + res >= static_cast<int64_t>(sa) * 1000 + 4000) dp.use = false;
+      int64_t delta_score = cmd + res;
+      int64_t arx2_score = static_cast<int64_t>(sa) * 1000 + 4000;
+      if (sc.delta_time && sc.time_w > 0) {
+        int64_t pwork = 0;
+        for (const Span& sp : dp.spans) {
+          if (!sp.copy) continue;
+          uint32_t last_d = 0;
+          bool have_p = false;
+          for (const Patch& pt : sp.patches) {
+            const uint32_t d = pt.new_word - pt.cur_word;
+            const bool same = have_p && d == last_d;
+            pwork += PatchWork(d, same);
+            last_d = d;
+            have_p = true;
+          }
+        }
+        delta_score +=
+            sc.time_w *
+            (static_cast<int64_t>(dp.residual.size()) * kResWordWork + pwork);
+        arx2_score +=
+            sc.time_w * (static_cast<int64_t>(t.BodyWords()) * kResWordWork);
+      }
+      if (delta_score >= arx2_score) dp.use = false;
     }
     views[g] = {&t, &t.ids, t.max_id};
     if (dp.use) {
@@ -1466,6 +1910,7 @@ arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* o
     uint64_t work = 0;
   };
   std::vector<BlockProfile> coded_profiles;
+  const SpanCost sc = MakeSpanCost(params.span_plan, budget);
   auto code = [&](const std::vector<uint32_t>& shared,
                   const std::vector<Published>& published,
                   std::vector<uint32_t> members, Coded* c) {
@@ -1482,7 +1927,7 @@ arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* o
     c->stored = raw > max_coded;
     if (!c->stored) {
       EncodeStats bs;
-      if (!EncodeBlock(mods, ord, shared, published, c->members, arx2,
+      if (!EncodeBlock(mods, ord, shared, published, c->members, arx2, sc,
                        &c->payload, &bs, record)) {
         return false;
       }
@@ -1541,7 +1986,7 @@ arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* o
       const uint64_t raw = bytes_of(members);
       if (raw > max_coded) continue;
       std::vector<uint8_t> payload;
-      if (!EncodeBlock(mods, ord, s1_modules, published, members, arx2,
+      if (!EncodeBlock(mods, ord, s1_modules, published, members, arx2, sc,
                        &payload, nullptr, nullptr, &work)) {
         return ARIXV_STATUS_INVALID_ARGUMENT;
       }
