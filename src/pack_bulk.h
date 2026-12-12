@@ -200,6 +200,7 @@ struct Member {
   uint64_t size = 0;
   bool scanned = false;
   bool indexed = false;  // has ID positions: usable as a copy base
+  uint8_t kind = 0;      // features::Kind, for feature coverage
   const uint32_t* ids = nullptr;
   uint32_t nids = 0;
   uint32_t max_id = 0;

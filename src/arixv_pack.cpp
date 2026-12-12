@@ -32,6 +32,7 @@
 #include "container.h"
 #include "pack.h"
 #include "pack_bulk.h"
+#include "pack_features.h"
 #include "platform.h"
 
 namespace arixv {
@@ -93,7 +94,7 @@ struct BulkDesc {
   uint32_t nids;
   uint64_t size;
   uint32_t max_id;
-  uint32_t reserved;
+  uint32_t reserved;  // 0; the member's features::Kind in feature builds
 };
 static_assert(sizeof(BulkDesc) == 24, "8-aligned bulk slice descriptor");
 uint64_t BulkMemberBytes(uint64_t size) {
@@ -531,20 +532,29 @@ arixv_status BulkDecodeOne(const uint8_t* in, const Header& h, uint32_t b,
     sizes[j] = h.mods[mod].size;
   }
   if (!blk.stored) {
-    return bulk::DecodeBlock(in + blk.payload_off,
-                             static_cast<size_t>(blk.payload_len), sizes.data(),
-                             outs.data(), blk.count, shared, ns, own, scans);
+    const arixv_status st = bulk::DecodeBlock(
+        in + blk.payload_off, static_cast<size_t>(blk.payload_len),
+        sizes.data(), outs.data(), blk.count, shared, ns, own, scans);
+    if (st != ARIXV_STATUS_OK) return st;
+  } else {
+    own->assign(blk.count, bulk::Member{});
+    scans->assign(blk.count, bulk::OwnScan{});
+    const uint8_t* p = in + blk.payload_off;
+    for (uint32_t j = 0; j < blk.count; ++j) {
+      const size_t n = static_cast<size_t>(sizes[j]);
+      if (n) std::memcpy(outs[j], p, n);
+      (*own)[j].bytes = outs[j];
+      (*own)[j].size = n;
+      (*own)[j].kind = n ? features::kStored : features::kEmpty;
+      p += n;
+    }
   }
-  own->assign(blk.count, bulk::Member{});
-  scans->assign(blk.count, bulk::OwnScan{});
-  const uint8_t* p = in + blk.payload_off;
-  for (uint32_t j = 0; j < blk.count; ++j) {
-    const size_t n = static_cast<size_t>(sizes[j]);
-    if (n) std::memcpy(outs[j], p, n);
-    (*own)[j].bytes = outs[j];
-    (*own)[j].size = n;
-    p += n;
+#if ARIXV_PACK_FEATURES_ON
+  for (const bulk::Member& m : *own) {
+    features::Hit((b < h.s1 ? features::kMemberStage1
+                            : features::kMemberStage2) + m.kind);
   }
+#endif
   return ARIXV_STATUS_OK;
 }
 
@@ -568,7 +578,7 @@ arixv_status BulkStage1(const uint8_t* in, const Header& h,
     bulk::PublishStage1(&m, &scans[j]);
     const uint64_t size = m.size;
     const BulkDesc d{m.indexed ? 1u : 0u, m.indexed ? m.nids : 0u, size,
-                     m.max_id, 0};
+                     m.max_id, ARIXV_PACK_FEATURES_ON ? m.kind : 0u};
     uint8_t* bytes = p + sizeof(BulkDesc);
     if (size) std::memcpy(bytes, m.bytes, static_cast<size_t>(size));
     if (m.indexed && m.nids) {
@@ -607,6 +617,9 @@ arixv_status BulkStage2(const uint8_t* in, const Header& h,
       m.bytes = p + sizeof(BulkDesc);
       m.size = size;
       m.scanned = true;
+      // Feature builds carry the member kind in the reserved word.
+      m.kind = static_cast<uint8_t>(
+          d.reserved < features::kNumKinds ? d.reserved : 0);
       m.indexed = d.indexed != 0;
       if (m.indexed) {
         m.ids = reinterpret_cast<const uint32_t*>(m.bytes + Pad8(size));

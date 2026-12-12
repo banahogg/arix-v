@@ -13,6 +13,11 @@
 //   same packs and produce the same bytes. The fuzz library skips the header
 //   checksum (ARIXV_FUZZ_NO_PACK_CHECKSUM) so mutations reach the structural
 //   validation and the block decoder behind it.
+//
+// With ARIXV_PACK_FEATURES (the CMake fuzz library sets it), the v2 format
+// features of each decode that succeeded (RT: reproduced the modules) are
+// also libFuzzer extra counters, so inputs that reach a new combination of
+// layout choices are kept (docs/development/pack-feature-coverage.md).
 
 #include <cstdint>
 #include <cstdio>
@@ -22,11 +27,24 @@
 
 #include "arixv/arixv.h"
 #include "pack.h"
+#include "pack_features.h"
 
 namespace {
 
 using Bytes = std::vector<uint8_t>;
 namespace pk = arixv::pack;
+
+#if ARIXV_PACK_FEATURES_ON
+namespace ft = arixv::pack::features;
+__attribute__((used, section("__libfuzzer_extra_counters")))
+uint8_t g_feature_counters[ft::kCount];
+// Features since the last call: kept as counters, or dropped.
+void TakeFeatures(bool keep) {
+  ft::Take(keep ? g_feature_counters : nullptr);
+}
+#else
+void TakeFeatures(bool) {}
+#endif
 
 constexpr uint64_t kMaxOutput = uint64_t{1} << 24;
 
@@ -131,8 +149,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if ((sel & 0x24) == 0x24) p.codec_flags &= ~pk::kCodecWarm;
   p.reverse_coding_order = (sel & 0x21) == 0x21;
   // Version policy from the input length (every selector bit is taken):
-  // v1, auto (smaller of v1 and v2) or always v2.
+  // v1, auto (smaller of v1 and v2) or always v2; then the stage-1 chain
+  // knob.
   p.bulk = static_cast<uint8_t>(size % 3);
+  p.stage1_chains = static_cast<uint32_t>((size / 3) % 3);
   Bytes pack, again;
   arixv_status st = pk::Encode(views.data(), views.size(), p, &pack, nullptr);
   if (st != ARIXV_STATUS_OK) Fail("encode failed", st);
@@ -145,6 +165,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     st = pk::Encode(views.data(), views.size(), p, &again, nullptr);
     if (st != ARIXV_STATUS_OK || again != pack) Fail("encode not deterministic", st);
   }
+  TakeFeatures(false);
   Outputs out;
   arixv_status s1 = ARIXV_STATUS_OK, s2 = ARIXV_STATUS_OK;
   if (!DecodeBoth(pack.data(), pack.size(), &out, &s1, &s2)) {
@@ -152,13 +173,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   }
   if (s1 != ARIXV_STATUS_OK) Fail("round-trip decode failed", s1);
   if (out.data != mods) Fail("round trip changed the modules", s1);
+  TakeFeatures(true);
   return 0;
 }
 #elif defined(ARIXV_PACK_FUZZ_DEC)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  TakeFeatures(false);
   Outputs out;
   arixv_status s1 = ARIXV_STATUS_OK, s2 = ARIXV_STATUS_OK;
-  (void)DecodeBoth(data, size, &out, &s1, &s2);
+  const bool decoded = DecodeBoth(data, size, &out, &s1, &s2);
+  TakeFeatures(decoded && s1 == ARIXV_STATUS_OK);
   return 0;
 }
 #else

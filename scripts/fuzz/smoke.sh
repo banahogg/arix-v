@@ -85,6 +85,23 @@ for ((i = 0; i + 1 < ${#seed_files[@]} && group < 200; i += 3, group++)); do
       "${members[@]}" >/dev/null 2>&1 || true
   done
 done
+# Larger pack-rt groups: 12 small modules give the v2 encoder up to three
+# stage-1 modules, so its stage-1 chain option can make stage-1 delta
+# members (four-module groups allow only one). Zero padding makes the
+# length 5 mod 9, which the harness reads as v2-only with one chain; the
+# selector 0x3f asks for parallelism 7 and a 250% latency budget.
+small_files=()
+if [ "$PACK" = 1 ]; then
+  mapfile -t small_files < <(find "$OUT/rt/seeds" -type f -size -16k | sort)
+fi
+large=0
+for ((i = 0; i + 8 < ${#small_files[@]} && large < 40; i += 12, large++)); do
+  f="$OUT/pack-rt/seeds/large$large"
+  cat "${small_files[@]:i:12}" >"$f"
+  size=$(stat -c %s "$f")
+  head -c $(((4 - size % 9 + 9) % 9)) /dev/zero >>"$f"
+  printf '\077' >>"$f"
+done
 
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:abort_on_error=1}"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"

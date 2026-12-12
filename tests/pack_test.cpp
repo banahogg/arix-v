@@ -8,6 +8,11 @@
 //
 //   pack_test --golden-dir tests/golden [--fuzz-iters N]
 //   pack_test --golden-dir tests/golden --write-pack-goldens
+//
+// Built against a library with ARIXV_PACK_FEATURES=1 (the
+// pack_feature_gate test), the run also records which ARXP v2 format
+// features round-tripped and fails if a required one never did
+// (docs/development/pack-feature-coverage.md).
 
 #include <algorithm>
 #include <atomic>
@@ -27,11 +32,18 @@
 #include "model.h"
 #include "pack.h"
 #include "pack_bulk.h"
+#include "pack_features.h"
 #include "test_util.h"
 
 namespace pk = arixv::pack;
 
 namespace {
+
+#if ARIXV_PACK_FEATURES_ON
+namespace ft = arixv::pack::features;
+// Features of every pack whose decode reproduced its inputs.
+uint8_t g_verified[ft::kCount] = {};
+#endif
 
 using Bytes = std::vector<uint8_t>;
 
@@ -341,8 +353,13 @@ arixv_status Stage2(const Bytes& p, uint32_t i, const arixv_pack_outputs* o,
 
 // Serial convenience path and the explicit two-stage path (stage 2 in
 // reverse order, misaligned dirty scratch reused across passes) must both
-// reproduce every module.
-void MustRoundTrip(const std::vector<const Bytes*>& ms, const Bytes& pack) {
+// reproduce every module. In feature builds, `features` (if set) gets the
+// v2 features this pack's decodes hit.
+void MustRoundTrip(const std::vector<const Bytes*>& ms, const Bytes& pack,
+                   std::vector<uint8_t>* features = nullptr) {
+#if ARIXV_PACK_FEATURES_ON
+  ft::Take(nullptr);  // drop features of earlier, unverified decodes
+#endif
   {
     Bufs b = MakeBufs(pack);
     CHECK(arixv_pack_decode(pack.data(), pack.size(), &b.view, nullptr) ==
@@ -367,6 +384,14 @@ void MustRoundTrip(const std::vector<const Bytes*>& ms, const Bytes& pack) {
     }
     for (size_t i = 0; i < ms.size(); ++i) CHECK(b.data[i] == *ms[i]);
   }
+#if ARIXV_PACK_FEATURES_ON
+  uint8_t hit[ft::kCount];
+  ft::Take(hit);
+  for (uint32_t f = 0; f < ft::kCount; ++f) g_verified[f] |= hit[f];
+  if (features) features->assign(hit, hit + ft::kCount);
+#else
+  (void)features;
+#endif
   // The frozen ARX2 decoder recognizes the family but not packs.
   size_t n = 0;
   CHECK(arixv_decode(pack.data(), pack.size(), nullptr, &n, nullptr) ==
@@ -939,6 +964,7 @@ void Fuzz(const std::vector<Bytes>& fx, int iters) {
     if (Rand() % 4 == 0) p.codec_flags |= pk::kCodecFastDecode;
     p.reverse_coding_order = Rand() % 4 == 0;
     p.bulk = static_cast<uint8_t>(Rand() % 3);  // off, auto, only
+    p.stage1_chains = Rand() % 3;
     Bytes pack = MustEncode(ptrs, p);
     MustRoundTrip(ptrs, pack);
     const int muts = 1 + static_cast<int>(Rand() % 4);
@@ -1341,6 +1367,28 @@ std::vector<Bytes> Stage1ChainInputs() {
   return v;
 }
 
+// ShaderLike(seed, true) with an 8000-byte random OpSourceExtension string:
+// ARX2 cannot shrink it, so a block holding only this module is stored.
+Bytes NoisyShader(uint32_t seed) {
+  const Bytes s = ShaderLike(seed, true);
+  std::string text;
+  uint64_t x = 0x9e3779b97f4a7c15ull ^ seed;
+  for (int i = 0; i < 8000; ++i) {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    const uint8_t c = static_cast<uint8_t>(x >> 32);
+    text.push_back(static_cast<char>(c ? c : 1));  // no NUL
+  }
+  std::vector<uint32_t> str;
+  AppendString(text, str);
+  Bytes out(s.begin(), s.begin() + 20 + 4 * 2);  // after OpCapability
+  AppendWord(Op(4, static_cast<uint16_t>(1 + str.size())), out);
+  for (uint32_t w : str) AppendWord(w, out);
+  out.insert(out.end(), s.begin() + 20 + 4 * 2, s.end());
+  return out;
+}
+
 // Regression test for the stage-1 publish mismatch
 // (docs/development/pack-algorithm-next-steps.md): stage-2 blocks copied
 // from stage-1 delta members with the positions of a full scan, while the
@@ -1356,8 +1404,35 @@ void TestStage1Chains() {
     pk::EncodeStats st;
     const Bytes pack = MustEncode(ms, p, &st);
     CHECK(st.stage1_blocks > 0 && st.stage1_blocks <= chains);
-    MustRoundTrip(ms, pack);
+    std::vector<uint8_t> f;
+    MustRoundTrip(ms, pack, &f);
+#if ARIXV_PACK_FEATURES_ON
+    // The layout the bug needed: a stage-1 delta member is a stage-2 base,
+    // and the rule for its positions decides the output.
+    CHECK(f[ft::kMemberStage1 + ft::kDelta]);
+    CHECK(f[ft::kBaseShared + ft::kDelta]);
+    CHECK(f[ft::kPositionsDecideShared]);
+    CHECK(f[ft::kDupShared + ft::kDelta]);
+#endif
   }
+  // A stored stage-1 block whose module stage-2 members copy from.
+  std::vector<Bytes> noisy;
+  for (uint32_t seed : {0u, 1u}) {
+    const Bytes n = NoisyShader(seed);
+    noisy.push_back(n);
+    for (uint32_t d : {3u, 6u, 9u}) noisy.push_back(Renumber(n, d));
+  }
+  std::vector<const Bytes*> nm;
+  for (const Bytes& b : noisy) nm.push_back(&b);
+  pk::EncodeStats st;
+  const Bytes pack = MustEncode(nm, Bulk(4, 400), &st);
+  CHECK(st.stage1_blocks > 0 && st.stored_blocks > 0);
+  std::vector<uint8_t> f;
+  MustRoundTrip(nm, pack, &f);
+#if ARIXV_PACK_FEATURES_ON
+  CHECK(f[ft::kMemberStage1 + ft::kStored]);
+  CHECK(f[ft::kBaseShared + ft::kStored]);
+#endif
 }
 
 void TestBulk(const std::vector<Bytes>& fx) {
@@ -1376,8 +1451,10 @@ void TestBulk(const std::vector<Bytes>& fx) {
   for (uint32_t par : {1u, 2u, 4u, 8u, 0u}) {
     for (uint64_t cap : {uint64_t{0}, uint64_t{4096}}) {
       for (uint32_t budget : {0u, 100u, 400u}) {
+       for (uint32_t chains : {0u, 1u, 2u}) {
         pk::EncodeParams p = Bulk(par, budget);
         p.max_block_bytes = cap;
+        p.stage1_chains = chains;
         pk::EncodeStats st;
         const Bytes pack = MustEncode(ms, p, &st);
         CHECK(pack[4] == pk::kVersionBulk && st.version == pk::kVersionBulk);
@@ -1389,6 +1466,7 @@ void TestBulk(const std::vector<Bytes>& fx) {
         if (budget == 100) CHECK(st.stage1_blocks == 0);
         MustRoundTrip(ms, pack);
         if (st.stage1_blocks > 0 && two_stage.empty()) two_stage = pack;
+       }
       }
     }
   }
@@ -1722,6 +1800,68 @@ void TestPackGoldens(const std::string& golden_dir, bool write) {
   }
 }
 
+#if ARIXV_PACK_FEATURES_ON
+// ---- Format-feature gate (docs/development/pack-feature-coverage.md) -----
+// Every v2 format feature must have round-tripped somewhere in this suite,
+// except the ones listed here with the reason. The lists are checked too:
+// a listed feature that shows up means the list is out of date.
+struct Excluded {
+  uint32_t feature;
+  const char* why;
+};
+
+// Layouts the format rules out (the decoder rejects or never reaches them).
+const Excluded kImpossible[] = {
+    {ft::kBaseInBlock + ft::kEmpty, "an empty member's scan fails (§6.2)"},
+    {ft::kBaseShared + ft::kEmpty, "an empty member's scan fails (§6.2)"},
+    {ft::kDupInBlock + ft::kEmpty, "an empty member is never coded (§6.3)"},
+    {ft::kDupShared + ft::kEmpty, "an empty member is never coded (§6.3)"},
+    {ft::kBaseInBlock + ft::kStored, "a stored block has no commands"},
+    {ft::kDupInBlock + ft::kStored, "a stored block has no commands"},
+};
+
+// Valid layouts that our encoder never emits. The decoder must still get
+// them right, but only hostile-decode fuzzing exercises them.
+const Excluded kNotProduced[] = {
+    {ft::kMemberStage1 + ft::kEmpty,
+     "stage 1 holds only most-copied-from modules, which scan"},
+    {ft::kMemberStage1 + ft::kDup,
+     "an exact duplicate stays out of the similarity forest, so nothing "
+     "copies from it and it is never a stage-1 module"},
+    {ft::kBaseInBlock + ft::kDup,
+     "the encoder offers a duplicate's source as the base, not the duplicate"},
+    {ft::kBaseShared + ft::kDup, "stage 1 has no duplicates"},
+    {ft::kDupInBlock + ft::kDup,
+     "duplicates always name the first occurrence"},
+    {ft::kDupShared + ft::kDup, "stage 1 has no duplicates"},
+    {ft::kRepeatedBase, "the planner gives each base one slot"},
+};
+
+void CheckFeatureGate() {
+  std::vector<uint8_t> excluded(ft::kCount, 0);
+  int bad = 0;
+  for (const Excluded& e : kImpossible) excluded[e.feature] = 1;
+  for (const Excluded& e : kNotProduced) excluded[e.feature] = 2;
+  uint32_t covered = 0;
+  for (uint32_t f = 0; f < ft::kCount; ++f) {
+    if (g_verified[f] && excluded[f]) {
+      std::fprintf(stderr, "feature gate: %s round-tripped but is listed as %s\n",
+                   ft::Name(f),
+                   excluded[f] == 1 ? "impossible" : "not produced");
+      ++bad;
+    } else if (!g_verified[f] && !excluded[f]) {
+      std::fprintf(stderr, "feature gate: %s never round-tripped\n",
+                   ft::Name(f));
+      ++bad;
+    }
+    covered += g_verified[f];
+  }
+  CHECK(bad == 0);
+  std::printf("pack_test: feature gate ok (%u of %u v2 features covered)\n",
+              covered, static_cast<uint32_t>(ft::kCount));
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1775,6 +1915,9 @@ int main(int argc, char** argv) {
   TestBulk(fx);
   if (!golden_dir.empty()) TestPackGoldens(golden_dir, false);
   Fuzz(fx, fuzz_iters);
+#if ARIXV_PACK_FEATURES_ON
+  CheckFeatureGate();
+#endif
   std::printf("pack_test: ok (%d fuzz iterations)\n", fuzz_iters);
   return 0;
 }

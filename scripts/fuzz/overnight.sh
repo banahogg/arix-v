@@ -35,7 +35,8 @@ fi
 
 LIB_SRCS="src/arixv.cpp src/arixv_encode.cpp src/model.cpp src/tracker.cpp \
   src/operand_cursor.cpp src/grammar_tables.cpp \
-  src/arixv_pack.cpp src/arixv_pack_encode.cpp src/pack_bulk.cpp src/pack_bulk_encode.cpp"
+  src/arixv_pack.cpp src/arixv_pack_encode.cpp src/pack_bulk.cpp src/pack_bulk_encode.cpp \
+  src/pack_features.cpp"
 COMMON_FLAGS="-std=c++17 -pthread -Iinclude -Isrc -DARIXV_ENCODER=1"
 
 # Optional command prefix for hosts that need to wrap sanitizer processes.

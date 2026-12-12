@@ -41,7 +41,8 @@ set(ARIXV_ENCODER_SOURCES
 # out and ARIXV_PACK=0 is propagated publicly, which hides the arixv_pack_*
 # declarations in the public header.
 if(ARIXV_BUILD_PACK)
-  list(APPEND ARIXV_DECODER_SOURCES src/arixv_pack.cpp src/pack_bulk.cpp)
+  list(APPEND ARIXV_DECODER_SOURCES src/arixv_pack.cpp src/pack_bulk.cpp
+    src/pack_features.cpp)
   list(APPEND ARIXV_ENCODER_SOURCES src/arixv_pack_encode.cpp src/pack_bulk_encode.cpp)
   set(ARIXV_PACK_DEFINITIONS)
 else()
@@ -316,6 +317,11 @@ if(ARIXV_BUILD_LIBFUZZER AND ARIXV_BUILD_ENCODER)
       ARIXV_BUILDING
       ARIXV_FUZZ_NO_PACK_CHECKSUM
   )
+  # Format-feature counters (src/pack_features.h) feed libFuzzer's extra
+  # counters, so the pack harnesses steer towards new layout combinations.
+  if(ARIXV_BUILD_PACK)
+    target_compile_definitions(arixv_internal_lf PUBLIC ARIXV_PACK_FEATURES=1)
+  endif()
   target_compile_options(arixv_internal_lf PRIVATE ${_lf_flags})
 
   foreach(_lf_target fuzz_roundtrip_lf fuzz_decode_lf)
@@ -441,6 +447,19 @@ if(ARIXV_BUILD_TESTS)
       target_link_libraries(pack_test PRIVATE arixv_internal Threads::Threads)
       add_test(NAME pack_test
         COMMAND pack_test
+          --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
+          --fuzz-iters 300
+      )
+      # The same suite against a library that records ARXP v2 format
+      # features (src/pack_features.h); fails if a required feature never
+      # round-tripped (docs/development/pack-feature-coverage.md).
+      arixv_add_internal_lib(arixv_internal_features ARIXV_PACK_FEATURES=1)
+      add_executable(pack_feature_gate tests/pack_test.cpp)
+      arixv_apply_compile_options(pack_feature_gate)
+      target_link_libraries(pack_feature_gate PRIVATE arixv_internal_features
+        Threads::Threads)
+      add_test(NAME pack_feature_gate
+        COMMAND pack_feature_gate
           --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
           --fuzz-iters 300
       )

@@ -6,8 +6,12 @@
   libraries (`arixv::decoder`, `arixv::encoder`), CLI, benchmarks, unit tests,
   and deterministic fuzzer.
 - `ctest --preset default` runs the unit tests, golden vector checks,
-  `check_generated` (when `grammar-deps/` is present), and a 500-iteration smoke
-  fuzz. Run it after every change.
+  the ARXP v2 feature gate (`pack_feature_gate`), `check_generated` (when
+  `grammar-deps/` is present), and a 500-iteration smoke fuzz. Run it after
+  every change.
+- When you add a choice to the v2 pack format, add a feature for it in
+  `src/pack_features.h` and either cover it in `pack_test` or list it in the
+  gate with a reason (`docs/development/pack-feature-coverage.md`).
 - `cmake --preset release && cmake --build --preset release -j && ctest --preset release`
   builds and tests optimized Release + LTO binaries.
 - `cmake --preset asan && cmake --build --preset asan -j && ctest --preset asan`

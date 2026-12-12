@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <string_view>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "grammar_tables.h"
 #include "operand_cursor.h"
 #include "pack_bulk.h"
+#include "pack_features.h"
 #include "platform.h"
 #include "range_coder.h"
 
@@ -208,6 +210,53 @@ void PublishStage1(Member* m, OwnScan* storage) {
 namespace {
 
 constexpr arixv_status kBad = ARIXV_STATUS_BAD_CONTAINER;
+namespace ft = features;
+
+#if ARIXV_PACK_FEATURES_ON
+// Per slot: whether the base is shared, and its full scan if that differs
+// from its ID positions.
+struct FeatureSlot {
+  bool shared = false;
+  bool differs = false;
+  std::vector<uint32_t> scan;
+};
+
+// A base's kind and whether its ID positions differ from a full scan.
+void NoteBase(const Member& m, bool shared, FeatureSlot* fs) {
+  ft::Hit((shared ? ft::kBaseShared : ft::kBaseInBlock) + m.kind);
+  fs->shared = shared;
+  uint32_t max_id = 0;
+  const bool ok =
+      ScanIds(m.bytes, static_cast<size_t>(m.size), &fs->scan, &max_id);
+  fs->differs = !ok || fs->scan.size() != m.nids ||
+                !std::equal(fs->scan.begin(), fs->scan.end(), m.ids);
+  if (fs->differs) {
+    ft::Hit(shared ? ft::kBaseNotScanShared : ft::kBaseNotScanInBlock);
+  }
+}
+
+// A remapped copy of base words [src, src + len), whose ID positions in
+// that range are ids[ib, ie): does a word where they and the full scan
+// disagree get a different value from the remap?
+void NoteCopy(const FeatureSlot& fs, const Member& base, const uint32_t* map,
+              uint32_t map_size, uint32_t src, uint32_t len, uint32_t ib,
+              uint32_t ie) {
+  if (!fs.differs || !map) return;
+  auto it = std::lower_bound(fs.scan.begin(), fs.scan.end(), src);
+  const auto end = std::lower_bound(it, fs.scan.end(), src + len);
+  std::vector<uint32_t> only;  // in exactly one of the two lists
+  std::set_symmetric_difference(base.ids + ib, base.ids + ie, it, end,
+                                std::back_inserter(only));
+  for (uint32_t pos : only) {
+    const uint32_t v = LoadWord(base.bytes + 20 + 4 * size_t{pos});
+    if (v >= map_size || map[v] != v) {
+      ft::Hit(fs.shared ? ft::kPositionsDecideShared
+                        : ft::kPositionsDecideInBlock);
+      return;
+    }
+  }
+}
+#endif
 
 struct Slot {
   const Member* base = nullptr;
@@ -252,6 +301,7 @@ bool ReadRemap(RangeDecoder& rc, Models& md, Scratch& sc, uint32_t s,
                uint32_t map_size) {
   uint32_t* map = sc.Map(s, map_size);
   const uint32_t nruns = DecU32(rc, md.num_runs);
+  if (nruns) ft::Hit(ft::kRemapRuns);
   uint64_t prev_end = 0;
   int32_t prev_d = 0;
   for (uint32_t r = 0; r < nruns; ++r) {
@@ -270,6 +320,7 @@ bool ReadRemap(RangeDecoder& rc, Models& md, Scratch& sc, uint32_t s,
     prev_d = d;
   }
   const uint32_t nov = DecU32(rc, md.num_overrides);
+  if (nov) ft::Hit(ft::kRemapOverrides);
   uint64_t prev = 0;
   int32_t prev_od = 0;
   for (uint32_t o = 0; o < nov; ++o) {
@@ -369,6 +420,9 @@ class BlockDecoder {
   Scratch sc_;
   std::vector<uint32_t> residual_;  // residual body words (native order)
   uint64_t res_pos_ = 0;
+#if ARIXV_PACK_FEATURES_ON
+  FeatureSlot ft_slots_[kMaxBases];
+#endif
 };
 
 arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
@@ -377,6 +431,7 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
   Models& md = *md_;
   const uint32_t nb = DecGamma(rc, md.num_bases);
   if (nb == 0 || nb > kMaxBases || nb > g) return kBad;
+  if (nb > 1) ft::Hit(ft::kMultiBase);
   for (uint32_t b = 0; b < nb; ++b) {
     const uint32_t d = DecGamma(rc, md.base_dist);
     if (d == 0 || d > g) return kBad;
@@ -384,6 +439,12 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
     Member* m = At(bg);
     if (bg >= ns_) EnsureScanned(m, &scans_[bg - ns_]);
     if (!m->indexed) return kBad;
+#if ARIXV_PACK_FEATURES_ON
+    NoteBase(*m, bg < ns_, &ft_slots_[b]);
+    for (uint32_t e = 0; e < b; ++e) {
+      if (sc_.slots[e].base == m) ft::Hit(ft::kRepeatedBase);
+    }
+#endif
     Slot& sl = sc_.slots[b];
     sl = Slot{};
     sl.base = m;
@@ -397,16 +458,23 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
     hdr[2] = LoadWord(b0 + 8);
     hdr[4] = LoadWord(b0 + 16);
   } else {
+    ft::Hit(ft::kExplicitHeader);
     hdr[1] = DecFull(rc, md.hdr_word);
     hdr[2] = DecFull(rc, md.hdr_word);
     hdr[4] = DecFull(rc, md.hdr_word);
   }
-  hdr[3] = LoadWord(b0 + 12) +
-           static_cast<uint32_t>(UnZigZag(DecFull(rc, md.bound_delta)));
+  const uint32_t bound_delta =
+      static_cast<uint32_t>(UnZigZag(DecFull(rc, md.bound_delta)));
+  if (bound_delta) ft::Hit(ft::kBoundDelta);
+  hdr[3] = LoadWord(b0 + 12) + bound_delta;
   std::memcpy(out, hdr, 20);
   for (uint32_t b = 0; b < nb; ++b) {
     Slot& sl = sc_.slots[b];
-    if (!rc.DecodeBit(md.uses_remap)) continue;
+    if (!rc.DecodeBit(md.uses_remap)) {
+      ft::Hit(ft::kNoRemap);
+      continue;
+    }
+    ft::Hit(ft::kRemap);
     sl.map_size = sl.base->max_id + 1;
     if (!ReadRemap(rc, md, sc_, b, sl.map_size)) return kBad;
   }
@@ -421,8 +489,10 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
   while (at < body_words) {
     const uint32_t room = body_words - at;
     const int is_copy = rc.DecodeBit(md.span_is_copy[prev_copy]);
+    if (is_copy && prev_copy) ft::Hit(ft::kCopyAfterCopy);
     prev_copy = is_copy;
     if (!is_copy) {
+      ft::Hit(ft::kLiteralSpan);
       const uint32_t len = DecGamma(rc, md.span_len[0]);
       if (len > room || len > residual_.size() - res_pos_) return kBad;
       std::memcpy(body + 4 * size_t{at}, residual_.data() + res_pos_,
@@ -433,6 +503,7 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
       continue;
     }
     if (nb > 1 && rc.DecodeBit(md.switch_base)) {
+      ft::Hit(ft::kSwitchBase);
       cur = DecU32(rc, md.base_slot);
       if (cur >= nb) return kBad;
     }
@@ -441,6 +512,7 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
     if (len > room) return kBad;
     uint32_t src = sl.expected;
     if (!rc.DecodeBit(md.src_is_expected)) {
+      ft::Hit(ft::kSourceOffset);
       src += static_cast<uint32_t>(UnZigZag(DecFull(rc, md.src_delta)));
     }
     if (uint64_t{src} + len > sl.body_words) return kBad;
@@ -451,7 +523,13 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
                   sl.map_size ? sc_.maps[cur].data() : nullptr, &ib, &ie)) {
       return kBad;
     }
+#if ARIXV_PACK_FEATURES_ON
+    NoteCopy(ft_slots_[cur], *sl.base,
+             sl.map_size ? sc_.maps[cur].data() : nullptr, sl.map_size, src,
+             len, ib, ie);
+#endif
     if (rc.DecodeBit(md.has_patches)) {
+      ft::Hit(ft::kPatch);
       const uint32_t np = DecGamma(rc, md.num_patches);
       uint64_t off = 0;
       for (uint32_t i = 0; i < np; ++i) {
@@ -461,6 +539,8 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
         if (!rc.DecodeBit(md.patch_same_delta)) {
           sl.pdelta = static_cast<uint32_t>(
               UnZigZag(DecFull(rc, md.patch_delta)));
+        } else {
+          ft::Hit(ft::kPatchSameDelta);
         }
         uint8_t* w = dst + 4 * static_cast<size_t>(off);
         StoreWord(w, LoadWord(w) + sl.pdelta);
@@ -517,6 +597,7 @@ arixv_status BlockDecoder::Run() {
   scans_.assign(count_, OwnScan{});
   // Block residual.
   if (rc.DecodeBit(md.has_residual)) {
+    ft::Hit(ft::kResidual);
     const uint32_t words = DecGamma(rc, md.residual_words);
     const uint32_t len = DecGamma(rc, md.residual_len);
     const uint8_t* s = Take(len);
@@ -542,6 +623,7 @@ arixv_status BlockDecoder::Run() {
     Member& self = own_[j];
     self.bytes = out;
     self.size = size;
+    self.kind = ft::kEmpty;
     if (size == 0) continue;
     if (g > 0 && rc.DecodeBit(md.dup)) {
       const uint32_t d = DecGamma(rc, md.dup_dist);
@@ -549,13 +631,17 @@ arixv_status BlockDecoder::Run() {
       const Member* src = At(g - d);
       if (src->size != size) return kBad;
       std::memcpy(out, src->bytes, static_cast<size_t>(size));
+      self.kind = ft::kDup;
+      ft::Hit((d > j ? ft::kDupShared : ft::kDupInBlock) + src->kind);
       continue;
     }
     if (size >= 20 && size % 4 == 0 && rc.DecodeBit(md.delta)) {
+      self.kind = ft::kDelta;
       const arixv_status st = Delta(j, g, out, size);
       if (st != ARIXV_STATUS_OK) return st;
       continue;
     }
+    self.kind = ft::kArx2;
     const uint32_t len = DecGamma(rc, md.arx2_len);
     const uint8_t* s = Take(len);
     if (!s) return ARIXV_STATUS_TRUNCATED;
