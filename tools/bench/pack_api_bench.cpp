@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "arixv/arixv.h"
+#include "pack.h"
 
 // ---- counting allocator (per thread current / peak) -----------------------
 namespace {
@@ -100,6 +101,27 @@ void operator delete[](void* p, const std::nothrow_t&) noexcept {
 }
 
 namespace {
+
+namespace pk = arixv::pack;
+
+void PrintBlock(const pk::bulk::BlockProfile& block, unsigned stage,
+                size_t index, uint64_t raw, double ms) {
+  const auto& stats = block.stats;
+  using Count = unsigned long long;
+  std::printf("{\"stage\":%u,\"index\":%zu,\"members\":%u,\"stored\":%s,"
+              "\"raw_bytes\":%llu,\"payload_bytes\":%llu,\"serial_ms\":%.6f,"
+              "\"roots\":%u,\"root_raw_bytes\":%llu,\"root_bytes\":%llu,"
+              "\"deltas\":%u,\"duplicates\":%u,\"remap_bases\":%u,"
+              "\"command_bytes\":%llu,\"residual_bytes\":%llu,"
+              "\"residual_words\":%llu,\"copy_bytes\":%llu,\"patches\":%llu}",
+              stage, index, block.members, stats.stored_blocks ? "true" : "false",
+              Count(raw), Count(block.payload_bytes), ms, stats.bulk_arx2,
+              Count(block.root_raw_bytes), Count(stats.bulk_arx2_bytes),
+              stats.bulk_delta, stats.bulk_dup, stats.bulk_remap_bases,
+              Count(stats.bulk_cmd_bytes), Count(stats.bulk_residual_bytes),
+              Count(stats.bulk_residual_words), Count(4 * stats.bulk_copied_words),
+              Count(stats.bulk_patches));
+}
 
 double NowMs() {
   using C = std::chrono::steady_clock;
@@ -241,6 +263,7 @@ int main(int argc, char** argv) {
   int runs = 5;
   uint32_t budget = 0;
   uint32_t flags = 0;
+  bool profile = false;
 
   std::string id;
   int i = 1;
@@ -249,6 +272,10 @@ int main(int argc, char** argv) {
     if (s == "--") {
       ++i;
       break;
+    }
+    if (s == "--profile-blocks") {
+      profile = true;
+      continue;
     }
     if (s == "--fast-decode") {
       flags |= ARIXV_PACK_ENCODE_FAST_DECODE;
@@ -273,6 +300,11 @@ int main(int argc, char** argv) {
     else if (s == "--id") id = argv[++i];
     else if (s == "--budget") budget = static_cast<uint32_t>(std::atoi(argv[++i]));
     else return 2;
+  }
+  if (runs < 1) return 2;
+  if (profile && !(flags & ARIXV_PACK_ENCODE_BULK_ONLY)) {
+    std::fprintf(stderr, "--profile-blocks requires --bulk-only\n");
+    return 2;
   }
   std::vector<std::vector<uint8_t>> mods;
   for (; i < argc; ++i) {
@@ -356,8 +388,27 @@ int main(int argc, char** argv) {
       return 1;
     }
     std::vector<arixv_pack_module_info> mi(info.module_count);
-    arixv_pack_inspect_modules(pack.data(), pack.size(), mi.data(),
-                               info.module_count);
+    if (arixv_pack_inspect_modules(pack.data(), pack.size(), mi.data(),
+                                   info.module_count) != ARIXV_STATUS_OK) return 1;
+    std::vector<pk::bulk::BlockProfile> blocks;
+    pk::EncodeStats totals;
+    if (profile) {
+      std::vector<pk::ModuleView> views;
+      for (const auto& mod : mods) views.push_back({mod.data(), mod.size()});
+      pk::EncodeParams params;
+      params.parallelism = opt.parallelism;
+      params.latency_budget_pct = budget;
+      std::vector<uint8_t> replay;
+      if (pk::bulk::Encode(views.data(), count, params, &replay, &totals,
+                           &blocks) != ARIXV_STATUS_OK || replay != pack ||
+          blocks.size() != info.stage1_block_count + info.stage2_block_count) {
+        std::fprintf(stderr, "profile replay disagrees with public encode\n");
+        return 1;
+      }
+      uint64_t bytes = totals.header_bytes;
+      for (const auto& block : blocks) bytes += block.payload_bytes;
+      if (bytes != pack.size()) return 1;
+    }
     // Validation cost per call (whole-header parse).
     const int vreps = 200;
     double tv = NowMs();
@@ -404,23 +455,23 @@ int main(int argc, char** argv) {
       }
     };
     std::vector<double> t1(info.stage1_block_count), t2(info.stage2_block_count);
-    for (uint32_t b = 0; b < info.stage1_block_count; ++b) {
-      const int64_t base = t_cur;
-      ResetPeak();
-      const double t = NowMs();
-      const arixv_status st = arixv_pack_decode_stage1(
-          pack.data(), pack.size(), b, &out.view, sp, ss, nullptr);
-      t1[b] = NowMs() - t;
-      measure(st, PeakSince(base), s1_bytes[b]);
-    }
-    for (uint32_t b = 0; b < info.stage2_block_count; ++b) {
-      const int64_t base = t_cur;
-      ResetPeak();
-      const double t = NowMs();
-      const arixv_status st = arixv_pack_decode_stage2(
-          pack.data(), pack.size(), b, &out.view, sp, ss, nullptr);
-      t2[b] = NowMs() - t;
-      measure(st, PeakSince(base), s2_bytes[b]);
+    for (int run = 0; ok && run < (profile ? runs : 1); ++run) {
+      if (run && arixv_pack_reset_scratch(pack.data(), pack.size(), sp, ss) !=
+                     ARIXV_STATUS_OK) return 1;
+      auto serial = [&](auto decode, const auto& sizes_by_block, auto& times) {
+        for (uint32_t block = 0; block < times.size(); ++block) {
+          const int64_t base = t_cur;
+          ResetPeak();
+          const double start = NowMs();
+          const arixv_status status = decode(pack.data(), pack.size(), block,
+                                             &out.view, sp, ss, nullptr);
+          const double elapsed = NowMs() - start;
+          times[block] = run ? std::min(times[block], elapsed) : elapsed;
+          measure(status, PeakSince(base), sizes_by_block[block]);
+        }
+      };
+      serial(arixv_pack_decode_stage1, s1_bytes, t1);
+      serial(arixv_pack_decode_stage2, s2_bytes, t2);
     }
     // Critical-path model from serial job times: each stage is list-
     // scheduled in index order on W workers.
@@ -451,23 +502,35 @@ int main(int argc, char** argv) {
     }
     // Timed: reset, stage 1, join, stage 2 (index order = largest first).
     std::vector<double> ms(workers.size(), 1e300);
+    std::vector<double> reset_ms(workers.size()), stage1_ms(workers.size()),
+        stage2_ms(workers.size());
     for (int run = 0; ok && run < runs; ++run) {
       for (size_t wi = 0; wi < workers.size(); ++wi) {
         Outputs o;
         MakeOutputs(mi, &o);
         const double t = NowMs();
         arixv_pack_reset_scratch(pack.data(), pack.size(), sp, ss);
+        const double ready = profile ? NowMs() : 0;
         pools[wi]->Run(info.stage1_block_count, [&](size_t b) {
           arixv_pack_decode_stage1(pack.data(), pack.size(),
                                    static_cast<uint32_t>(b), &o.view, sp, ss,
                                    nullptr);
         });
+        const double joined = profile ? NowMs() : 0;
         pools[wi]->Run(info.stage2_block_count, [&](size_t b) {
           arixv_pack_decode_stage2(pack.data(), pack.size(),
                                    static_cast<uint32_t>(b), &o.view, sp, ss,
                                    nullptr);
         });
-        ms[wi] = std::min(ms[wi], NowMs() - t);
+        const double done = NowMs();
+        if (done - t < ms[wi]) {
+          ms[wi] = done - t;
+          if (profile) {
+            reset_ms[wi] = ready - t;
+            stage1_ms[wi] = joined - ready;
+            stage2_ms[wi] = done - joined;
+          }
+        }
       }
     }
     std::printf(
@@ -493,10 +556,26 @@ int main(int argc, char** argv) {
         ok ? "true" : "false", sum, max1, max2, single_ms);
     for (size_t wi = 0; wi < workers.size(); ++wi) {
       std::printf("%s{\"w\":%llu,\"pack_ms\":%.3f,\"arx2_ms\":%.3f,"
-                  "\"model_ms\":%.3f}",
+                  "\"model_ms\":%.3f",
                   wi ? "," : "", static_cast<unsigned long long>(workers[wi]),
                   ms[wi], arx2_ms[wi],
                   makespan(t1, workers[wi]) + makespan(t2, workers[wi]));
+      if (profile) {
+        std::printf(",\"reset_ms\":%.6f,\"stage1_ms\":%.6f,\"stage2_ms\":%.6f",
+                    reset_ms[wi], stage1_ms[wi], stage2_ms[wi]);
+      }
+      std::printf("}");
+    }
+    if (profile) {
+      std::printf("],\"header_bytes\":%llu,\"blocks\":[",
+                  static_cast<unsigned long long>(totals.header_bytes));
+      for (size_t job = 0; job < blocks.size(); ++job) {
+        if (job) std::printf(",");
+        const bool first = job < t1.size();
+        const size_t index = first ? job : job - t1.size();
+        PrintBlock(blocks[job], first ? 1 : 2, index,
+                   (first ? s1_bytes : s2_bytes)[index], (first ? t1 : t2)[index]);
+      }
     }
     std::printf("]}\n");
     if (!ok) return 1;

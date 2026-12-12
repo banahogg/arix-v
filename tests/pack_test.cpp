@@ -1390,6 +1390,46 @@ Bytes NoisyShader(uint32_t seed) {
   return out;
 }
 
+void CheckBlockProfile(const std::vector<const Bytes*>& inputs,
+                       const pk::EncodeParams& params, const Bytes& expected) {
+  const auto views = Views(inputs);
+  std::vector<pk::bulk::BlockProfile> blocks;
+  pk::EncodeStats totals;
+  Bytes replay;
+  CHECK(pk::bulk::Encode(views.data(), views.size(), params, &replay, &totals,
+                         &blocks) == ARIXV_STATUS_OK);
+  CHECK(replay == expected);
+  const auto info = Inspect(replay);
+  CHECK(blocks.size() == info.stage1_block_count + info.stage2_block_count);
+  std::vector<uint32_t> counts(blocks.size());
+  std::vector<uint64_t> raw(blocks.size());
+  for (const auto& mod : Modules(replay, info.module_count)) {
+    const auto index = mod.block_index +
+        (mod.stage == ARIXV_PACK_STAGE_1 ? 0 : info.stage1_block_count);
+    ++counts[index];
+    raw[index] += mod.size;
+  }
+  uint64_t bytes = totals.header_bytes, patches = 0, copies = 0, residual = 0;
+  for (size_t index = 0; index < blocks.size(); ++index) {
+    const auto& block = blocks[index];
+    const auto& stats = block.stats;
+    CHECK(block.members == counts[index]);
+    if (stats.stored_blocks) {
+      CHECK(block.payload_bytes == raw[index]);
+      CHECK(block.root_raw_bytes == 0 && stats.bulk_cmd_bytes == 0);
+    } else {
+      CHECK(block.root_raw_bytes + 4 * (stats.bulk_residual_words +
+            stats.bulk_copied_words) + 20 * stats.bulk_delta <= raw[index]);
+    }
+    bytes += block.payload_bytes;
+    patches += stats.bulk_patches;
+    copies += stats.bulk_copied_words;
+    residual += stats.bulk_residual_words;
+  }
+  CHECK(bytes == replay.size() && patches == totals.bulk_patches);
+  CHECK(copies == totals.bulk_copied_words && residual == totals.bulk_residual_words);
+}
+
 // Regression test for the stage-1 publish mismatch
 // (docs/development/pack-algorithm-next-steps.md): stage-2 blocks copied
 // from stage-1 delta members with the positions of a full scan, while the
@@ -1405,6 +1445,7 @@ void TestStage1Chains() {
     pk::EncodeStats st;
     const Bytes pack = MustEncode(ms, p, &st);
     CHECK(st.stage1_blocks > 0 && st.stage1_blocks <= chains);
+    CheckBlockProfile(ms, p, pack);
     std::vector<uint8_t> f;
     MustRoundTrip(ms, pack, &f);
 #if ARIXV_PACK_FEATURES_ON
@@ -1428,6 +1469,7 @@ void TestStage1Chains() {
   pk::EncodeStats st;
   const Bytes pack = MustEncode(nm, Bulk(4, 400), &st);
   CHECK(st.stage1_blocks > 0 && st.stored_blocks > 0);
+  CheckBlockProfile(nm, Bulk(4, 400), pack);
   std::vector<uint8_t> f;
   MustRoundTrip(nm, pack, &f);
 #if ARIXV_PACK_FEATURES_ON

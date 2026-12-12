@@ -170,6 +170,60 @@ Flags: `--v1` (forced v1), `--fast-decode`, `--bulk` or `--bulk-only`; with
 none of `--v1`/`--bulk`/`--bulk-only` the library default (auto) applies.
 Measurements before the default changed used no flag for v1; use `--v1` now.
 
+### Block cost profiles
+
+Run from the checkout root after building `arixv_pack_api_bench` with
+`cmake --preset release-lto && cmake --build --preset release-lto --target arixv_pack_api_bench -j`:
+
+```bash
+for list in corpus/packs/*.list; do
+  taskset -c 0-15 build/release-lto/arixv_pack_api_bench \
+    --profile-blocks --bulk-only --parallelism 1,8,16 --workers 1,4,8,16 \
+    --runs 5 --id "$(basename "$list" .list)" -- @"$list" || exit 1
+done > build/block-profile.jsonl
+```
+
+`--profile-blocks` is a benchmark option, not an encoder setting. It requires
+`--bulk-only`. An untimed internal replay must match the public encode byte for
+byte. Its block counters follow container order, including the stage-2 sort.
+`header_bytes` plus all `payload_bytes` equals `pack_bytes`. Coded payloads
+include framing in addition to compressed root, command and residual bytes.
+`root_raw_bytes` counts whole ARX2 inputs, `residual_words` excludes the
+synthetic header and `copy_bytes` counts delta copy spans, not duplicates.
+Stored blocks report no discarded coding work.
+
+`serial_ms` is the minimum public decode time for that block over `--runs`
+serial passes. The scheduling model uses those minima, not concurrent job
+times. For each worker count, `reset_ms`, `stage1_ms` and `stage2_ms` come
+from the same fastest full run, including dispatch and joins. Use an idle
+machine for latency comparisons; do not tune against a single pilot run.
+
+`python3 scripts/bench/pack_work.py build/block-profile.jsonl` (NumPy)
+fits nonnegative costs for entropy words (`root_raw_bytes / 4 + residual_words`),
+all other output words (including duplicates and stored data), and a fixed
+cost per block. Add `--test build/profile-jetson.jsonl` to score the same
+layouts on another machine. Each prediction excludes the entire pack from
+training. Fixed ratios fit only a time scale. Repeated profiles use the
+median of the per-run minima.
+
+On 10 packs at P = 1, 8, 16 (369 blocks, one worker pinned to CPU 2,
+seven passes), the Ryzen 9 5950X SIMD fit transferred as follows. Compare
+blocks within a stage, pack and P only when the slower took >1.1 times as
+long. Peak hits count stages where the predicted slowest block took at
+least 90% of the true maximum, excluding single-block stages.
+
+| Target | Raw words | Ryzen fit | Fixed 16:1 | Peak hits (16:1) |
+| --- | ---: | ---: | ---: | ---: |
+| Ryzen SIMD | 63.2% | 98.0% | 98.0% | 37/40 |
+| Ryzen scalar | 62.5% | 98.7% | 98.7% | 38/40 |
+| Jetson AGX ARM64 | 62.5% | 98.0% | 98.0% | 38/40 |
+
+The post-hoc 16:1 score is `raw_words + 15 * entropy_words`. Ratios from
+8:1 to 32:1 changed pair accuracy by less than 0.4 percentage points.
+Do not treat the Ryzen fit as a timer: absolute errors summed to 70% of
+total measured time on Jetson. These are serial rankings of existing
+blocks, not evidence of parallel speedup after repartitioning.
+
 ## Limitations
 
 - **Inherited ID positions.** A delta member's ID positions (§6.2) are

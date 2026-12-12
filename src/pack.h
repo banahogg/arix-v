@@ -174,11 +174,17 @@ uint64_t WriteContainer(uint8_t version, uint8_t codec,
                         std::vector<uint8_t>* out);
 
 namespace bulk {
+struct BlockProfile {
+  EncodeStats stats;
+  uint64_t root_raw_bytes = 0, payload_bytes = 0;
+  uint32_t members = 0;
+};
 // Version 2 encoder (src/pack_bulk_encode.cpp); same input contract as
 // Encode. Ignores codec_flags, reverse_coding_order and `bulk`.
 arixv_status Encode(const ModuleView* modules, size_t count,
                     const EncodeParams& params, std::vector<uint8_t>* out,
-                    EncodeStats* stats);
+                    EncodeStats* stats,
+                    std::vector<BlockProfile>* profile = nullptr);
 }  // namespace bulk
 #endif
 

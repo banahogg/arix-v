@@ -1003,7 +1003,8 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
                  const std::vector<Published>& published,
                  const std::vector<uint32_t>& members,
                  std::vector<std::vector<uint8_t>>& arx2,
-                 std::vector<uint8_t>* payload, EncodeStats* st) {
+                 std::vector<uint8_t>* payload, EncodeStats* st,
+                 BlockProfile* profile) {
   const uint32_t ns = static_cast<uint32_t>(shared.size());
   const uint32_t m = static_cast<uint32_t>(members.size());
   if (published.size() != ns) return false;
@@ -1193,6 +1194,7 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
         case kArx2:
           ++st->bulk_arx2;
           st->bulk_arx2_bytes += arx2[members[k]].size();
+          if (profile) profile->root_raw_bytes += mods[members[k]].size;
           break;
         default: break;
       }
@@ -1251,7 +1253,7 @@ bool PublishBlock(const std::vector<uint8_t>& payload, bool stored,
 
 arixv_status Encode(const ModuleView* modules, size_t count,
                     const EncodeParams& params, std::vector<uint8_t>* out,
-                    EncodeStats* stats) {
+                    EncodeStats* stats, std::vector<BlockProfile>* profile) {
   EncodeStats local;
   EncodeStats& st = stats ? *stats : local;
   st = EncodeStats{};
@@ -1387,22 +1389,30 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     std::vector<uint32_t> members;
     std::vector<uint8_t> payload;
     bool stored = false;
+    uint32_t profile_index = 0;
   };
+  std::vector<BlockProfile> coded_profiles;
   auto code = [&](const std::vector<uint32_t>& shared,
                   const std::vector<Published>& published,
                   std::vector<uint32_t> members, Coded* c) {
     c->members = std::move(members);
+    BlockProfile* record = nullptr;
+    if (profile) {
+      c->profile_index = static_cast<uint32_t>(coded_profiles.size());
+      record = &coded_profiles.emplace_back();
+    }
     const uint64_t raw = bytes_of(c->members);
     st.largest_block_bytes = std::max(st.largest_block_bytes, raw);
     c->stored = raw > max_coded;
     if (!c->stored) {
       EncodeStats bs;
       if (!EncodeBlock(mods, ord, shared, published, c->members, arx2,
-                       &c->payload, &bs)) {
+                       &c->payload, &bs, record)) {
         return false;
       }
       c->stored = c->payload.size() >= raw;
       if (!c->stored) {
+        if (record) record->stats = bs;
         st.bulk_delta += bs.bulk_delta;
         st.bulk_multi_base += bs.bulk_multi_base;
         st.bulk_remap_bases += bs.bulk_remap_bases;
@@ -1423,6 +1433,10 @@ arixv_status Encode(const ModuleView* modules, size_t count,
                           modules[k].data + modules[k].size);
       }
       ++st.stored_blocks;
+      if (record) {
+        record->root_raw_bytes = 0;
+        record->stats.stored_blocks = 1;
+      }
     }
     return true;
   };
@@ -1454,7 +1468,14 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   std::vector<std::vector<uint32_t>> layout;
   std::vector<std::vector<uint8_t>> payloads;
   std::vector<uint8_t> stored;
+  if (profile) profile->clear();
   for (Coded& c : blocks) {
+    if (profile) {
+      BlockProfile& record = coded_profiles[c.profile_index];
+      record.members = static_cast<uint32_t>(c.members.size());
+      record.payload_bytes = c.payload.size();
+      profile->push_back(record);
+    }
     layout.push_back(std::move(c.members));
     payloads.push_back(std::move(c.payload));
     stored.push_back(c.stored ? 1 : 0);
