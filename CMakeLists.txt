@@ -319,8 +319,11 @@ if(ARIXV_BUILD_LIBFUZZER AND ARIXV_BUILD_ENCODER)
   )
   # Format-feature counters (src/pack_features.h) feed libFuzzer's extra
   # counters, so the pack harnesses steer towards new layout combinations.
+  # The ARXP v2 reference checks (src/pack_bulk.h) stay on although this
+  # build defines NDEBUG.
   if(ARIXV_BUILD_PACK)
-    target_compile_definitions(arixv_internal_lf PUBLIC ARIXV_PACK_FEATURES=1)
+    target_compile_definitions(arixv_internal_lf PUBLIC ARIXV_PACK_FEATURES=1
+      ARIXV_PACK_CHECKS=1)
   endif()
   target_compile_options(arixv_internal_lf PRIVATE ${_lf_flags})
 
@@ -452,8 +455,11 @@ if(ARIXV_BUILD_TESTS)
       )
       # The same suite against a library that records ARXP v2 format
       # features (src/pack_features.h); fails if a required feature never
-      # round-tripped (docs/development/pack-feature-coverage.md).
-      arixv_add_internal_lib(arixv_internal_features ARIXV_PACK_FEATURES=1)
+      # round-tripped (docs/development/pack-feature-coverage.md). It also
+      # runs the v2 reference checks of ID positions (src/pack_bulk.h) in
+      # every build type.
+      arixv_add_internal_lib(arixv_internal_features ARIXV_PACK_FEATURES=1
+        ARIXV_PACK_CHECKS=1)
       add_executable(pack_feature_gate tests/pack_test.cpp)
       arixv_apply_compile_options(pack_feature_gate)
       target_link_libraries(pack_feature_gate PRIVATE arixv_internal_features

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <thread>
@@ -1435,6 +1436,362 @@ void TestStage1Chains() {
 #endif
 }
 
+// A duplicate's ID positions are the scan of its bytes, even when its
+// source is a delta member whose derived positions differ (§6.2). Hand-made
+// layout (our encoder never uses a duplicate as a base):
+//   m0: ARX2 `a`;
+//   m1: delta, a copy of m0 with one patch turning an instruction with IDs
+//       into an unknown opcode, so m1 derives IDs its scan does not list;
+//   m2: duplicate of m1;
+//   m3: delta, a remapped (+5) copy of m2.
+// Only m2's scan leaves that instruction's IDs unchanged in m3. Decoded
+// directly, so the not-produced features it reaches stay unverified.
+void TestDupOfDeltaBase(const std::vector<Bytes>& fx) {
+  Bytes a;
+  std::vector<uint32_t> scan;
+  std::vector<bk::Frame> frames;
+  for (const Bytes& m : fx) {
+    std::vector<uint32_t> ids;
+    std::vector<bk::Frame> fr;
+    uint32_t mx = 0;
+    if (m.size() >= 200 && bk::ScanIds(m.data(), m.size(), &ids, &mx, &fr) &&
+        mx >= 8 && (a.empty() || m.size() < a.size())) {
+      a = m;
+      scan = ids;
+      frames = fr;
+    }
+  }
+  CHECK(!a.empty());
+  const uint32_t w = static_cast<uint32_t>(a.size() / 4 - 5);
+  // The first instruction with ID positions (not OpExtInstImport).
+  uint32_t pf = kNone;
+  for (const bk::Frame& f : frames) {
+    const uint32_t op = Word(a, 20 + 4 * size_t{f.begin}) & 0xffffu;
+    const auto id = std::lower_bound(scan.begin(), scan.end(), f.begin);
+    if (op != 11 && id != scan.end() && *id < f.begin + f.nwords) {
+      pf = f.begin;
+      break;
+    }
+  }
+  CHECK(pf != kNone);
+  const uint32_t op = Word(a, 20 + 4 * size_t{pf}) & 0xffffu;
+  const uint32_t delta = 0xfff0u - op;  // opcode 0xfff0: unknown, no IDs
+  Bytes m1 = a;
+  const uint32_t w0 = Word(a, 20 + 4 * size_t{pf}) + delta;
+  std::memcpy(&m1[20 + 4 * size_t{pf}], &w0, 4);
+  std::vector<uint32_t> s1;
+  uint32_t s1max = 0;
+  CHECK(bk::ScanIds(m1.data(), m1.size(), &s1, &s1max));
+  CHECK(s1.size() < scan.size());  // derived (= scan of a) differs
+  Bytes m3 = m1;
+  for (uint32_t p : s1) {
+    const uint32_t v = Word(m1, 20 + 4 * size_t{p}) + 5;
+    std::memcpy(&m3[20 + 4 * size_t{p}], &v, 4);
+  }
+  CHECK(m3 != m1);
+  Crafter c;
+  c.mods = {a, m1, m1, m3};
+  c.rc.EncodeBit(c.md.has_residual, 0);
+  // m0: ARX2.
+  c.rc.EncodeBit(c.md.delta, 0);
+  const Bytes s0 = Arx2Encode(a);
+  bk::EncGamma(c.rc, c.md.arx2_len, static_cast<uint32_t>(s0.size()));
+  c.streams = s0;
+  auto delta_head = [&](bool remap, uint32_t map_size) {
+    c.rc.EncodeBit(c.md.dup, 0);
+    c.rc.EncodeBit(c.md.delta, 1);
+    bk::EncGamma(c.rc, c.md.num_bases, 1);
+    bk::EncGamma(c.rc, c.md.base_dist, 1);
+    c.rc.EncodeBit(c.md.same_hdr, 1);
+    bk::EncFull(c.rc, c.md.bound_delta, 0);
+    c.rc.EncodeBit(c.md.uses_remap, remap ? 1 : 0);
+    if (remap) {
+      bk::EncU32(c.rc, c.md.num_runs, 1);
+      bk::EncU32(c.rc, c.md.run_skip, 0);
+      bk::EncGamma(c.rc, c.md.run_count, map_size);
+      bk::EncFull(c.rc, c.md.run_ddelta, bk::ZigZag(5));
+      bk::EncU32(c.rc, c.md.num_overrides, 0);
+    }
+    c.rc.EncodeBit(c.md.span_is_copy[0], 1);
+    bk::EncGamma(c.rc, c.md.span_len[1], w);
+    c.rc.EncodeBit(c.md.src_is_expected, 1);
+  };
+  // m1: delta of m0 with the opcode patch.
+  delta_head(false, 0);
+  c.rc.EncodeBit(c.md.has_patches, 1);
+  bk::EncGamma(c.rc, c.md.num_patches, 1);
+  bk::EncU32(c.rc, c.md.patch_skip, pf);
+  c.rc.EncodeBit(c.md.patch_same_delta, 0);
+  bk::EncFull(c.rc, c.md.patch_delta,
+              bk::ZigZag(static_cast<int32_t>(delta)));
+  // m2: duplicate of m1.
+  c.rc.EncodeBit(c.md.dup, 1);
+  bk::EncGamma(c.rc, c.md.dup_dist, 1);
+  // m3: remapped delta of m2; its map has m2's max_id + 1 entries.
+  delta_head(true, s1max + 1);
+  c.rc.EncodeBit(c.md.has_patches, 0);
+  const Bytes pack = c.Finish();
+  Bufs b = MakeBufs(pack);
+  CHECK(arixv_pack_decode(pack.data(), pack.size(), &b.view, nullptr) ==
+        ARIXV_STATUS_OK);
+  CHECK(b.data[0] == a && b.data[1] == m1 && b.data[2] == m1);
+  CHECK(b.data[3] == m3);
+  DecodeAgree(pack);
+}
+
+// The §6.2 reference checks (src/pack_bulk.h) on hand-made coding
+// histories: they accept the derived rule, reject a full scan where it
+// differs, and skip instead of failing on bases they cannot trust.
+void TestReferenceChecks(const std::vector<Bytes>& fx) {
+  namespace ck = bk::check;
+  using R = ck::Result;
+#if ARIXV_PACK_FEATURES_ON
+  CHECK(ck::kOn);  // pack_feature_gate runs every decode with the checks
+#endif
+  // A framed module with at least four ID positions.
+  Bytes a;
+  std::vector<uint32_t> scan;
+  uint32_t smax = 0;
+  for (const Bytes& m : fx) {
+    std::vector<uint32_t> ids;
+    uint32_t mx = 0;
+    if (bk::ScanIds(m.data(), m.size(), &ids, &mx) && ids.size() >= 4 &&
+        (a.empty() || m.size() < a.size())) {
+      a = m;
+      scan = ids;
+      smax = mx;
+    }
+  }
+  CHECK(!a.empty());
+  const uint32_t bw = static_cast<uint32_t>(a.size() / 4 - 5);
+  std::vector<uint32_t> words(a.size() / 4);
+  std::memcpy(words.data(), a.data(), a.size());
+  const uint8_t* body = reinterpret_cast<const uint8_t*>(words.data() + 5);
+  auto max_at = [&](const std::vector<uint32_t>& ids) {
+    uint32_t mx = 0;
+    for (uint32_t p : ids) mx = std::max(mx, words[5 + p]);
+    return mx;
+  };
+  auto verify = [&](const std::vector<ck::Span>& spans,
+                    const std::vector<ck::Base>& bases,
+                    const std::vector<uint32_t>& ids, uint32_t mx,
+                    const uint8_t* b = nullptr) {
+    return ck::VerifyDerived(b ? b : body, bw, spans.data(), spans.size(),
+                             bases.data(), static_cast<uint32_t>(bases.size()),
+                             ids.data(), static_cast<uint32_t>(ids.size()), mx);
+  };
+  const ck::Base whole{scan.data(), static_cast<uint32_t>(scan.size()), bw};
+  // A literal span is a range scan; a copy inherits its base's positions.
+  CHECK(verify({{bw, ck::kLiteral, 0}}, {}, scan, smax) == R::kOk);
+  CHECK(verify({{bw, 0, 0}}, {whole}, scan, smax) == R::kOk);
+  CHECK(verify({{bw, 0, 0}}, {whole}, scan, smax + 1) == R::kMismatch);
+  std::vector<uint32_t> fewer(scan.begin() + 1, scan.end());
+  CHECK(verify({{bw, 0, 0}}, {whole}, fewer, max_at(fewer)) == R::kMismatch);
+  // A literal span from the middle of an instruction: the range walk, not
+  // the full scan's positions.
+  {
+    std::vector<uint32_t> want;
+    uint32_t mx = 0;
+    if (scan[0] == 0) {
+      want.push_back(0);
+      mx = words[5];
+    }
+    bk::ScanRange(body, 1, bw - 1, &want, &mx);
+    CHECK(verify({{1, 0, 0}, {bw - 1, ck::kLiteral, 0}}, {whole}, want, mx) ==
+          R::kOk);
+    if (want != scan) {
+      CHECK(verify({{1, 0, 0}, {bw - 1, ck::kLiteral, 0}}, {whole}, scan,
+                   smax) == R::kMismatch);
+    }
+  }
+  // A base whose positions are not its scan (a delta member's): the copy
+  // inherits exactly those, never the target's full scan.
+  {
+    std::vector<uint32_t> half;
+    for (size_t i = 0; i < scan.size(); i += 2) half.push_back(scan[i]);
+    const ck::Base hb{half.data(), static_cast<uint32_t>(half.size()), bw};
+    CHECK(verify({{bw, 0, 0}}, {hb}, half, max_at(half)) == R::kOk);
+    CHECK(verify({{bw, 0, 0}}, {hb}, scan, smax) == R::kMismatch);
+    // Two slots and a source offset.
+    const uint32_t cut = bw / 2;
+    std::vector<uint32_t> want;
+    for (uint32_t p : half) if (p < cut) want.push_back(p);
+    for (uint32_t p : scan) if (p >= cut) want.push_back(p);
+    CHECK(verify({{cut, 0, 0}, {bw - cut, 1, cut}}, {hb, whole}, want,
+                 max_at(want)) == R::kOk);
+  }
+  // A word patched to kMaxMapId or more stops being an ID position.
+  {
+    std::vector<uint32_t> patched = words;
+    patched[5 + scan[1]] = bk::kMaxMapId;
+    const uint8_t* pb = reinterpret_cast<const uint8_t*>(patched.data() + 5);
+    std::vector<uint32_t> want = scan;
+    want.erase(want.begin() + 1);
+    uint32_t mx = 0;
+    for (uint32_t p : want) mx = std::max(mx, patched[5 + p]);
+    CHECK(verify({{bw, 0, 0}}, {whole}, want, mx, pb) == R::kOk);
+    CHECK(verify({{bw, 0, 0}}, {whole}, scan, smax, pb) == R::kMismatch);
+  }
+  // A history that does not tile the body, or names a bad slot or source.
+  CHECK(verify({{bw - 1, ck::kLiteral, 0}}, {}, {}, 0) == R::kMismatch);
+  CHECK(verify({{bw, ck::kLiteral, 0}, {1, ck::kLiteral, 0}}, {}, scan,
+               smax) == R::kMismatch);
+  CHECK(verify({{bw, 1, 0}}, {whole}, scan, smax) == R::kMismatch);
+  CHECK(verify({{bw - 1, 0, 2}, {1, ck::kLiteral, 0}}, {whole}, scan, smax) ==
+        R::kMismatch);
+  // Untrusted bases: positions out of order, past the body, or in memory
+  // that the member's output overwrites.
+  {
+    std::vector<uint32_t> swapped = scan;
+    std::swap(swapped[0], swapped[1]);
+    const ck::Base sb{swapped.data(), static_cast<uint32_t>(swapped.size()), bw};
+    CHECK(verify({{bw, 0, 0}}, {sb}, {}, 0) == R::kSkipped);
+    std::vector<uint32_t> past = scan;
+    past.back() = bw;
+    const ck::Base pb{past.data(), static_cast<uint32_t>(past.size()), bw};
+    CHECK(verify({{bw, 0, 0}}, {pb}, {}, 0) == R::kSkipped);
+    const ck::Base ab{words.data() + 5 + bw / 2, 1, bw};
+    CHECK(verify({{bw, 0, 0}}, {ab}, {}, 0) == R::kSkipped);
+  }
+  // Non-delta members (including duplicates): the scan of their bytes.
+  const uint8_t* ap = a.data();
+  CHECK(ck::VerifyScanned(ap, a.size(), true, scan.data(),
+                          static_cast<uint32_t>(scan.size()), smax) == R::kOk);
+  CHECK(ck::VerifyScanned(ap, a.size(), true, fewer.data(),
+                          static_cast<uint32_t>(fewer.size()), smax) ==
+        R::kMismatch);
+  CHECK(ck::VerifyScanned(ap, a.size(), true, scan.data(),
+                          static_cast<uint32_t>(scan.size()), smax + 1) ==
+        R::kMismatch);
+  CHECK(ck::VerifyScanned(ap, a.size(), false, nullptr, 0, 0) ==
+        R::kMismatch);
+  const Bytes junk(a.size(), 0x41);
+  CHECK(ck::VerifyScanned(junk.data(), junk.size(), false, nullptr, 0, 0) ==
+        R::kOk);
+  CHECK(ck::VerifyScanned(junk.data(), junk.size(), true, nullptr, 0, 0) ==
+        R::kMismatch);
+}
+
+// Stage 2 against stage-1 scratch that a caller corrupted, entry by entry
+// (descriptor, bytes and ID positions at the reference layout of §6.6):
+// any status, but never a crash or a failed reference check. The pack has
+// stage-1 delta members whose positions are not their scan.
+void TestTamperedScratch() {
+  const std::vector<Bytes> in = Stage1ChainInputs();
+  std::vector<const Bytes*> ms;
+  for (const Bytes& b : in) ms.push_back(&b);
+  pk::EncodeParams p = Bulk(8, 400);
+  p.stage1_chains = 1;
+  const Bytes pack = MustEncode(ms, p);
+  const arixv_pack_info info = Inspect(pack);
+  CHECK(info.stage1_block_count > 0 && info.stage2_block_count > 0);
+  const auto mi = Modules(pack, info.module_count);
+  const size_t ss = static_cast<size_t>(info.scratch_size);
+  // Two scratch buffers at 64-aligned addresses, where the decoder lays
+  // out the slices: the clean stage-1 result, and a work copy to corrupt.
+  auto aligned = [](Bytes& b) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(b.data());
+    return b.data() + (((p + 63) & ~uintptr_t{63}) - p);
+  };
+  Bytes clean_buf(ss + 64), work_buf(ss + 64);
+  uint8_t* const clean = aligned(clean_buf);
+  uint8_t* const work = aligned(work_buf);
+  {
+    Bufs b = MakeBufs(pack);
+    CHECK(arixv_pack_reset_scratch(pack.data(), pack.size(), clean, ss) ==
+          ARIXV_STATUS_OK);
+    for (uint32_t i = 0; i < info.stage1_block_count; ++i) {
+      CHECK(Stage1(pack, i, &b.view, clean, ss) == ARIXV_STATUS_OK);
+    }
+  }
+  // Stage 2 of every block on `work`: the number of blocks that got past
+  // the record and descriptor checks, and whether all reproduced inputs.
+  int reached = 0, wrong = 0;
+  auto stage2_all = [&] {
+    Bufs b = MakeBufs(pack);
+    bool ok = true;
+    for (uint32_t j = 0; j < info.stage2_block_count; ++j) {
+      const arixv_status st = Stage2(pack, j, &b.view, work, ss);
+      if (st != ARIXV_STATUS_DEPENDENCY_INCOMPLETE) ++reached;
+      ok &= st == ARIXV_STATUS_OK;
+    }
+    for (size_t i = 0; ok && i < ms.size(); ++i) {
+      if (mi[i].stage == ARIXV_PACK_STAGE_2 && b.data[i] != *ms[i]) ok = false;
+    }
+    return ok;
+  };
+  std::memcpy(work, clean, ss);
+  CHECK(stage2_all());
+  reached = 0;
+  // Slice entries: a 24-byte descriptor (indexed, nids, size, max_id), the
+  // bytes padded to 8, then the positions. Offsets from the aligned base.
+  struct Entry {
+    size_t desc, ids;
+    uint32_t nids, body_words;
+  };
+  std::vector<Entry> entries;
+  for (size_t i = 0; i < ms.size(); ++i) {
+    const Bytes& m = *ms[i];
+    if (mi[i].stage != ARIXV_PACK_STAGE_1 || m.size() < 20) continue;
+    const uint8_t* it = std::search(clean, clean + ss, m.begin(), m.end());
+    CHECK(it != clean + ss);
+    const size_t at = static_cast<size_t>(it - clean);
+    CHECK(at >= 24 && at % 8 == 0);
+    uint32_t nids = 0;
+    uint64_t size = 0;
+    std::memcpy(&nids, clean + at - 20, 4);
+    std::memcpy(&size, clean + at - 16, 8);
+    CHECK(size == m.size() && nids >= 2);
+    entries.push_back({at - 24, at + ((m.size() + 7) & ~size_t{7}), nids,
+                       static_cast<uint32_t>(m.size() / 4 - 5)});
+  }
+  CHECK(!entries.empty());
+  auto put = [&](size_t at, uint32_t v) { std::memcpy(work + at, &v, 4); };
+  auto get = [&](size_t at) {
+    uint32_t v;
+    std::memcpy(&v, work + at, 4);
+    return v;
+  };
+  int runs = 0;
+  for (const Entry& e : entries) {
+    const size_t id0 = e.ids, id1 = e.ids + 4, idl = e.ids + 4 * (e.nids - 1);
+    const std::vector<std::function<void()>> edits = {
+        [&] {  // out of order
+          const uint32_t x = get(id0);
+          put(id0, get(id1));
+          put(id1, x);
+        },
+        [&] { put(id1, get(id0)); },          // repeated
+        [&] { put(idl, 0xffffffffu); },        // past the body
+        [&] { put(idl, e.body_words - 1); },   // the last word
+        [&] { put(id0, get(id0) + 1); },       // shifted
+        [&] { put(e.desc + 4, 0); },           // no IDs
+        [&] { put(e.desc + 4, e.body_words); },  // one per body word
+        [&] { put(e.desc + 16, 0); },          // max_id 0
+        [&] { put(e.desc + 16, bk::kMaxMapId - 1); },
+        [&] { put(e.desc, 0); },               // not indexed
+        [&] {  // an ID word of the bytes
+          put(e.desc + 24 + 20 + 4 * size_t{get(id0)}, 0x3ffffu);
+        },
+    };
+    for (const auto& edit : edits) {
+      std::memcpy(work, clean, ss);
+      edit();
+      wrong += stage2_all() ? 0 : 1;
+      ++runs;
+    }
+    const size_t span = e.ids + 4 * size_t{e.nids} - e.desc;
+    for (int r = 0; r < 200; ++r) {
+      std::memcpy(work, clean, ss);
+      work[e.desc + Rand() % span] ^= static_cast<uint8_t>(1 + Rand() % 255);
+      wrong += stage2_all() ? 0 : 1;
+      ++runs;
+    }
+  }
+  // Most corruptions reach the block decoder, and some change the result.
+  CHECK(reached > runs / 2 && wrong > 0);
+}
+
 void TestBulk(const std::vector<Bytes>& fx) {
   TestScanEquivalence(fx);
   const std::vector<Bytes> mods = ApiModules(fx);
@@ -1601,6 +1958,9 @@ void TestBulk(const std::vector<Bytes>& fx) {
   }
   TestBulkMalformed(fx);
   TestStage1Chains();
+  TestDupOfDeltaBase(fx);
+  TestReferenceChecks(fx);
+  TestTamperedScratch();
 }
 
 // ---- ARXP v1 golden vectors (tests/golden/pack, docs/format-arxp.md) ----
