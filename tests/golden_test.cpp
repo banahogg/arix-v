@@ -188,6 +188,9 @@ struct PackGoldenCase {
   // false: locked v1, reproduced with ARIXV_PACK_ENCODE_V1. true: provisional
   // v2, a snapshot of current output (ARIXV_PACK_ENCODE_BULK_ONLY), not a freeze.
   bool bulk = false;
+  // Internal v2 layout knob (stage-1 delta chains); such vectors are only
+  // decoded here, since the public encoder cannot reproduce them.
+  uint32_t stage1_chains = 0;
 };
 
 constexpr PackGoldenCase kPackGoldens[] = {
@@ -253,7 +256,7 @@ void CheckPackGolden(const std::filesystem::path& dir,
     for (const auto& d : data) fnv = Fnv1a(d.data(), d.size(), fnv);
     CHECK(fnv == c.input_fnv);
 #if ARIXV_ENCODER
-    if (path == 0 && c.warm && !c.reverse) {
+    if (path == 0 && c.warm && !c.reverse && c.stage1_chains == 0) {
       std::vector<const void*> ptrs(info.module_count);
       for (uint32_t i = 0; i < info.module_count; ++i) {
         ptrs[i] = data[i].empty() ? nullptr : data[i].data();

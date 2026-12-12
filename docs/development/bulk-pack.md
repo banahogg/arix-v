@@ -176,7 +176,8 @@ Measurements before the default changed used no flag for v1; use `--v1` now.
   derived, not rescanned, so they can differ from a full scan. Examples: a
   literal span that starts mid-instruction, or a copied word whose value
   crosses `2^18`. This is normative and exact, but it means an ID that was
-  missed is copied verbatim and patched rather than remapped.
+  missed is copied verbatim and patched rather than remapped. Stage-1 delta
+  members publish their derived positions to stage 2 as well.
 - **No overlapping outputs.** Outputs must not overlap each other or the
   input, because v2 reads earlier members back from their outputs.
 - **`BULK` encode cost.** `BULK` runs both encoders. An encoder-side

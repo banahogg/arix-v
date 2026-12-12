@@ -342,18 +342,23 @@ A **range scan** is the same walk over the body words `[a, a + n)` of a
 module being decoded. It starts with no imports known, and it stops at an
 instruction that does not fit the range.
 
-Each member's ID positions are:
-- **ARX2, duplicate, stored and stage-1 members:** the scan of their bytes.
-  Every member of a stored or coded stage-1 block is scanned when its
-  block is published.
-- **Delta members:** derived while decoding, not rescanned:
+Each member's ID positions depend only on how the member was coded, not
+on its stage or on which block uses it:
+- **Delta members:** derived while decoding, never rescanned:
   - each literal span contributes its range scan;
   - each copy span inherits its base's positions within the copied range,
     shifted to the target, and keeps those whose final word (after remap
     and patches) is below `2^18`.
 
   The result is ascending. It can differ from a full scan of the
-  rebuilt module. Encoder and decoder both derive it this way.
+  rebuilt module.
+- **All other members** (ARX2, duplicate, and members of stored blocks):
+  the scan of their bytes.
+
+This applies to stage-1 members too. A stage-1 block publishes each
+member's positions (§6.6): the scan for most members, but the derived
+positions for a delta member. Stage-2 blocks remap at exactly those
+positions.
 
 A member **can be a base** if its scan succeeded, or if it is a delta
 member. Its **`max_id`** is the largest word value at its ID positions (0
@@ -459,7 +464,8 @@ A command or ARX2 length that runs past the payload is `TRUNCATED`.
 Decoding follows §4.
 - **Stage 1:** each block writes its modules straight to their outputs.
   It then publishes, per module, the bytes and the ID positions (§6.2) in
-  its scratch slice.
+  its scratch slice. Delta members keep the positions they were decoded
+  with; the others are scanned.
 - **Stage 2:** the shared members are read from scratch, so stage-2 jobs
   may run on any thread in any order.
 
@@ -526,7 +532,10 @@ The v2 encoder:
    block, structural modules only, each within the v1 latency budget
    limit.
 3. **Stage 2:** the rest in similarity order, cut into about `P` blocks of
-   similar size within `max_block_bytes`.
+   similar size within `max_block_bytes`. They are planned against the
+   stage-1 members as the decoder publishes them: the encoder decodes each
+   coded stage-1 block, checks it, and takes the published ID positions
+   from the same function the decoder uses.
 4. **Members:** each is a duplicate, a delta or an ARX2 stream. A delta is
    kept only when its estimated command and residual cost beats the ARX2
    stream by a margin.

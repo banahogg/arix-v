@@ -201,6 +201,10 @@ void EnsureScanned(Member* m, OwnScan* storage) {
   m->max_id = max_id;
 }
 
+void PublishStage1(Member* m, OwnScan* storage) {
+  EnsureScanned(m, storage);
+}
+
 namespace {
 
 constexpr arixv_status kBad = ARIXV_STATUS_BAD_CONTAINER;

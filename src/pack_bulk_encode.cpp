@@ -10,8 +10,10 @@
 //  2. Similarity order: a maximum spanning forest over shared
 //     3-instruction n-grams, exact duplicates after their first occurrence.
 //  3. Layout: up to P/2 most-copied-from modules as single-module stage-1
-//     blocks; the rest in similarity order, cut into about P stage-2 blocks
-//     of similar byte size.
+//     blocks (or chained, EncodeParams::stage1_chains); the rest in
+//     similarity order, cut into about P stage-2 blocks of similar byte
+//     size. Each coded stage-1 block is decoded again, and stage 2 plans
+//     against the ID positions the decoder publishes (PublishStage1).
 //  4. Per member, in coding order: duplicate, delta (copy spans against up
 //     to kMaxBases earlier members, ID remap tables, sparse patches, literal
 //     spans into the block's shared ARX2 residual), or a standalone ARX2
@@ -987,16 +989,24 @@ bool Arx2Encode(const uint8_t* data, size_t size, std::vector<uint8_t>* out) {
 
 enum Kind : uint8_t { kEmpty, kDup, kDelta, kArx2 };
 
+// A stage-1 member's ID positions as the decoder publishes them.
+struct Published {
+  std::vector<uint32_t> ids;
+  uint32_t max_id = 0;
+};
+
 // Codes one block. `shared` are the stage-1 modules (global indices
-// [0, ns)); `members` the block's modules in coding order. Returns false
-// only on an internal error.
+// [0, ns)) and `published` their published positions; `members` the
+// block's modules in coding order. Returns false only on an internal error.
 bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
                  const std::vector<uint32_t>& shared,
+                 const std::vector<Published>& published,
                  const std::vector<uint32_t>& members,
                  std::vector<std::vector<uint8_t>>& arx2,
                  std::vector<uint8_t>* payload, EncodeStats* st) {
   const uint32_t ns = static_cast<uint32_t>(shared.size());
   const uint32_t m = static_cast<uint32_t>(members.size());
+  if (published.size() != ns) return false;
   Matcher matcher;
   std::vector<uint32_t> local_of(mods.size(), kNone);
   std::vector<uint32_t> visible;  // global index -> module
@@ -1006,7 +1016,7 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
     const Mod& sm = mods[shared[s]];
     local_of[shared[s]] = s;
     visible.push_back(shared[s]);
-    views[s] = {&sm, &sm.ids, sm.max_id};
+    views[s] = {&sm, &published[s].ids, published[s].max_id};
     matcher.AddBase(s, views[s]);
   }
   // Visible members by content hash, for duplicates.
@@ -1169,6 +1179,52 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
   return true;
 }
 
+// Decodes a coded stage-1 block with the decoder, checks that it
+// reproduces its modules, and appends each member's published ID positions
+// (PublishStage1) to `out`. Stage 2 then plans against exactly what the
+// decoder will give it. False on any mismatch (an encoder bug).
+bool PublishBlock(const std::vector<uint8_t>& payload, bool stored,
+                  const std::vector<uint32_t>& members,
+                  const ModuleView* modules, std::vector<Published>* out) {
+  const uint32_t n = static_cast<uint32_t>(members.size());
+  std::vector<std::vector<uint8_t>> bufs(n);
+  std::vector<uint8_t*> outs(n);
+  std::vector<uint64_t> sizes(n);
+  for (uint32_t j = 0; j < n; ++j) {
+    sizes[j] = modules[members[j]].size;
+    bufs[j].resize(static_cast<size_t>(sizes[j]) + 1);
+    outs[j] = bufs[j].data();
+  }
+  std::vector<Member> own;
+  std::vector<OwnScan> scans;
+  if (stored) {
+    own.assign(n, Member{});
+    scans.assign(n, OwnScan{});
+    for (uint32_t j = 0; j < n; ++j) {
+      own[j].bytes = modules[members[j]].data;
+      own[j].size = sizes[j];
+    }
+  } else if (DecodeBlock(payload.data(), payload.size(), sizes.data(),
+                         outs.data(), n, nullptr, 0, &own,
+                         &scans) != ARIXV_STATUS_OK) {
+    return false;
+  }
+  for (uint32_t j = 0; j < n; ++j) {
+    const ModuleView& v = modules[members[j]];
+    if (own[j].size != v.size ||
+        (v.size && std::memcmp(own[j].bytes, v.data, v.size) != 0)) {
+      return false;
+    }
+    PublishStage1(&own[j], &scans[j]);
+    if (!own[j].indexed) return false;  // stage-1 modules are structural
+    Published p;
+    p.ids.assign(own[j].ids, own[j].ids + own[j].nids);
+    p.max_id = own[j].max_id;
+    out->push_back(std::move(p));
+  }
+  return true;
+}
+
 }  // namespace
 
 arixv_status Encode(const ModuleView* modules, size_t count,
@@ -1194,6 +1250,7 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   // P/2 and a quarter of the set, each within (B - 1) * F bytes.
   std::vector<uint32_t> s1;
   std::vector<uint8_t> in_s1(count, 0);
+  uint64_t s1_limit = 0;
   if (par > 1 && count >= 4) {
     std::vector<uint64_t> support(count, 0);
     for (size_t i = 0; i < count; ++i) {
@@ -1210,6 +1267,7 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     want = std::min<uint64_t>(want, std::min<uint64_t>(count / 4, count - 1));
     const uint64_t floor_bytes = std::max<uint64_t>(largest, total / par);
     const uint64_t limit = ScalePct(floor_bytes, budget - 100);
+    s1_limit = limit;
     if (limit == 0) want = 0;
     for (size_t j = 0; j < count && s1.size() < want; ++j) {
       const uint32_t u = idx[j];
@@ -1224,6 +1282,44 @@ arixv_status Encode(const ModuleView* modules, size_t count,
                  ? modules[a].size > modules[b].size
                  : a < b;
     });
+  }
+  // Stage-1 blocks: one module each, or (stage1_chains) the stage-1 modules
+  // in similarity order cut into about that many blocks of similar size,
+  // each within the stage-1 limit. `s1_modules` is what stage 2 sees (§3.1).
+  std::vector<std::vector<uint32_t>> s1_blocks;
+  if (params.stage1_chains && !s1.empty()) {
+    std::vector<uint32_t> chain;
+    uint64_t chain_bytes = 0;
+    for (uint32_t u : ord.order) {
+      if (!in_s1[u]) continue;
+      chain.push_back(u);
+      chain_bytes += modules[u].size;
+    }
+    const uint64_t pieces =
+        std::min<uint64_t>(params.stage1_chains, chain.size());
+    const uint64_t target = std::max<uint64_t>(1, chain_bytes / pieces);
+    std::vector<uint32_t> cur;
+    uint64_t cur_bytes = 0;
+    for (uint32_t u : chain) {
+      const uint64_t sz = modules[u].size;
+      const bool by_policy = s1_blocks.size() + 1 < pieces &&
+                             cur_bytes + sz / 2 > target;
+      const bool by_limit = sz > s1_limit - std::min(cur_bytes, s1_limit);
+      if (!cur.empty() && (by_policy || by_limit)) {
+        s1_blocks.push_back(std::move(cur));
+        cur.clear();
+        cur_bytes = 0;
+      }
+      cur.push_back(u);
+      cur_bytes += sz;
+    }
+    if (!cur.empty()) s1_blocks.push_back(std::move(cur));
+  } else {
+    for (uint32_t u : s1) s1_blocks.push_back({u});
+  }
+  std::vector<uint32_t> s1_modules;
+  for (const std::vector<uint32_t>& b : s1_blocks) {
+    s1_modules.insert(s1_modules.end(), b.begin(), b.end());
   }
   // Stage 2: the rest in similarity order, about P blocks of similar size,
   // each within max_block_bytes.
@@ -1271,6 +1367,7 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     bool stored = false;
   };
   auto code = [&](const std::vector<uint32_t>& shared,
+                  const std::vector<Published>& published,
                   std::vector<uint32_t> members, Coded* c) {
     c->members = std::move(members);
     const uint64_t raw = bytes_of(c->members);
@@ -1278,7 +1375,8 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     c->stored = raw > max_coded;
     if (!c->stored) {
       EncodeStats bs;
-      if (!EncodeBlock(mods, ord, shared, c->members, arx2, &c->payload, &bs)) {
+      if (!EncodeBlock(mods, ord, shared, published, c->members, arx2,
+                       &c->payload, &bs)) {
         return false;
       }
       c->stored = c->payload.size() >= raw;
@@ -1306,19 +1404,27 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     }
     return true;
   };
-  std::vector<Coded> blocks(s1.size() + s2.size());
-  for (size_t i = 0; i < s1.size(); ++i) {
-    if (!code({}, {s1[i]}, &blocks[i])) return ARIXV_STATUS_INVALID_ARGUMENT;
-    st.stage1_bytes += modules[s1[i]].size;
+  // Stage 2 plans against the stage-1 members as the decoder publishes
+  // them (closed loop): each stage-1 block is decoded once it is coded.
+  const size_t nb1 = s1_blocks.size();
+  std::vector<Coded> blocks(nb1 + s2.size());
+  std::vector<Published> published;
+  for (size_t i = 0; i < nb1; ++i) {
+    st.stage1_bytes += bytes_of(s1_blocks[i]);
+    if (!code({}, {}, std::move(s1_blocks[i]), &blocks[i]) ||
+        !PublishBlock(blocks[i].payload, blocks[i].stored, blocks[i].members,
+                      modules, &published)) {
+      return ARIXV_STATUS_INVALID_ARGUMENT;
+    }
   }
   for (size_t i = 0; i < s2.size(); ++i) {
-    if (!code(s1, std::move(s2[i]), &blocks[s1.size() + i])) {
+    if (!code(s1_modules, published, std::move(s2[i]), &blocks[nb1 + i])) {
       return ARIXV_STATUS_INVALID_ARGUMENT;
     }
   }
   // Stage-2 blocks largest first (their payloads do not depend on order);
   // blocks are disjoint, so first members break ties.
-  std::sort(blocks.begin() + static_cast<std::ptrdiff_t>(s1.size()),
+  std::sort(blocks.begin() + static_cast<std::ptrdiff_t>(nb1),
             blocks.end(), [&](const Coded& a, const Coded& b) {
               const uint64_t sa = bytes_of(a.members), sb = bytes_of(b.members);
               return sa != sb ? sa > sb : a.members[0] < b.members[0];
@@ -1331,7 +1437,7 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     payloads.push_back(std::move(c.payload));
     stored.push_back(c.stored ? 1 : 0);
   }
-  st.stage1_blocks = static_cast<uint32_t>(s1.size());
+  st.stage1_blocks = static_cast<uint32_t>(nb1);
   st.stage2_blocks = static_cast<uint32_t>(s2.size());
   st.header_bytes = WriteContainer(kVersionBulk, 0, modules, count, layout,
                                    st.stage1_blocks, payloads, stored, out);

@@ -223,6 +223,12 @@ arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
 // Scans `m` once (bytes and size must be set) into `storage`.
 void EnsureScanned(Member* m, OwnScan* storage);
 
+// Sets the ID positions a decoded stage-1 member publishes to stage 2
+// (§6.2): the ones it was decoded with if it is a delta member, else the
+// scan of its bytes. The only definition of that rule: both decode paths
+// and the encoder's stage-2 planning call it.
+void PublishStage1(Member* m, OwnScan* storage);
+
 }  // namespace bulk
 }  // namespace pack
 }  // namespace v1

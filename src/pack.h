@@ -137,6 +137,12 @@ struct EncodeParams {
   // (v2 on ties); kBulkOnly always v2. The default here stays v1 for the
   // internal tests; the public arixv_pack_encode defaults to kBulkAuto.
   uint8_t bulk = 0;
+  // Version 2 layout knob (tests, fuzzing, experiments): 0 codes each
+  // stage-1 module as its own block. n >= 1 chains the stage-1 modules in
+  // similarity order, so later ones can be deltas of earlier ones, and cuts
+  // the chain into about n blocks of similar size, each within the stage-1
+  // size limit.
+  uint32_t stage1_chains = 0;
 };
 inline constexpr uint8_t kBulkOff = 0, kBulkAuto = 1, kBulkOnly = 2;
 struct EncodeStats {

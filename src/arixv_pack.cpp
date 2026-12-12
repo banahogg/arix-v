@@ -559,12 +559,13 @@ arixv_status BulkStage1(const uint8_t* in, const Header& h,
   const arixv_status st =
       BulkDecodeOne(in, h, block_index, outputs, nullptr, 0, &own, &scans);
   if (st != ARIXV_STATUS_OK) return st;
-  // Slice: each member's bytes and complete ID scan, in coding order.
+  // Slice: each member's bytes and published ID positions (§6.2), in
+  // coding order.
   const BlockMeta& blk = h.blocks[block_index];
   uint8_t* p = base + blk.slice_off;
   for (uint32_t j = 0; j < blk.count; ++j) {
     bulk::Member& m = own[j];
-    bulk::EnsureScanned(&m, &scans[j]);
+    bulk::PublishStage1(&m, &scans[j]);
     const uint64_t size = m.size;
     const BulkDesc d{m.indexed ? 1u : 0u, m.indexed ? m.nids : 0u, size,
                      m.max_id, 0};
@@ -633,7 +634,7 @@ arixv_status BulkDecodeAll(const uint8_t* in, const Header& h,
                                           &s1own[b], &s1scans[b]);
     if (st != ARIXV_STATUS_OK) return st;
     for (size_t j = 0; j < s1own[b].size(); ++j) {
-      bulk::EnsureScanned(&s1own[b][j], &s1scans[b][j]);
+      bulk::PublishStage1(&s1own[b][j], &s1scans[b][j]);
       shared.push_back(s1own[b][j]);
     }
   }

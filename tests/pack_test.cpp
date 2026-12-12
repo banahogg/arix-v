@@ -109,6 +109,42 @@ Bytes ShaderLike(uint32_t seed, bool framed = false) {
   return Module(b, 0x00010300u, (8u << 16) | 11u, 17);
 }
 
+// ShaderLike(seed, true) with an OpenCL.DebugInfo.100 import (%40) and
+// one of two runs of debug instructions after its OpStore. A delta of one
+// variant from the other codes its own run as a literal span. A range scan
+// (§6.2) does not know the import there, so it lists no operands after the
+// set, and the member's ID positions omit operand IDs that its full scan
+// lists.
+Bytes ShaderLikeDebug(uint32_t seed, int run) {
+  const Bytes s = ShaderLike(seed, true);
+  std::vector<uint32_t> import = {Op(11, 8), 40};
+  AppendString("OpenCL.DebugInfo.100", import);
+  std::vector<uint32_t> calls;
+  if (run == 1) {
+    // DebugTypeVector %41 %6 4; DebugTypeBasic %42 %13 %13 3;
+    // DebugCompilationUnit %43 65536 4 %13 5.
+    calls = {Op(12, 7), 2, 41, 40, 6, 6, 4,
+             Op(12, 8), 2, 42, 40, 2, 13, 13, 3,
+             Op(12, 9), 2, 43, 40, 1, 65536, 4, 13, 5};
+  } else {
+    // Word counts unlike run 1's, so neither run copies from the other:
+    // DebugTypeArray %41 %6 %13 x4; DebugTypeFunction %42 0 %2 %6 %7 %6 %7;
+    // DebugTypeArray %43 %7 %13 x6.
+    calls = {Op(12, 10), 2, 41, 40, 5, 6, 13, 13, 13, 13,
+             Op(12, 11), 2, 42, 40, 8, 0, 2, 6, 7, 6, 7,
+             Op(12, 12), 2, 43, 40, 5, 7, 13, 13, 13, 13, 13, 13};
+  }
+  // Body word 8 follows OpCapability and the GLSL.std.450 import.
+  Bytes out(s.begin(), s.begin() + 20 + 4 * 8);
+  for (uint32_t w : import) AppendWord(w, out);
+  out.insert(out.end(), s.begin() + 20 + 4 * 8, s.end() - 8);
+  for (uint32_t w : calls) AppendWord(w, out);
+  out.insert(out.end(), s.end() - 8, s.end());  // OpReturn, OpFunctionEnd
+  const uint32_t bound = 44;
+  for (int i = 0; i < 4; ++i) out[12 + i] = static_cast<uint8_t>(bound >> (8 * i));
+  return out;
+}
+
 Bytes HeaderOnly() { return Module({}, 0x00010000u, 0, 1); }
 
 Bytes Swapped(const Bytes& m) {
@@ -210,7 +246,8 @@ Bytes MustEncode(const std::vector<const Bytes*>& ms,
   CHECK(pk::Encode(v.data(), v.size(), p, &out, stats) == ARIXV_STATUS_OK);
   CHECK(pk::Encode(v.data(), v.size(), p, &again, nullptr) == ARIXV_STATUS_OK);
   CHECK(again == out);
-  if ((p.codec_flags & pk::kCodecWarm) && !p.reverse_coding_order) {
+  if ((p.codec_flags & pk::kCodecWarm) && !p.reverse_coding_order &&
+      p.stage1_chains == 0) {
     std::vector<const void*> ptrs;
     std::vector<size_t> sizes;
     for (const Bytes* m : ms) {
@@ -1282,6 +1319,47 @@ void TestVersionPolicy(const std::vector<const Bytes*>& ms) {
   }
 }
 
+// Two families, each two debug variants (ShaderLikeDebug), renumbered
+// copies of both and an exact copy of each. With stage-1 chains one variant
+// is a stage-1 delta member of the other; stage-2 copies from it remap
+// words that the full scan lists as IDs but its ID positions (§6.2) do not,
+// and a stage-2 member duplicates it.
+std::vector<Bytes> Stage1ChainInputs() {
+  std::vector<Bytes> v;
+  for (uint32_t seed : {0u, 1u}) {
+    const Bytes s = ShaderLikeDebug(seed, 1);
+    const Bytes x = ShaderLikeDebug(seed, 2);
+    v.push_back(s);
+    v.push_back(x);
+    for (uint32_t d : {5u, 9u, 13u}) {
+      v.push_back(Renumber(s, d));
+      v.push_back(Renumber(x, d));
+    }
+    v.push_back(s);
+    v.push_back(x);
+  }
+  return v;
+}
+
+// Regression test for the stage-1 publish mismatch
+// (docs/development/pack-algorithm-next-steps.md): stage-2 blocks copied
+// from stage-1 delta members with the positions of a full scan, while the
+// decoder published the positions the members were decoded with. Packs
+// decoded to the wrong bytes with status OK.
+void TestStage1Chains() {
+  const std::vector<Bytes> in = Stage1ChainInputs();
+  std::vector<const Bytes*> ms;
+  for (const Bytes& b : in) ms.push_back(&b);
+  for (uint32_t chains : {1u, 2u}) {
+    pk::EncodeParams p = Bulk(8, 400);
+    p.stage1_chains = chains;
+    pk::EncodeStats st;
+    const Bytes pack = MustEncode(ms, p, &st);
+    CHECK(st.stage1_blocks > 0 && st.stage1_blocks <= chains);
+    MustRoundTrip(ms, pack);
+  }
+}
+
 void TestBulk(const std::vector<Bytes>& fx) {
   TestScanEquivalence(fx);
   const std::vector<Bytes> mods = ApiModules(fx);
@@ -1444,6 +1522,7 @@ void TestBulk(const std::vector<Bytes>& fx) {
     CHECK(bad == 0);
   }
   TestBulkMalformed(fx);
+  TestStage1Chains();
 }
 
 // ---- ARXP v1 golden vectors (tests/golden/pack, docs/format-arxp.md) ----
@@ -1454,7 +1533,9 @@ void TestBulk(const std::vector<Bytes>& fx) {
 // to the inputs.
 struct PackGoldenCase {
   const char* file;
-  int inputs;  // 0: ARX2 goldens; 1: variant families; 2: mixed; 3: noise
+  // 0: ARX2 goldens; 1: variant families; 2: mixed; 3: noise; 4: bulk
+  // coverage; 5: stage-1 chains (Stage1ChainInputs)
+  int inputs;
   uint32_t parallelism, budget;
   bool reverse, warm, fast;
   // Expected: file size, FNV-1a 64 of the file and of the concatenated
@@ -1463,6 +1544,7 @@ struct PackGoldenCase {
   uint64_t file_fnv, input_fnv;
   uint32_t modules, s1, s2, stored;
   bool bulk = false;  // ARXP v2 (EncodeParams::bulk = kBulkOnly)
+  uint32_t stage1_chains = 0;  // EncodeParams::stage1_chains (v2)
 };
 
 constexpr PackGoldenCase kPackGoldens[] = {
@@ -1472,6 +1554,7 @@ constexpr PackGoldenCase kPackGoldens[] = {
 std::vector<Bytes> PackGoldenInputs(int which, const std::vector<Bytes>& g) {
   std::vector<Bytes> v;
   if (which == 0) return g;
+  if (which == 5) return Stage1ChainInputs();
   // g: [empty, random, bytes, minimal, swapped, rich, unknown, large]
   for (uint32_t seed = 0; seed < 4; ++seed) {
     const Bytes base = ShaderLike(seed);
@@ -1544,6 +1627,7 @@ pk::EncodeParams PackGoldenParams(const PackGoldenCase& c) {
   p.codec_flags = static_cast<uint8_t>((c.warm ? pk::kCodecWarm : 0) |
                                        (c.fast ? pk::kCodecFastDecode : 0));
   if (c.bulk) p.bulk = pk::kBulkOnly;
+  p.stage1_chains = c.stage1_chains;
   return p;
 }
 
@@ -1561,7 +1645,7 @@ void TestPackGoldens(const std::string& golden_dir, bool write) {
         "    // file, inputs, parallelism, budget, reverse, warm, fast, size, "
         "file FNV-1a,\n"
         "    // input FNV-1a, modules, stage-1 blocks, stage-2 blocks, stored "
-        "blocks,\n    // bulk (ARXP v2)\n");
+        "blocks,\n    // bulk (ARXP v2), stage-1 chains\n");
   }
   struct {
     uint64_t delta = 0, dup = 0, arx2 = 0, multi_base = 0, remap = 0,
@@ -1585,14 +1669,14 @@ void TestPackGoldens(const std::string& golden_dir, bool write) {
               static_cast<std::streamsize>(enc.size()));
       std::printf(
           "    {\"%s\", %d, %u, %u, %s, %s, %s, %zu, 0x%016llxull, "
-          "0x%016llxull, %u, %u, %u, %u, %s},\n",
+          "0x%016llxull, %u, %u, %u, %u, %s, %u},\n",
           c.file, c.inputs, c.parallelism, c.budget,
           c.reverse ? "true" : "false", c.warm ? "true" : "false",
           c.fast ? "true" : "false", enc.size(),
           static_cast<unsigned long long>(pk::Fnv1a(enc.data(), enc.size())),
           static_cast<unsigned long long>(in_fnv), info.module_count,
           info.stage1_block_count, info.stage2_block_count, st.stored_blocks,
-          c.bulk ? "true" : "false");
+          c.bulk ? "true" : "false", c.stage1_chains);
       std::fprintf(stderr,
                    "%s: v%u delta %u dup %u arx2 %u multi-base %u remap %u "
                    "patches %llu residual words %llu\n",
