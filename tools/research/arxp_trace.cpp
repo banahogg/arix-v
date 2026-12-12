@@ -356,11 +356,15 @@ class BlockReader {
     pos_ += static_cast<size_t>(len);
     return q;
   }
+  // Each symbol's cost is summed from zero over its own bits, so it does
+  // not depend on the size of the running total.
   uint32_t Code(Field f) {
-    const double before = c_->bits;
+    const double total = c_->bits;
+    c_->bits = 0;
     const uint32_t v = CodeField(*c_, md_, f, 0);
     Symbol s;
-    s.bits = c_->bits - before;
+    s.bits = c_->bits;
+    c_->bits = total + s.bits;
     s.value = v;
     s.member = cur_member_;
     s.field = f;
@@ -587,17 +591,16 @@ bool BlockReader::Delta(uint32_t mi, uint64_t g, std::string* err) {
       uint64_t off = 0;
       for (uint32_t i = 0; i < np; ++i) {
         Patch pt;
-        double b0 = c_->bits;
         const uint64_t skip = Code(kPatchSkip);
         off = i == 0 ? skip : off + skip + 1;
         if (off >= len) return Fail(err, "bad patch offset");
-        pt.pos_bits = c_->bits - b0;
-        b0 = c_->bits;
+        pt.pos_bits = t_.symbols.back().bits;
         pt.same_delta = Code(kPatchSameDelta) != 0;
+        pt.value_bits = t_.symbols.back().bits;
         if (!pt.same_delta) {
           sl.pdelta = static_cast<uint32_t>(bulk::UnZigZag(Code(kPatchDelta)));
+          pt.value_bits += t_.symbols.back().bits;
         }
-        pt.value_bits = c_->bits - b0;
         pt.off = static_cast<uint32_t>(off);
         uint8_t* w = dst + 4 * static_cast<size_t>(off);
         pt.base_word = Load32(sb + 4 * (size_t{src} + off));
@@ -1117,9 +1120,9 @@ Reconciliation Reconcile(const Trace& t) {
       Models md{};
       for (uint32_t s = b.first_symbol; s < b.first_symbol + b.num_symbols; ++s) {
         const Symbol& sym = t.symbols[s];
-        const double before = enc.bits;
+        enc.bits = 0;  // summed from zero, like the reader
         CodeField(enc, md, sym.field, sym.value);
-        if (std::fabs((enc.bits - before) - sym.bits) > 1e-9) {
+        if (std::fabs(enc.bits - sym.bits) > 1e-9) {
           ++r.symbol_cost_mismatches;
         }
       }
@@ -1156,16 +1159,21 @@ void detail::BuildRemapTable(const Trace& t, uint32_t bi,
 }
 
 // ---- Patch-value replay ------------------------------------------------------------------
+// Only this function reads the trace on a predictor's behalf. It hands out
+// value types built from decoder-available state, in decode order.
 PatchScore ScorePatchValues(const Trace& t, PatchPredictor& p,
-                            size_t max_candidates) {
+                            const PatchScoreOptions& opts) {
+  const size_t max_candidates = opts.max_candidates;
   PatchScore sc;
   sc.predictor = p.Name();
   sc.hits.assign(max_candidates, 0);
-  std::vector<uint32_t> cands(max_candidates + 8), kept;
+  std::vector<uint32_t> cands(max_candidates + 8), kept, base_keys;
+  std::vector<IdPair> pairs;
+  bool offered = false, per_patch_equal = true;
   for (uint32_t bi = 0; bi < t.blocks.size(); ++bi) {
     const Block& blk = t.blocks[bi];
     if (blk.stored) continue;
-    p.BeginBlock(t, bi);
+    p.BeginBlock(bi);
     // Fresh models per block, like the command stream.
     Models md{};
     std::vector<Prob> rank(2 * max_candidates);
@@ -1176,8 +1184,14 @@ PatchScore ScorePatchValues(const Trace& t, PatchPredictor& p,
          ++mi) {
       const Member& m = t.members[mi];
       if (m.kind != Kind::kDelta) continue;
-      p.BeginMember(t, mi);
+      base_keys.clear();
+      for (uint32_t b = m.first_base; b < m.first_base + m.num_bases; ++b) {
+        base_keys.push_back(t.bases[b].member);
+      }
+      p.BeginMember({bi, mi, m.num_bases, base_keys.data()});
       std::vector<uint32_t> pdelta(m.num_bases, 0);
+      const uint32_t* body = reinterpret_cast<const uint32_t*>(
+                                 t.modules[m.module].data()) + 5;
       for (uint32_t s = m.first_span; s < m.first_span + m.num_spans; ++s) {
         const Span& sp = t.spans[s];
         if (!sp.copy) continue;
@@ -1193,13 +1207,12 @@ PatchScore ScorePatchValues(const Trace& t, PatchPredictor& p,
           sc.id_patches += pt.at_id;
           base_bits += pt.value_bits;
           PatchContext c;
-          c.trace = &t;
           c.block = bi;
           c.member = mi;
-          c.span = s;
-          c.patch = pi;
-          c.slot = sp.slot;
           c.base_member = b.member;
+          c.span_in_member = s - m.first_span;
+          c.patch_in_span = pi - sp.first_patch;
+          c.slot = sp.slot;
           c.dst = sp.at + pt.off;
           c.base_value = pt.base_word;
           c.mapped = pt.mapped;
@@ -1222,10 +1235,12 @@ PatchScore ScorePatchValues(const Trace& t, PatchPredictor& p,
             if (std::find(kept.begin(), kept.end(), v) != kept.end()) continue;
             kept.push_back(v);
           }
+          offered |= !kept.empty();
+          CostCoder pc;  // this patch's bits, summed from zero
           bool hit = false;
           for (size_t k = 0; k < kept.size(); ++k) {
             const int bit = kept[k] == pt.actual ? 1 : 0;
-            cc.Bit(rank[(pt.at_id ? max_candidates : 0) + k], bit);
+            pc.Bit(rank[(pt.at_id ? max_candidates : 0) + k], bit);
             if (bit) {
               ++sc.hits[k];
               hit = true;
@@ -1236,32 +1251,60 @@ PatchScore ScorePatchValues(const Trace& t, PatchPredictor& p,
             ++sc.escapes;
             const uint32_t delta = pt.actual - pt.mapped;
             const int same = delta == pdelta[sp.slot] ? 1 : 0;
-            cc.Bit(md.patch_same_delta, same);
+            // Same order and models as the pack: the escape alone costs
+            // the coded symbols' bits.
+            CostCoder s1;
+            s1.Bit(md.patch_same_delta, same);
+            pc.bits += s1.bits;
             if (!same) {
-              CodeFull(cc, md.patch_delta,
+              CostCoder s2;
+              CodeFull(s2, md.patch_delta,
                        bulk::ZigZag(static_cast<int32_t>(delta)));
+              pc.bits += s2.bits;
             }
           }
+          cc.bits += pc.bits;
+          if (pc.bits != pt.value_bits) per_patch_equal = false;
           pdelta[sp.slot] = pt.actual - pt.mapped;
           p.Learn(c, pt.actual);
         }
-        p.ObserveSpan(t, mi, s);
+        // The finished span: its inherited ID positions, final values.
+        pairs.clear();
+        for (uint32_t i = sp.ib; i < sp.ie; ++i) {
+          const uint32_t src = bm.ids[i];
+          pairs.push_back({bbody[src], body[sp.at + (src - sp.src)]});
+        }
+        SpanObservation ob;
+        ob.block = bi;
+        ob.member = mi;
+        ob.base_member = b.member;
+        ob.span_in_member = s - m.first_span;
+        ob.slot = sp.slot;
+        ob.at = sp.at;
+        ob.len = sp.len;
+        ob.num_pairs = pairs.size();
+        ob.pairs = pairs.data();
+        p.ObserveSpan(ob);
       }
     }
     if (!block_patches) continue;
     ++sc.blocks_with_patches;
     sc.baseline_bits += base_bits;
-    sc.new_bits += cc.bits;
-    sc.signal_bits += 1;
-    const double est_bits = blk.cmd_model_bits - base_bits + cc.bits + 1;
-    const double est_bytes =
-        static_cast<double>(blk.cmd_bytes) + (est_bits - blk.cmd_model_bits) / 8;
-    sc.framing_bytes +=
-        static_cast<int64_t>(VarSize(static_cast<uint64_t>(
-            est_bytes > 0 ? std::ceil(est_bytes) : 0))) -
-        static_cast<int64_t>(VarSize(blk.cmd_bytes));
+    sc.replay_bits += cc.bits;
+    if (opts.as_format_option) {
+      sc.mode_signal_bits += 1;
+      const double est_bits = blk.cmd_model_bits - base_bits + cc.bits + 1;
+      const double est_bytes = static_cast<double>(blk.cmd_bytes) +
+                               (est_bits - blk.cmd_model_bits) / 8;
+      sc.framing_bytes +=
+          static_cast<int64_t>(VarSize(static_cast<uint64_t>(
+              est_bytes > 0 ? std::ceil(est_bytes) : 0))) -
+          static_cast<int64_t>(VarSize(blk.cmd_bytes));
+    }
   }
-  sc.net_bytes = (sc.baseline_bits - sc.new_bits - sc.signal_bits) / 8 -
+  sc.baseline_reproduced = !offered && per_patch_equal;
+  sc.coding_saving_bytes = (sc.baseline_bits - sc.replay_bits) / 8;
+  sc.net_bytes = sc.coding_saving_bytes - sc.mode_signal_bits / 8 -
                  static_cast<double>(sc.framing_bytes);
   return sc;
 }
@@ -1277,7 +1320,7 @@ class NullPredictor : public PatchPredictor {
 class LearnedMapPredictor : public PatchPredictor {
  public:
   const char* Name() const override { return "learned-map"; }
-  void BeginMember(const Trace&, uint32_t) override {
+  void BeginMember(const MemberStart&) override {
     map_.clear();
     have_last_ = false;
   }
@@ -1299,19 +1342,9 @@ class LearnedMapPredictor : public PatchPredictor {
     last_ = actual;
     have_last_ = true;
   }
-  void ObserveSpan(const Trace& t, uint32_t mi, uint32_t s) override {
-    // Every inherited ID position of the finished span, final values.
-    const Member& m = t.members[mi];
-    const Span& sp = t.spans[s];
-    const Base& b = t.bases[m.first_base + sp.slot];
-    const Member& bm = t.members[b.member];
-    const uint32_t* bbody = reinterpret_cast<const uint32_t*>(
-                                t.modules[bm.module].data()) + 5;
-    const uint32_t* body = reinterpret_cast<const uint32_t*>(
-                               t.modules[m.module].data()) + 5;
-    for (uint32_t i = sp.ib; i < sp.ie; ++i) {
-      const uint32_t src = bm.ids[i];
-      map_[Key(b.member, bbody[src])] = body[sp.at + (src - sp.src)];
+  void ObserveSpan(const SpanObservation& ob) override {
+    for (size_t i = 0; i < ob.num_pairs; ++i) {
+      map_[Key(ob.base_member, ob.pairs[i].base_value)] = ob.pairs[i].final_value;
     }
   }
 
@@ -1431,8 +1464,11 @@ void Fields(const Trace& t, Report* out) {
       "bound for context models (oracle)");
 }
 
-void PatchExperiment(const Trace& t, PatchPredictor& p, Report* out) {
-  const PatchScore s = ScorePatchValues(t, p);
+void PatchExperiment(const Trace& t, PatchPredictor& p, bool format_option,
+                     Report* out) {
+  PatchScoreOptions opts;
+  opts.as_format_option = format_option;
+  const PatchScore s = ScorePatchValues(t, p, opts);
   Row(out, "patches", CostKind::kActualBytes, static_cast<double>(s.patches), "count");
   Row(out, "patches_at_id", CostKind::kActualBytes, static_cast<double>(s.id_patches), "count");
   for (size_t k = 0; k < s.hits.size(); ++k) {
@@ -1441,16 +1477,31 @@ void PatchExperiment(const Trace& t, PatchPredictor& p, Report* out) {
   }
   Row(out, "escapes", CostKind::kEstimate, static_cast<double>(s.escapes), "count");
   Row(out, "baseline_patch_values", CostKind::kModelBits, s.baseline_bits / 8, "bytes");
-  Row(out, "new_patch_values", CostKind::kEstimate, s.new_bits / 8, "bytes");
-  Row(out, "signal", CostKind::kEstimate, s.signal_bits / 8, "bytes");
-  Row(out, "framing_change", CostKind::kEstimate, static_cast<double>(s.framing_bytes), "bytes");
-  Row(out, "net_saving", CostKind::kEstimate, s.net_bytes, "bytes");
+  Row(out, "replayed_patch_values", CostKind::kEstimate, s.replay_bits / 8, "bytes");
+  Row(out, "coding_saving", CostKind::kEstimate, s.coding_saving_bytes, "bytes");
+  if (!format_option) {
+    Row(out, "baseline_reproduced", CostKind::kCount,
+        s.baseline_reproduced ? 1 : 0, "count");
+    out->notes.push_back(
+        "baseline reconciliation: replays the pack's own patch-value coding; "
+        "baseline_reproduced is 1 when every patch's replayed cost equals "
+        "its coded cost exactly and no candidate was offered. No "
+        "format change is proposed, so no signalling or framing applies");
+    return;
+  }
+  Row(out, "hypothetical.mode_signal", CostKind::kEstimate,
+      s.mode_signal_bits / 8, "bytes");
+  Row(out, "hypothetical.framing_change", CostKind::kEstimate,
+      static_cast<double>(s.framing_bytes), "bytes");
+  Row(out, "net_saving_if_adopted", CostKind::kEstimate, s.net_bytes, "bytes");
   out->notes.push_back(
       "replaces fields patch_same_delta and patch_delta; patch positions and "
       "everything else are unchanged");
   out->notes.push_back(
-      "signal: one mode bit per coded block with patches; framing_change: "
-      "change in command-length varints from the estimated stream sizes");
+      "hypothetical: costs of adopting this coding as a format option, one "
+      "mode bit per coded block with patches and the change in "
+      "command-length varints from the estimated stream sizes; "
+      "net_saving_if_adopted = coding_saving - mode_signal - framing_change");
 }
 
 void IdSites(const Trace& t, Report* out) {
@@ -1570,10 +1621,10 @@ bool RunExperiment(const Trace& t, const std::string& name, Report* out) {
     Fields(t, out);
   } else if (name == "patch-null") {
     auto p = MakeNullPredictor();
-    PatchExperiment(t, *p, out);
+    PatchExperiment(t, *p, /*format_option=*/false, out);
   } else if (name == "patch-learned") {
     auto p = MakeLearnedMapPredictor();
-    PatchExperiment(t, *p, out);
+    PatchExperiment(t, *p, /*format_option=*/true, out);
   } else if (name == "id-sites") {
     IdSites(t, out);
   } else if (name == "residual-context") {

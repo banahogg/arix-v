@@ -46,7 +46,7 @@ def main(paths):
         return "-" if v is None else f"{100.0 * v / t['pack']:.2f}%"
 
     cols = ["trace", "pack", "cmd", "remap", "spans", "patch pos", "patch val",
-            "residual", "arx2", "learned net", "residual oracle Δ"]
+            "residual", "arx2", "learned net if adopted", "residual oracle Δ"]
     print("| " + " | ".join(cols) + " |")
     print("|" + "---|" * len(cols))
     for t in traces:
@@ -60,7 +60,7 @@ def main(paths):
             pct(t, val(t, a, "cmd_group.patch_val")),
             pct(t, val(t, a, "residual_streams")),
             pct(t, val(t, a, "arx2_member_streams")),
-            pct(t, val(t, "patch-learned", "net_saving")),
+            pct(t, val(t, "patch-learned", "net_saving_if_adopted")),
             pct(t, val(t, "residual-context", "difference")),
         ]
         print("| " + " | ".join(row) + " |")

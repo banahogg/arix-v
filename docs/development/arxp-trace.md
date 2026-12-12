@@ -86,8 +86,9 @@ stderr at exit. Keep traces under `build/` and out of commits.
 ## What a trace holds
 
 Except for `Oracle`, everything below is available to the decoder once the
-corresponding item has been decoded. Replay APIs enforce the order in which
-it becomes available (see [Replay](#replay)).
+corresponding item has been decoded. The records themselves are offline data
+with full lookahead; predictors never see them directly (see
+[Replay](#replay)).
 
 | Record | Fields |
 |---|---|
@@ -138,28 +139,59 @@ required to hold.
 - **`ForEachIdSite(trace, f)`** visits every inherited ID position of every
   copy span in decode order. For each position, it reports the base
   instruction's opcode and word index, the base value, the remapped value,
-  the final value and the patch index (if any).
-- **`PatchPredictor`** is the interface for patch-value experiments.
-  - `Predict(PatchContext)` returns ranked candidates. The context contains
-    only what the decoder has when it reads the value: the coded patch
-    position, the base and remapped words, the slot's last delta, the
-    instruction context, and everything decoded earlier through the trace's
-    earlier records.
-  - `Learn(ctx, actual)` reveals the value after the prediction.
-  - `ObserveSpan` reveals a finished span's ID positions.
-- **`ScorePatchValues`** codes each patch value as an adaptive unary rank
-  among the candidates, with fresh models per block. On a miss, it escapes to
-  the baseline coding (same-delta flag, then zig-zag delta, with the
-  baseline's models). The report includes:
-  - the baseline cost of the replaced fields (`model`);
-  - the new cost (`estimate`);
-  - one mode bit per block with patches (signalling);
-  - the change in command-length varints (framing);
-  - the net saving as a share of the whole pack.
+  the final value and the patch index (if any). It is an offline analysis
+  helper with full access to the trace, not a predictor interface.
+- **`PatchPredictor`** is the interface for patch-value experiments. It is
+  causal by construction: no callback receives the `Trace`, a record index
+  into it or oracle data, only value types that `ScorePatchValues` builds
+  from decoder-available state. Block, member and base numbers are opaque
+  keys. The calls, in decode order, are:
+  - `BeginBlock(block)` for each coded block;
+  - `BeginMember(MemberStart)` for each delta member, with the keys of its
+    bases;
+  - `Predict(PatchContext)` for each patch value, which returns ranked
+    candidates. The context holds what the decoder has when it reads the
+    value: the coded patch position, the base and remapped words, the slot's
+    last delta, and the base instruction's opcode and operand word;
+  - `Learn(ctx, actual)` right after `Predict`, which reveals the value;
+  - `ObserveSpan(SpanObservation)` after a copy span's last patch, with the
+    span's inherited ID positions as (base value, final value) pairs.
 
-  A predictor that never predicts reproduces the baseline exactly. The
-  `patch-null` experiment checks this, and the tests assert it on every
-  trace.
+  Anything else a predictor uses has to come from what it was given and
+  learned earlier. The test suite's lookahead check records every predictor
+  input. It then changes, in a copy of the trace, everything the decoder has
+  not seen when it reads patch k: that value and all later ones, the rest of
+  its member, every later member and the oracle. The check requires every
+  input up to and including `Predict(k)` to be unchanged, at three cut
+  points per trace. A deliberately injected leak (the actual delta in
+  `PatchContext::pdelta`, or a span observation sent before its patches)
+  fails it.
+- **`ScorePatchValues(trace, predictor, PatchScoreOptions)`** codes each
+  patch value as an adaptive unary rank among the candidates, with fresh
+  models per block. On a miss, it escapes to the baseline coding (same-delta
+  flag, then zig-zag delta, with the baseline's models). It keeps two
+  results apart:
+  - **The coding comparison.** `baseline_bits` (`model`) is the cost of the
+    replaced fields in the pack, and `replay_bits` (`estimate`) is their cost
+    under the experiment's coding; `coding_saving_bytes` is the difference.
+    `baseline_reproduced` is true when no candidate was offered and every
+    patch's replayed cost equals its coded cost exactly. Both costs are
+    summed from zero over the same bits, so the check needs no tolerance.
+  - **Hypothetical format overhead.** This applies only with
+    `as_format_option` (the default). It adds one mode bit per coded block
+    with patches (`mode_signal_bits`) and the change in command-length
+    varints (`framing_bytes`). `net_bytes` is the coding saving minus both.
+    Without the option, both are zero and `net_bytes` equals the coding
+    saving.
+
+The `patch-null` experiment is baseline reconciliation. It runs the null
+predictor without the format option and reports `baseline_reproduced` (1),
+`coding_saving` (0) and no hypothetical rows. Proposals such as
+`patch-learned` report `coding_saving`, `hypothetical.mode_signal`,
+`hypothetical.framing_change` and `net_saving_if_adopted` (the first minus
+the other two), in text and `--json` output alike. The tests assert these
+identities, exact baseline reproduction and the absence of hypothetical rows
+in the reconciliation.
 
 To add a predictor, subclass `PatchPredictor`:
 
@@ -167,17 +199,28 @@ To add a predictor, subclass `PatchPredictor`:
 class MyPredictor : public arixv_trace::PatchPredictor {
  public:
   const char* Name() const override { return "mine"; }
+  void BeginMember(const arixv_trace::MemberStart&) override { seen_.clear(); }
   size_t Predict(const arixv_trace::PatchContext& c, uint32_t* out, size_t max) override {
-    out[0] = c.mapped + c.pdelta;  // the baseline's "same delta", as rank 0
-    return max ? 1 : 0;
+    size_t n = 0;
+    const auto it = seen_.find(c.base_value);  // learned from finished spans
+    if (it != seen_.end() && n < max) out[n++] = it->second;
+    if (n < max) out[n++] = c.mapped + c.pdelta;  // the baseline's "same delta"
+    return n;
   }
+  void ObserveSpan(const arixv_trace::SpanObservation& o) override {
+    for (size_t i = 0; i < o.num_pairs; ++i) seen_[o.pairs[i].base_value] = o.pairs[i].final_value;
+  }
+
+ private:
+  std::unordered_map<uint32_t, uint32_t> seen_;
 };
 // arixv_trace::ScorePatchValues(trace, predictor) -> PatchScore
 ```
 
 A new entropy experiment over the other fields can walk `trace.symbols` with
 its own models. The `CodeField` helpers in `arxp_trace.cpp` show how the real
-models are replayed.
+models are replayed. Such experiments have full access to the trace, so they
+must keep causality themselves.
 
 ### Experiments
 
@@ -185,8 +228,8 @@ models are replayed.
 |---|---|
 | `accounting` | Byte identity and reconciliation; command model bits by group (block, kind, bases, header, remap, spans, patch positions, patch values); member kinds; `oracle` standalone ARX2 totals by kind. |
 | `fields` | For each field: count, model bits, and the static order-0 entropy of its values (`oracle`: it ignores the cost of sending the distribution). |
-| `patch-null` | The reconciliation predictor (baseline). |
-| `patch-learned` | The example predictor, described in [Findings](#findings). |
+| `patch-null` | Baseline reconciliation: the null predictor replays the pack's patch-value coding exactly (`baseline_reproduced`, `coding_saving` = 0, no hypothetical overhead). |
+| `patch-learned` | The example predictor, described in [Findings](#findings), scored as a format option: `coding_saving`, `hypothetical.*` overhead, `net_saving_if_adopted`. |
 | `id-sites` | Inherited ID positions: how many are remapped, changed or patched; patches not at base ID positions; patches at target ID operands; counts by operand word. |
 | `residual-context` | The residual's instruction costs (`model` when every stream reproduced) against the same instructions' costs in a standalone encode of their own module (`oracle`), plus residual framing. Needs `--oracle=inst`. |
 
@@ -228,7 +271,8 @@ The in-context comparison here excludes the residual streams' framing
 2. the baseline's same delta;
 3. one past the previous patched value.
 
-Net savings after signalling and framing at P=1, P=8 and P=16:
+`net_saving_if_adopted`, after the hypothetical mode bits and framing, at
+P=1, P=8 and P=16:
 
 | Pack | P=1 | P=8 | P=16 |
 |---|---:|---:|---:|
@@ -303,10 +347,17 @@ coding.
   pattern: record per coded block, keep only final blocks, and swap with the
   winning candidate. That would touch `pack_bulk_encode.cpp`, which this
   change avoids.
-- **Approximate signalling and framing.** Experiments add one direct bit per
-  block and recompute varints from estimated stream sizes. A real format
+- **Approximate signalling and framing.** Proposals add one direct bit per
+  block with patches and recompute varints from estimated stream sizes. The
+  mode is always on: the scorer does not pick, per block, the cheaper of the
+  baseline and the proposal, which a real encoder could. A real format
   change might signal per pack or per member. The range coder's flush is
   assumed unchanged.
+- **Causality is enforced only for patch-value predictors.** `ForEachIdSite`,
+  the `fields` experiment and custom walks of `trace.symbols` read the whole
+  trace. The opaque keys in predictor inputs are decode-order record numbers.
+  A predictor cannot use them to reach the trace, but it can tell that a
+  member is later in the block.
 - **Oracle contexts.** The `residual-context` oracle uses standalone ARX2
   model state. That state trained on the copied instructions, which no v2
   decoder does. Treat it as an upper bound on what a context model could

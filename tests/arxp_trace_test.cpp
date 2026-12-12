@@ -19,6 +19,7 @@
 //     exactly; ID sites agree with the patch records; every experiment runs;
 //   - malformed traces and v1 packs are rejected.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -167,6 +169,107 @@ struct Seen {
            stage1_delta = 0, later_stage1_delta = 0;
 } g_seen;
 
+// Records every input a predictor receives, and predicts with the learned
+// map so the scorer's coding path runs too.
+class Recorder : public tr::PatchPredictor {
+ public:
+  std::vector<uint64_t> log;
+  size_t predicts = 0;
+  size_t predict_at = 0;  // log size after the last Predict
+  std::vector<size_t> predict_end;  // log size after each Predict
+  const char* Name() const override { return "recorder"; }
+  void BeginBlock(uint32_t b) override {
+    Put(1, b);
+    inner_->BeginBlock(b);
+  }
+  void BeginMember(const tr::MemberStart& m) override {
+    Put(2, m.block, m.member, m.num_bases);
+    for (uint32_t i = 0; i < m.num_bases; ++i) Put(3, m.base_members[i]);
+    inner_->BeginMember(m);
+  }
+  size_t Predict(const tr::PatchContext& c, uint32_t* out, size_t max) override {
+    Ctx(4, c);
+    const size_t n = inner_->Predict(c, out, max);
+    for (size_t i = 0; i < n; ++i) Put(5, out[i]);
+    predict_end.push_back(log.size());
+    return n;
+  }
+  void Learn(const tr::PatchContext& c, uint32_t actual) override {
+    Ctx(6, c);
+    Put(7, actual);
+    inner_->Learn(c, actual);
+  }
+  void ObserveSpan(const tr::SpanObservation& o) override {
+    Put(8, o.block, o.member, o.base_member);
+    Put(9, o.span_in_member, o.slot, o.at, o.len);
+    for (size_t i = 0; i < o.num_pairs; ++i) {
+      Put(10, o.pairs[i].base_value, o.pairs[i].final_value);
+    }
+    inner_->ObserveSpan(o);
+  }
+
+ private:
+  void Put(uint64_t tag, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0,
+           uint64_t d = 0) {
+    log.insert(log.end(), {tag, a, b, c, d});
+  }
+  void Ctx(uint64_t tag, const tr::PatchContext& c) {
+    Put(tag, c.block, c.member, c.base_member, c.span_in_member);
+    Put(tag, c.patch_in_span, c.slot, c.dst, c.base_value);
+    Put(tag, c.mapped, c.pdelta, c.at_id, (uint64_t{c.opcode} << 16) | c.word_in_inst);
+  }
+  std::unique_ptr<tr::PatchPredictor> inner_ = tr::MakeLearnedMapPredictor();
+};
+
+// Lookahead regression: changing everything the decoder has not yet seen
+// when it reads patch k (patch k's value and every later value, the rest of
+// its member, every later member, the oracle) must leave every predictor
+// input up to and including Predict(k) unchanged.
+void CheckCausal(const tr::Trace& t, const char* what) {
+  if (t.patches.size() < 4) return;
+  Recorder ref;
+  tr::ScorePatchValues(t, ref);
+  CHECK(ref.predict_end.size() == t.patches.size());
+  for (size_t k : {size_t{1}, t.patches.size() / 2, t.patches.size() - 2}) {
+    tr::Trace u = t;
+    // Patch k's member and position.
+    uint32_t mk = tr::kNone, dk = 0;
+    for (uint32_t mi = 0; mi < u.members.size() && mk == tr::kNone; ++mi) {
+      const tr::Member& m = u.members[mi];
+      if (m.kind != tr::Kind::kDelta) continue;
+      for (uint32_t s = m.first_span; s < m.first_span + m.num_spans; ++s) {
+        const tr::Span& sp = u.spans[s];
+        if (k >= sp.first_patch && k < sp.first_patch + sp.num_patches) {
+          mk = mi;
+          dk = sp.at + u.patches[k].off;
+        }
+      }
+    }
+    CHECK(mk != tr::kNone);
+    for (size_t p = k; p < u.patches.size(); ++p) u.patches[p].actual ^= 0x5a5a5u;
+    uint32_t* body = reinterpret_cast<uint32_t*>(u.modules[u.members[mk].module].data()) + 5;
+    const uint32_t words = static_cast<uint32_t>(u.members[mk].size / 4 - 5);
+    for (uint32_t w = dk; w < words; ++w) body[w] ^= 0x3c3c3u;
+    for (uint32_t mi = mk + 1; mi < u.members.size(); ++mi) {
+      std::vector<uint8_t>& b = u.modules[u.members[mi].module];
+      std::fill(b.begin(), b.end(), uint8_t{0xa5});
+    }
+    u.oracle.have_standalone = true;
+    u.oracle.standalone_bytes.assign(u.modules.size(), 12345);
+    Recorder mut;
+    tr::ScorePatchValues(u, mut);
+    const size_t prefix = ref.predict_end[k];
+    if (!(mut.log.size() >= prefix &&
+          std::equal(ref.log.begin(), ref.log.begin() + prefix, mut.log.begin()))) {
+      std::fprintf(stderr, "%s: predictor inputs before patch %zu depend on "
+                   "later data\n", what, k);
+      CHECK(false);
+    }
+    // The change is visible right after (Learn reveals patch k's value).
+    CHECK(mut.log != ref.log);
+  }
+}
+
 void CheckTrace(const tr::Trace& t, const char* what) {
   const tr::Reconciliation rc = tr::Reconcile(t);
   if (!rc.ok) {
@@ -259,6 +362,7 @@ void CheckTrace(const tr::Trace& t, const char* what) {
       g_seen.shared_bases += t.bases[b].shared;
     }
   }
+  CheckCausal(t, what);
   // ID sites: an unpatched site keeps the remapped value, a patched site is
   // the patch at an ID position, and every ID patch is one site.
   uint64_t patched_sites = 0;
@@ -276,9 +380,12 @@ void CheckTrace(const tr::Trace& t, const char* what) {
   uint64_t id_patches = 0;
   for (const tr::Patch& p : t.patches) id_patches += p.at_id;
   CHECK(patched_sites == id_patches);
-  // Replay: no predictions reproduce the baseline patch cost exactly.
+  // Replay: no predictions reproduce the baseline patch cost exactly, and
+  // a reconciliation adds no hypothetical format overhead.
   auto null = tr::MakeNullPredictor();
-  const tr::PatchScore ns = tr::ScorePatchValues(t, *null);
+  tr::PatchScoreOptions recon;
+  recon.as_format_option = false;
+  const tr::PatchScore ns = tr::ScorePatchValues(t, *null, recon);
   double base = 0;
   for (const tr::Symbol& s : t.symbols) {
     if (s.field == tr::kPatchSameDelta || s.field == tr::kPatchDelta) {
@@ -286,14 +393,62 @@ void CheckTrace(const tr::Trace& t, const char* what) {
     }
   }
   CHECK(std::fabs(ns.baseline_bits - base) < 1e-6);
-  CHECK(std::fabs(ns.new_bits - ns.baseline_bits) < 1e-6);
+  CHECK(std::fabs(ns.replay_bits - ns.baseline_bits) < 1e-6);
+  CHECK(ns.baseline_reproduced);
   CHECK(ns.escapes == ns.patches);
+  CHECK(ns.mode_signal_bits == 0 && ns.framing_bytes == 0);
+  CHECK(std::fabs(ns.coding_saving_bytes) < 1e-6 &&
+        ns.net_bytes == ns.coding_saving_bytes);
+  // The same predictor scored as a format option pays only the overhead.
+  const tr::PatchScore nf = tr::ScorePatchValues(t, *null);
+  CHECK(nf.baseline_reproduced);
+  CHECK(nf.mode_signal_bits == nf.blocks_with_patches);
+  CHECK(std::fabs(nf.net_bytes - (nf.coding_saving_bytes -
+                                  nf.mode_signal_bits / 8 -
+                                  static_cast<double>(nf.framing_bytes))) <
+        1e-9);
   auto learned = tr::MakeLearnedMapPredictor();
   const tr::PatchScore ls = tr::ScorePatchValues(t, *learned);
   CHECK(ls.patches == ns.patches);
+  CHECK(ls.baseline_bits == ns.baseline_bits);
+  CHECK(ls.patches == 0 || !ls.baseline_reproduced);  // it offers candidates
+  CHECK(std::fabs(ls.coding_saving_bytes -
+                  (ls.baseline_bits - ls.replay_bits) / 8) < 1e-9);
+  CHECK(std::fabs(ls.net_bytes - (ls.coding_saving_bytes -
+                                  ls.mode_signal_bits / 8 -
+                                  static_cast<double>(ls.framing_bytes))) <
+        1e-9);
   uint64_t outcomes = ls.escapes;
   for (uint64_t h : ls.hits) outcomes += h;
   CHECK(outcomes == ls.patches);
+  {
+    // Report rows keep reconciliation and hypothetical overhead apart.
+    auto value = [](const tr::Report& r, const std::string& name, double* v) {
+      for (const tr::ReportRow& row : r.rows) {
+        if (row.name == name) {
+          *v = row.value;
+          return true;
+        }
+      }
+      return false;
+    };
+    tr::Report rn, rl;
+    CHECK(tr::RunExperiment(t, "patch-null", &rn));
+    CHECK(tr::RunExperiment(t, "patch-learned", &rl));
+    double v = -1, saving = 0, signal = 0, framing = 0, net = 0;
+    CHECK(value(rn, "baseline_reproduced", &v) && v == 1);
+    CHECK(value(rn, "coding_saving", &v) && std::fabs(v) < 1e-6);
+    for (const tr::ReportRow& row : rn.rows) {
+      CHECK(row.name.rfind("hypothetical.", 0) != 0);
+      CHECK(row.name.find("net_saving") == std::string::npos);
+    }
+    CHECK(!value(rl, "baseline_reproduced", &v));
+    CHECK(value(rl, "coding_saving", &saving));
+    CHECK(value(rl, "hypothetical.mode_signal", &signal));
+    CHECK(value(rl, "hypothetical.framing_change", &framing));
+    CHECK(value(rl, "net_saving_if_adopted", &net));
+    CHECK(std::fabs(net - (saving - signal - framing)) < 1e-6);
+  }
   for (const std::string& e : tr::ExperimentNames()) {
     tr::Report r;
     CHECK(tr::RunExperiment(t, e, &r));

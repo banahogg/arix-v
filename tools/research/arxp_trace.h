@@ -16,8 +16,8 @@
 // delta plans, two-pass trial encodes or stored-block trial coding.
 //
 // Experiments replay a trace without the encoder. Predictors see only
-// decoder-available state through PatchContext/IdSite and learn the actual
-// value afterwards; data the decoder cannot have (standalone ARX2 sizes,
+// decoder-available state (PatchContext, SpanObservation; never the Trace)
+// and learn the actual value afterwards; data the decoder cannot have (standalone ARX2 sizes,
 // per-instruction costs in another context, whole-pack statistics) lives in
 // Oracle or is labelled CostKind::kOracle.
 //
@@ -288,38 +288,79 @@ struct IdSite {
   uint16_t word_in_inst; // word index within that instruction (0 = opcode)
 };
 // Calls f(site, actual, patch) for every inherited ID position in coding
-// order (patch is the Trace::patches index or kNone).
+// order (patch is the Trace::patches index or kNone). An offline analysis
+// helper with full access to the trace: not a causal predictor interface.
 template <class F>
 void ForEachIdSite(const Trace& t, F&& f);
 
 // ---- Replay: patch values -----------------------------------------------------
+// Predictors are causal by construction: they never receive the Trace, a
+// record index into it, or oracle data. They get only the value types
+// below, built by ScorePatchValues from state the decoder has at that
+// point. Block and member numbers are opaque keys (decode order).
+//
+// Order of calls per coded block with delta members:
+//   BeginBlock, then per delta member: BeginMember, then per copy span:
+//   for each patch Predict, Learn(actual); then ObserveSpan for the
+//   finished span. A span's final words are revealed only after all of its
+//   patches were predicted and learned.
+
+struct MemberStart {
+  uint32_t block, member;  // opaque keys
+  uint32_t num_bases;
+  const uint32_t* base_members;  // num_bases opaque keys, valid during the call
+};
+
 // Decoder-available state when a patch value is decoded: the patch position
-// (already coded), the copied and remapped word, the slot's last delta and
-// everything decoded before. The actual value is passed to Learn afterwards.
+// (already coded), the copied and remapped word, the slot's last delta. The
+// actual value follows in Learn.
 struct PatchContext {
-  const Trace* trace;
-  uint32_t block, member, span, patch, slot, base_member;
+  uint32_t block, member, base_member;  // opaque keys
+  uint32_t span_in_member;  // span ordinal within the member
+  uint32_t patch_in_span;   // patch ordinal within the span
+  uint32_t slot;
   uint32_t dst;         // member body word
   uint32_t base_value;  // base word
   uint32_t mapped;      // after remap
   uint32_t pdelta;      // the slot's last patch delta (baseline state)
-  bool at_id;
-  uint16_t opcode, word_in_inst;
+  bool at_id;           // the base word is an ID position
+  uint16_t opcode, word_in_inst;  // of the base instruction
+};
+
+struct IdPair {
+  uint32_t base_value, final_value;
+};
+
+// A finished copy span: every inherited ID position as (base value, final
+// value). `pairs` is valid during the call only.
+struct SpanObservation {
+  uint32_t block, member, base_member;  // opaque keys
+  uint32_t span_in_member, slot;
+  uint32_t at, len;  // member body words of the span
+  size_t num_pairs;
+  const IdPair* pairs;
 };
 
 class PatchPredictor {
  public:
   virtual ~PatchPredictor() = default;
   virtual const char* Name() const = 0;
-  virtual void BeginBlock(const Trace&, uint32_t /*block*/) {}
-  virtual void BeginMember(const Trace&, uint32_t /*member*/) {}
+  virtual void BeginBlock(uint32_t /*block*/) {}
+  virtual void BeginMember(const MemberStart&) {}
   // Up to `max` candidate values, best first. Duplicates and `mapped` (a
   // patch always changes the word) are dropped by the scorer.
   virtual size_t Predict(const PatchContext& c, uint32_t* out, size_t max) = 0;
   virtual void Learn(const PatchContext&, uint32_t /*actual*/) {}
-  // After each copy span: its inherited ID positions with final values.
-  virtual void ObserveSpan(const Trace&, uint32_t /*member*/,
-                           uint32_t /*span*/) {}
+  virtual void ObserveSpan(const SpanObservation&) {}
+};
+
+// How a replay is accounted.
+struct PatchScoreOptions {
+  size_t max_candidates = 4;
+  // Score the predictor as a hypothetical format option: add one mode bit
+  // per coded block with patches and the change in command-length varints.
+  // Off for baseline reconciliation, which proposes no format change.
+  bool as_format_option = true;
 };
 
 struct PatchScore {
@@ -327,20 +368,29 @@ struct PatchScore {
   uint64_t patches = 0, id_patches = 0;
   std::vector<uint64_t> hits;  // per candidate rank
   uint64_t escapes = 0;
-  double baseline_bits = 0;  // kModelBits of patch_same_delta + patch_delta
-  double new_bits = 0;       // kEstimate: rank symbols + escape coding
-  double signal_bits = 0;    // one mode bit per block with patches
-  int64_t framing_bytes = 0; // change of command-length varints
-  double net_bytes = 0;      // saving: (baseline - new - signal) / 8 - framing
   uint32_t blocks_with_patches = 0;
+  // Coding comparison, no format overhead:
+  double baseline_bits = 0;  // kModelBits: patch_same_delta + patch_delta in the pack
+  double replay_bits = 0;    // kEstimate: rank symbols + escape coding
+  // replay_bits == baseline_bits exactly (no candidate was ever offered and
+  // every replayed symbol cost what the pack's did).
+  bool baseline_reproduced = false;
+  // Hypothetical overhead, only with as_format_option (else 0):
+  double mode_signal_bits = 0;  // one bit per block with patches
+  int64_t framing_bytes = 0;    // change of command-length varints
+  // (baseline_bits - replay_bits) / 8: the coding saving alone.
+  double coding_saving_bytes = 0;
+  // coding_saving_bytes - mode_signal_bits / 8 - framing_bytes: the saving
+  // if adopted as a format option (equals coding_saving_bytes otherwise).
+  double net_bytes = 0;
 };
 // Codes each patch value as its rank among the predictor's candidates
 // (adaptive unary over ranks, fresh models per block), escaping to the
 // baseline coding (same-delta flag, then the zig-zag delta) with the
 // baseline's models. With no candidates nothing extra is coded, so a
-// predictor that never predicts scores exactly the baseline.
+// predictor that never predicts reproduces the baseline exactly.
 PatchScore ScorePatchValues(const Trace& t, PatchPredictor& p,
-                            size_t max_candidates = 4);
+                            const PatchScoreOptions& opts = {});
 
 // Example predictor: ID maps learned from what this member has copied so
 // far (base value -> final value, per base), then the baseline's "same
