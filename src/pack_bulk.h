@@ -66,6 +66,30 @@ bool ScanIdsImpl(const uint8_t* bytes, size_t size, std::vector<uint32_t>* ids,
 void ScanRange(const uint8_t* body, uint32_t begin, uint32_t len,
                std::vector<uint32_t>* ids, uint32_t* max_id);
 
+// Inherited positions (§6.2) of a delta member's copy span: base body words
+// [src, src + len) copied to body word `at`, where `base_ids[ib, ie)` are
+// the base's ID positions in that range. `span` is the span's final words
+// (after remap and patches). Appends each position whose final word is
+// still below kMaxMapId, shifted to the target, and raises *max_id. With
+// ScanRange for literal spans, the only derivation of a delta member's
+// positions: the decoder and the encoder's in-block planning both call it.
+ARIXV_FORCE_INLINE void InheritIds(const uint32_t* base_ids, uint32_t ib,
+                                   uint32_t ie, uint32_t src, uint32_t at,
+                                   const uint8_t* span,
+                                   std::vector<uint32_t>* ids,
+                                   uint32_t* max_id) {
+  uint32_t m = *max_id;
+  for (uint32_t i = ib; i < ie; ++i) {
+    const uint32_t rel = base_ids[i] - src;
+    const uint32_t v = LoadWord(span + 4 * size_t{rel});
+    if (v < kMaxMapId) {
+      ids->push_back(at + rel);
+      if (v > m) m = v;
+    }
+  }
+  *max_id = m;
+}
+
 // ---- Command-stream primitives (§6.4) --------------------------------------
 inline uint32_t BitWidth(uint32_t v) {
   return v == 0 ? 0u : static_cast<uint32_t>(32 - Clz32(v));

@@ -1075,16 +1075,14 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
         if (!sp.copy) {
           ScanRange(body, at, sp.len, &pos, &max_id);
         } else {
+          // The base's positions in [src, src + len): CopySpan's [ib, ie).
           const std::vector<uint32_t>& ids = *views[dp.bases[sp.slot].local].ids;
-          auto it = std::lower_bound(ids.begin(), ids.end(), sp.src);
-          for (; it != ids.end() && *it - sp.src < sp.len; ++it) {
-            const uint32_t q = at + (*it - sp.src);
-            const uint32_t v = t.Body()[q];
-            if (v < kMaxMapId) {
-              pos.push_back(q);
-              max_id = std::max(max_id, v);
-            }
-          }
+          const auto b = std::lower_bound(ids.begin(), ids.end(), sp.src);
+          auto e = b;
+          while (e != ids.end() && *e - sp.src < sp.len) ++e;
+          InheritIds(ids.data(), static_cast<uint32_t>(b - ids.begin()),
+                     static_cast<uint32_t>(e - ids.begin()), sp.src, at,
+                     body + 4 * size_t{at}, &pos, &max_id);
         }
         at += sp.len;
       }

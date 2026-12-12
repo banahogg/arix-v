@@ -546,16 +546,7 @@ arixv_status BlockDecoder::Delta(uint32_t j, uint64_t g, uint8_t* out,
         StoreWord(w, LoadWord(w) + sl.pdelta);
       }
     }
-    // Inherit the base's positions whose final value is still an ID.
-    const uint32_t* ip = sl.base->ids;
-    for (uint32_t i = ib; i < ie; ++i) {
-      const uint32_t rel = ip[i] - src;
-      const uint32_t v = LoadWord(dst + 4 * size_t{rel});
-      if (v < kMaxMapId) {
-        pos.push_back(at + rel);
-        if (v > max_id) max_id = v;
-      }
-    }
+    InheritIds(sl.base->ids, ib, ie, src, at, dst, &pos, &max_id);
     at += len;
   }
   sc_.Restore();

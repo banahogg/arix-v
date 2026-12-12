@@ -90,7 +90,7 @@ We kept inherited positions: no decode cost, and an unchanged decoder. Revisit t
 
 The bug is drift between two implementations of one rule, in a state that only the decoder could reach. Code coverage on the round-trip fuzzer would not have found it. These rules would have. Rules 1 and 3 are now implemented for stage-1 publication ([fix](#fix-as-implemented)); rules 2, 4 and 5 are not.
 
-1. **The encoder plans against decoder state.** Every value a later decision depends on (ID positions, `max_id`, member views, model state) comes from one function both sides call. Alternatively, the encoder decodes its own output and uses the result. For stage-2 planning, that means decoding the stage-1 blocks and planning against their published records, which costs one decode of stage 1 during encode. Video coders follow the same rule: the encoder predicts from reconstructed frames, never from the source, or the two sides drift. The encoder's in-block `inherited[k]` is a second copy of the decoder's derivation and should move to the shared function too.
+1. **The encoder plans against decoder state.** Every value a later decision depends on (ID positions, `max_id`, member views, model state) comes from one function both sides call. Alternatively, the encoder decodes its own output and uses the result. For stage-2 planning, that means decoding the stage-1 blocks and planning against their published records, which costs one decode of stage 1 during encode. Video coders follow the same rule: the encoder predicts from reconstructed frames, never from the source, or the two sides drift. The encoder's in-block `inherited[k]` derives delta members' positions with the decoder's functions (`ScanRange` for literal spans, `InheritIds` for copy spans).
 2. **Round-trip tests drive the format's free choices.** Add a test-only entry point that takes the layout from fuzz bytes:
    - each module's stage and block;
    - the coding order;
@@ -263,8 +263,8 @@ This is worse than today's two-stage `P = 16` layout (Wicked 639,247 B at 15.1 m
 ## Plan
 
 **Phase 0: correctness, before any layout work.**
-- Done: inherited positions for stage-1 delta members in §6.2, with the encoder planning against the decoder's published state (rule 1); feature counters with a CI gate (rule 3); a golden vector with a multi-module stage-1 v2 block; a directed test; 12-module seeds for `pack-rt`.
-- Open: move the encoder's in-block `inherited[k]` onto a function shared with the decoder; the layout-from-bytes harness (rule 2), which would cover the seven layouts on the gate's not-produced list; spec assertions on cached state (rule 4); the layout fuzzer once against v1.
+- Done: inherited positions for stage-1 delta members in §6.2, with the encoder planning against the decoder's published state (rule 1); feature counters with a CI gate (rule 3); a golden vector with a multi-module stage-1 v2 block; a directed test; 12-module seeds for `pack-rt`; the encoder's in-block `inherited[k]` on the decoder's `InheritIds`.
+- Open: the layout-from-bytes harness (rule 2), which would cover the seven layouts on the gate's not-produced list; spec assertions on cached state (rule 4); the layout fuzzer once against v1.
 
 **Phase 1: encoder only, format unchanged.**
 - A layout optimizer that chooses hub count and chain cuts against a latency target, using the cost model above.
