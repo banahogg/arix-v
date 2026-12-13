@@ -209,3 +209,10 @@ All 40 measured rich-local cases were faster. A separate sweep of the
 full five-mode executable reproduced the sizes, hashes and fallback
 counts for all 150 original cases. The next profiling target is the
 residual model's tracker work while observing copied instructions.
+
+## Replanned decisions
+
+[arxp-replan.md](arxp-replan.md) replans the v2 decisions with prices
+closer to rich-local's costs. A bake-time choice among five price sets per
+pack saves another 5.92% against the frozen rich-local packs above, with no
+measurable change in decode time.

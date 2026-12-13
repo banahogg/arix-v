@@ -413,6 +413,7 @@ bool Bench(const char* path, unsigned workers, int runs) {
   return true;
 }
 }  // namespace arixv_trace::joint
+#ifndef ARIXV_LIVE_NO_MAIN
 int main(int argc, char** argv) {
   if (argc < 4) return 2;
   unsigned workers = std::atoi(argv[1]);
@@ -422,3 +423,4 @@ int main(int argc, char** argv) {
   for (int i = 3; i < argc; ++i)
     if (!arixv_trace::joint::Bench(argv[i], workers, runs)) return 1;
 }
+#endif

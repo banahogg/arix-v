@@ -600,6 +600,16 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
     arixv_apply_compile_options(arixv_arxp_live)
     target_compile_definitions(arixv_arxp_live PRIVATE ARIXV_JOINT_BENCH=1)
     target_link_libraries(arixv_arxp_live PRIVATE arixv_internal Threads::Threads)
+    # Replanning ARXP v2 decisions for rich-local (arxp-replan.md).
+    add_executable(arixv_arxp_replan tools/research/arxp_replan.cpp
+      tools/research/arxp_stream.cpp tools/research/arxp_joint_main.cpp
+      tools/research/arxp_trace.cpp tools/research/arxp_patch_pos.cpp
+      tools/research/arxp_patch_value_exp.cpp tools/research/arxp_remap_exp.cpp
+      tools/research/arxp_residual_ctx.cpp)
+    arixv_apply_compile_options(arixv_arxp_replan)
+    target_compile_definitions(arixv_arxp_replan PRIVATE ARIXV_JOINT_BENCH=1)
+    target_link_libraries(arixv_arxp_replan PRIVATE arixv_internal
+                          Threads::Threads)
     if(ARIXV_BUILD_TESTS)
       set(_joint_goldens "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/pack")
       set(_joint_cases
@@ -610,6 +620,14 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
         "${_joint_goldens}/13_bulk_stage1_chains.arxp")
       add_test(NAME arxp_joint_test COMMAND arixv_arxp_joint ${_joint_cases})
       add_test(NAME arxp_live_test COMMAND arixv_arxp_live 2 1 ${_joint_cases})
+      # Production plan, fixed prices, layout scoring and per-block choice;
+      # each run checks determinism and decodes its own bytes.
+      foreach(_p 1 8)
+        add_test(NAME arxp_replan_test_p${_p} COMMAND arixv_arxp_replan run
+          --variant v2 --variant fixed:lit=600,pat=500,cmd=700,score=1
+          --variant block:/lit=600,pat=500,cmd=700/slit=700,klit=700
+          ${_p} ${_joint_cases})
+      endforeach()
     endif()
 
     # Patch-position experiment (docs/development/arxp-patch-positions.md).

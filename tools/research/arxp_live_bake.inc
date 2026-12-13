@@ -89,7 +89,9 @@ static bool Residual(const Trace& t, const Block& b, unsigned window,
   return stream.Finish();
 }
 bool Bake(const Trace& t, Factory factory, Mode mode, Bytes& result,
-          unsigned& fallbacks) {
+          unsigned& fallbacks, const BakeProbe* probe) {
+  const BakeProbe none;
+  if (!probe) probe = &none;
   Bytes* out = &result;
   fallbacks = 0;
   std::vector<rm::Stage1SnapshotPtr> parts;
@@ -114,7 +116,8 @@ bool Bake(const Trace& t, Factory factory, Mode mode, Bytes& result,
       snapshot = rm::MergeStage1Snapshots(parts);
     Tables tables(mode.graph, b.index, b.stage, snapshot.get());
     Bytes res;
-    if (mode.window && b.residual_bytes && !Residual(t, b, mode.window, res))
+    if (mode.window && b.residual_bytes && !probe->keep_v2_residual &&
+        !Residual(t, b, mode.window, res))
       return false;
     if (res.size() >= b.residual_bytes) res.clear();
     uint32_t last = kNone;
@@ -128,7 +131,9 @@ bool Bake(const Trace& t, Factory factory, Mode mode, Bytes& result,
     for (uint32_t i = b.first_symbol; i < b.first_symbol + b.num_symbols; ++i) {
       const Symbol& sym = t.symbols[i];
       if (sym.field >= kUsesRemap && sym.field <= kOvDelta) {
-        if (last != sym.member) tables.Encode(rc, t, last = sym.member);
+        if (last != sym.member && !probe->skip_tables)
+          tables.Encode(rc, t, sym.member);
+        last = sym.member;
         continue;
       }
       if (sym.field < kHasPatches) {
@@ -182,7 +187,7 @@ bool Bake(const Trace& t, Factory factory, Mode mode, Bytes& result,
                    start + b.varint_bytes + b.cmd_bytes +
                        (res.empty() ? 0 : b.residual_bytes),
                    start + b.payload_bytes);
-    if (payload.size() >= b.payload_bytes + 1) {
+    if (payload.size() >= b.payload_bytes + 1 && !probe->no_fallback) {
       ++fallbacks;
       payload.assign(1, 0);
       payload.insert(payload.end(), start, start + b.payload_bytes);
@@ -191,7 +196,7 @@ bool Bake(const Trace& t, Factory factory, Mode mode, Bytes& result,
   }
   pk::WriteContainer(pk::kVersionBulk, t.pack[6], views.data(), views.size(),
                      layout, t.s1, payloads, stored, out);
-  if (result.size() >= t.pack.size())
+  if (result.size() >= t.pack.size() && !probe->no_fallback)
     result = t.pack;
   else
     result[3] = 'K';

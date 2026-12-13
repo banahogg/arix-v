@@ -461,7 +461,8 @@ size_t RemapBytes(const std::vector<Run>& runs,
 // observed (base ID, target ID) pairs of the copied spans. Leaves `remap`
 // false when sparse patches alone are estimated to be cheaper.
 void BuildRemap(std::vector<std::pair<uint32_t, uint32_t>>& pairs,
-                BasePlan* bp, std::vector<uint32_t>* map, uint32_t map_size) {
+                BasePlan* bp, std::vector<uint32_t>* map, uint32_t map_size,
+                int32_t remap_pm = 1000, int32_t patch_pm = 1000) {
   bp->runs.clear();
   bp->ovs.clear();
   bp->remap = false;
@@ -546,7 +547,11 @@ void BuildRemap(std::vector<std::pair<uint32_t, uint32_t>>& pairs,
   }
   std::sort(bp->ovs.begin(), bp->ovs.end(),
             [](const Override& a, const Override& b) { return a.id < b.id; });
-  if (RemapBytes(bp->runs, bp->ovs) + errs * 3 >= raw_diffs * 2) {
+  if (remap_pm == 1000 && patch_pm == 1000
+          ? RemapBytes(bp->runs, bp->ovs) + errs * 3 >= raw_diffs * 2
+          : static_cast<int64_t>(RemapBytes(bp->runs, bp->ovs)) * remap_pm +
+                    static_cast<int64_t>(errs) * 3 * patch_pm >=
+                static_cast<int64_t>(raw_diffs) * 2 * patch_pm) {
     bp->runs.clear();
     bp->ovs.clear();
     return;
@@ -650,7 +655,13 @@ struct SpanCost {
   bool refine = false;
   int64_t time_w = 0;        // milli-bytes per work unit (0 = pure size)
   bool delta_time = false;   // apply time_w to the delta-vs-ARX2 decision
+  // Research price scales (PlanTuning, permille); 1000 is production.
+  int32_t lit_pm = 1000, match_pm = 1000, kind_pm = 1000, ppos_pm = 1000,
+          pval_pm = 1000, remap_pm = 1000, cmd_pm = 1000, frame_pm = 1000;
 };
+
+// Scales a production estimate; the identity at 1000 keeps production exact.
+int64_t Pm(int64_t x, int32_t pm) { return pm == 1000 ? x : x * pm / 1000; }
 
 constexpr int64_t kResWordWork = 60;  // 15 * 4 bytes (block work model)
 
@@ -701,8 +712,10 @@ int64_t PatchValBytesMb(uint32_t delta, bool same_delta) {
   return 2360 + 230 * static_cast<int64_t>(bw - 16);
 }
 
-int64_t PatchBytesMb(uint32_t skip, uint32_t delta, bool same_delta) {
-  return PatchPosBytesMb(skip) + PatchValBytesMb(delta, same_delta);
+int64_t PatchBytesMb(uint32_t skip, uint32_t delta, bool same_delta,
+                     const SpanCost& sc) {
+  return Pm(PatchPosBytesMb(skip), sc.ppos_pm) +
+         Pm(PatchValBytesMb(delta, same_delta), sc.pval_pm);
 }
 
 // Estimated decode work units of one patch record (relative to kResWordWork).
@@ -715,7 +728,7 @@ int64_t PatchWork(uint32_t delta, bool same_delta) {
 
 int64_t PatchCost(uint32_t skip, uint32_t delta, bool same_delta,
                   const SpanCost& sc) {
-  return PatchBytesMb(skip, delta, same_delta) +
+  return PatchBytesMb(skip, delta, same_delta, sc) +
          sc.time_w * PatchWork(delta, same_delta);
 }
 
@@ -733,11 +746,12 @@ struct SpanPricing {
 SpanPricing MakeSpanPricing(int64_t bpw, const SpanCost& sc) {
   SpanPricing p;
   p.sc = sc;
-  const int64_t res_word_bytes = std::max<int64_t>(600, bpw * 125 / 100);
+  const int64_t res_word_bytes =
+      Pm(std::max<int64_t>(600, bpw * 125 / 100), sc.lit_pm);
   p.res_word_cost = res_word_bytes + sc.time_w * kResWordWork;
-  p.lit_frame_cost = 900 + sc.time_w * 40;
-  p.copy_off_cost = 3050 + sc.time_w * 80;
-  p.prefix_shift_cost = 1170 + sc.time_w * 30;
+  p.lit_frame_cost = Pm(900, sc.frame_pm) + sc.time_w * 40;
+  p.copy_off_cost = Pm(3050, sc.frame_pm) + sc.time_w * 80;
+  p.prefix_shift_cost = Pm(1170, sc.frame_pm) + sc.time_w * 30;
   p.split_cost = p.lit_frame_cost + p.copy_off_cost;
   p.edge_draw = 8000 + sc.time_w * 480;
   return p;
@@ -1366,6 +1380,8 @@ void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
   if (!t.structural || t.frames.empty() || bases_.empty()) return;
   const uint32_t nf = static_cast<uint32_t>(t.frames.size());
   const int64_t bpw = std::min<int64_t>(1100, std::max<int64_t>(300, bpw_in));
+  const int64_t gain_bpw = Pm(bpw, sc.match_pm);
+  const int32_t patch_pm = (sc.ppos_pm + sc.pval_pm) / 2;
   std::vector<Cand> copies;
   std::vector<uint8_t> used(bases_.size(), 0);
   // Milli-byte gain of copying from (base, bpos) at tpos; *len gets the
@@ -1395,6 +1411,7 @@ void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
         if (lit < 0 || lit > 1 || ++consec > 1) break;
       }
       int64_t cost = int64_t{lit} * 3000;
+      int64_t pcost = 0;
       const uint32_t* tw = t.Inst(tf);
       const uint32_t* bw = b->Inst(bf);
       const uint8_t* tm = t.Mask(tf);
@@ -1404,14 +1421,15 @@ void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
         if (d == 0) continue;
         if (!have_delta || d != run_delta) {
           const int64_t ad = d < 0 ? -int64_t{d} : int64_t{d};
-          cost += ad > 256 ? 1100 : 350;
+          pcost += ad > 256 ? 1100 : 350;
           run_delta = d;
           have_delta = true;
         } else {
-          cost += 40;
+          pcost += 40;
         }
       }
-      score += 250 + bpw * nw - cost;
+      cost += Pm(pcost, patch_pm);
+      score += 250 + gain_bpw * nw - cost;
       const uint32_t cur = j + 1;
       if (cur >= (rep ? 2u : kNgram) && score > best) {
         best = score;
@@ -1531,7 +1549,8 @@ void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
     }
     for (size_t s = 0; s < out->bases.size(); ++s) {
       BuildRemap(pairs[s], &out->bases[s], &maps[s],
-                 views_[out->bases[s].local].max_id + 1);
+                 views_[out->bases[s].local].max_id + 1, sc.remap_pm,
+                 patch_pm);
     }
   }
   // Build SpanContext over the chosen base slots and their remap tables.
@@ -1760,9 +1779,11 @@ bool EncodeBlock(const std::vector<Mod>& mods, const Order& ord,
     matcher.Plan(t, hint, bpw, sc, &plans[k]);
     DeltaPlan& dp = plans[k];
     if (dp.use) {
-      const int64_t cmd = static_cast<int64_t>(EstimateBytes(dp, g)) * 720;
+      const int64_t cmd =
+          Pm(static_cast<int64_t>(EstimateBytes(dp, g)) * 720, sc.cmd_pm);
       const int64_t res =
-          static_cast<int64_t>(dp.residual.size()) * bpw * 115 / 100;
+          Pm(static_cast<int64_t>(dp.residual.size()) * bpw * 115 / 100,
+             sc.kind_pm);
       int64_t delta_score = cmd + res;
       int64_t arx2_score = static_cast<int64_t>(sa) * 1000 + 4000;
       if (sc.delta_time && sc.time_w > 0) {
@@ -2186,7 +2207,32 @@ arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* o
     uint64_t work = 0;
   };
   std::vector<BlockProfile> coded_profiles;
-  const SpanCost sc = MakeSpanCost(params.span_plan, budget);
+  // Stage-1 blocks first, then stage 2. Research block scoring reads the
+  // first nb1_coded once stage 1 is coded.
+  std::vector<Coded> blocks;
+  size_t nb1_coded = 0;
+  const SpanCost base_sc = MakeSpanCost(params.span_plan, budget);
+  auto priced = [&](const PlanPrices& pp) {
+    SpanCost r = base_sc;
+    r.lit_pm = pp.literal_pm;
+    r.match_pm = pp.match_pm;
+    r.kind_pm = pp.kind_pm;
+    r.ppos_pm = pp.patch_pos_pm;
+    r.pval_pm = pp.patch_val_pm;
+    r.remap_pm = pp.remap_pm;
+    r.cmd_pm = pp.command_pm;
+    r.frame_pm = pp.frame_pm;
+    return r;
+  };
+  const PlanTuning* tuning = params.tuning;
+  const SpanCost sc = tuning ? priced(tuning->prices) : base_sc;
+  // Research: price sets tried per coded block (the first is `sc`).
+  std::vector<SpanCost> block_sets;
+  if (tuning && tuning->block_score) {
+    block_sets.push_back(sc);
+    for (const PlanPrices& pp : tuning->alternatives)
+      block_sets.push_back(priced(pp));
+  }
   auto code = [&](const std::vector<uint32_t>& shared,
                   const std::vector<Published>& published,
                   std::vector<uint32_t> members, Coded* c) {
@@ -2202,8 +2248,40 @@ arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* o
     st.largest_block_bytes = std::max(st.largest_block_bytes, raw);
     c->stored = raw > max_coded;
     if (!c->stored) {
+      SpanCost chosen = sc;
+      if (block_sets.size() > 1) {
+        // Research: keep the price set whose payload scores lowest.
+        BlockTrial trial;
+        trial.modules = modules;
+        if (!shared.empty()) {
+          for (size_t i = 0; i < nb1_coded; ++i) {
+            trial.layout.push_back(blocks[i].members);
+            trial.payloads.push_back(&blocks[i].payload);
+            trial.stored.push_back(blocks[i].stored ? 1 : 0);
+          }
+          trial.s1 = static_cast<uint32_t>(nb1_coded);
+        }
+        trial.layout.push_back(c->members);
+        trial.stored.push_back(0);
+        trial.payloads.push_back(nullptr);
+        uint64_t best = UINT64_MAX;
+        for (const SpanCost& cand : block_sets) {
+          std::vector<uint8_t> payload;
+          if (!EncodeBlock(mods, ord, shared, published, c->members, arx2,
+                           cand, &payload, nullptr, nullptr)) {
+            return false;
+          }
+          if (payload.size() >= raw) continue;
+          trial.payloads.back() = &payload;
+          const uint64_t s = tuning->block_score(trial);
+          if (s < best) {
+            best = s;
+            chosen = cand;
+          }
+        }
+      }
       EncodeStats bs;
-      if (!EncodeBlock(mods, ord, shared, published, c->members, arx2, sc,
+      if (!EncodeBlock(mods, ord, shared, published, c->members, arx2, chosen,
                        &c->payload, &bs, record)) {
         return false;
       }
@@ -2243,7 +2321,7 @@ arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* o
   // Stage 2 plans against the stage-1 members as the decoder publishes
   // them (closed loop): each stage-1 block is decoded once it is coded.
   const size_t nb1 = s1_blocks.size();
-  std::vector<Coded> blocks(nb1 + s2.size());
+  blocks.resize(nb1 + s2.size());
   std::vector<Published> published;
   for (size_t i = 0; i < nb1; ++i) {
     st.stage1_bytes += bytes_of(s1_blocks[i]);
@@ -2253,6 +2331,7 @@ arixv_status Planner::Layout(const EncodeParams& params, std::vector<uint8_t>* o
       return ARIXV_STATUS_INVALID_ARGUMENT;
     }
   }
+  nb1_coded = nb1;
   if (params.balance_stage2_work && s2.size() > 1) {
     // Reuse published bases and cached ARX2 blobs. Discard trial payloads
     // and count only final blocks in the reported stats and profile.
@@ -2361,7 +2440,11 @@ arixv_status Encode(const ModuleView* modules, size_t count,
   status = arixv_pack_inspect(out->data(), out->size(), &info);
   if (status != ARIXV_STATUS_OK) return status;
   const uint64_t scratch_limit = 2 * info.scratch_size;
-  const uint64_t initial = out->size();
+  // A research scorer ranks layouts by another codec's bytes.
+  const auto* score = params.tuning && params.tuning->score
+                          ? &params.tuning->score : nullptr;
+  const uint64_t initial = score ? (*score)(*out) : out->size();
+  uint64_t best = initial;
 
   for (uint32_t chains : {1u, 2u, 4u}) {
     EncodeParams trial = params;
@@ -2377,12 +2460,14 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     status = planner.Layout(trial, &bytes, candidate, profile ? &records : nullptr,
                             &search);
     if (status != ARIXV_STATUS_OK) return status;
-    if (bytes.empty() || bytes.size() >= out->size() ||
-        candidate.largest_block_bytes > search.block_limit ||
-        !search.Worthwhile(initial, bytes.size(), budget)) continue;
+    if (bytes.empty() || candidate.largest_block_bytes > search.block_limit)
+      continue;
+    const uint64_t size = score ? (*score)(bytes) : bytes.size();
+    if (size >= best || !search.Worthwhile(initial, size, budget)) continue;
     status = arixv_pack_inspect(bytes.data(), bytes.size(), &info);
     if (status != ARIXV_STATUS_OK) return status;
     if (info.scratch_size > scratch_limit) continue;
+    best = size;
     out->swap(bytes);
     st = candidate;
     if (profile) profile->swap(records);

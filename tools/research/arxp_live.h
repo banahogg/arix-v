@@ -61,6 +61,13 @@ struct Directory {
   size_t offset;
 };
 bool Inspect(const Bytes&, Directory&);
-bool Bake(const Trace&, Factory, Mode, Bytes&, unsigned& fallbacks);
+// Calibration probe (arxp_replan.cpp): `skip_tables` drops the remap
+// table symbols and `keep_v2_residual` the context residual, so differences
+// between bakes price each part. The bytes are not decodable then.
+struct BakeProbe {
+  bool skip_tables = false, keep_v2_residual = false, no_fallback = false;
+};
+bool Bake(const Trace&, Factory, Mode, Bytes&, unsigned& fallbacks,
+          const BakeProbe* probe = nullptr);
 std::unique_ptr<PatchStream> MakeStream();
 }  // namespace arixv_trace::joint

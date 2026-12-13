@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -126,6 +127,7 @@ struct FrameSpan {
 bool ModuleIdRoles(const uint8_t* data, size_t size,
                    std::vector<FrameSpan>* frames, std::vector<uint8_t>* mask);
 
+struct PlanTuning;
 // Internal encoder entry point (arixv_pack_encode plus test-only knobs).
 struct EncodeParams {
   uint32_t parallelism = 0;         // 0 = default
@@ -158,6 +160,40 @@ struct EncodeParams {
   //   kSpanPlanFastAccept: time_w=4 plus time-weighted delta-vs-ARX2
   //   kSpanPlanTw4:    post-remap extend/cut with fixed time_w=4 (delta_time=false)
   uint8_t span_plan = 0;
+  // Research-only planner prices (tools/research/arxp_replan.cpp). Null, the
+  // default, keeps the production planner exactly.
+  const PlanTuning* tuning = nullptr;
+};
+// Planner price scales in permille of the production estimates.
+struct PlanPrices {
+  int32_t literal_pm = 1000;    // residual word cost in span refinement
+  int32_t match_pm = 1000;      // residual word gain of a candidate match
+  int32_t kind_pm = 1000;       // residual estimate, delta against ARX2
+  int32_t patch_pos_pm = 1000;  // patch position estimate
+  int32_t patch_val_pm = 1000;  // patch value estimate
+  int32_t remap_pm = 1000;      // remap table bytes against patched IDs
+  int32_t command_pm = 1000;    // delta command estimate against ARX2
+  int32_t frame_pm = 1000;      // span framing and split costs
+};
+// A coded block offered to PlanTuning::block_score: the stage-1 blocks
+// already coded (none while stage 1 is coded) followed by the trial block.
+struct BlockTrial {
+  const ModuleView* modules = nullptr;
+  std::vector<std::vector<uint32_t>> layout;
+  std::vector<const std::vector<uint8_t>*> payloads;
+  std::vector<uint8_t> stored;
+  uint32_t s1 = 0;
+};
+// Research hooks, not reachable from the public API. `prices` apply to
+// every block. With `block_score`, each coded block is also planned under
+// every `alternatives` entry and keeps the lowest score (ties keep the
+// earlier set, `prices` first). `score` replaces container bytes when the
+// bounded layout search compares candidates.
+struct PlanTuning {
+  PlanPrices prices;
+  std::vector<PlanPrices> alternatives;
+  std::function<uint64_t(const BlockTrial&)> block_score;
+  std::function<uint64_t(const std::vector<uint8_t>&)> score;
 };
 inline constexpr uint8_t kBulkOff = 0, kBulkAuto = 1, kBulkOnly = 2;
 inline constexpr uint8_t kSpanPlanAuto = 0, kSpanPlanLegacy = 1,
