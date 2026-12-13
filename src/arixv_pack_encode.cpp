@@ -393,6 +393,7 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
   };
   const uint8_t codec = params.codec_flags;
   for (int stage = 1; stage <= 2; ++stage) {
+    uint32_t block_index = 0;  // within the stage
     if (stage == 2) {
       for (const auto& dec : s1_decoded) {
         for (const DecodedMember& d : dec) {
@@ -448,10 +449,14 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
           }
           if (seen) continue;
           std::vector<uint8_t> trial;
-          if (!EncodeBlock(v.data(), v.size(), plans[i], codec, sh, ns,
-                           &trial)) {
-            return ARIXV_STATUS_INVALID_ARGUMENT;
-          }
+          const bool ok =
+              tu->coder
+                  ? tu->coder->Encode(static_cast<uint32_t>(stage),
+                                      block_index, v.data(), v.size(),
+                                      plans[i], sh, ns, &trial)
+                  : EncodeBlock(v.data(), v.size(), plans[i], codec, sh, ns,
+                                &trial);
+          if (!ok) return ARIXV_STATUS_INVALID_ARGUMENT;
           if (i == 0 || trial.size() < payload.size()) {
             payload = std::move(trial);
             win = static_cast<uint32_t>(i);
@@ -467,6 +472,11 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
         }
         use_stored = payload.size() >= raw_bytes;
       }
+      if (tu && tu->coder) {
+        tu->coder->Commit(static_cast<uint32_t>(stage), block_index,
+                          use_stored, b.size());
+      }
+      ++block_index;
       if (stage == 1) {
         s1_decoded.emplace_back();
         std::vector<DecodedMember>& dec = s1_decoded.back();
@@ -479,10 +489,19 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
         } else {
           std::vector<uint64_t> sizes;
           for (uint32_t k : b) sizes.push_back(modules[k].size);
-          const arixv_status ds =
-              DecodeBlock(payload.data(), payload.size(), codec, sizes.data(),
-                          static_cast<uint32_t>(b.size()), nullptr, 0, &dec);
-          if (ds != ARIXV_STATUS_OK) return ARIXV_STATUS_INVALID_ARGUMENT;
+          if (tu && tu->coder) {
+            if (!tu->coder->DecodeStage1(block_index - 1, payload,
+                                         sizes.data(),
+                                         static_cast<uint32_t>(b.size()),
+                                         &dec)) {
+              return ARIXV_STATUS_INVALID_ARGUMENT;
+            }
+          } else {
+            const arixv_status ds = DecodeBlock(
+                payload.data(), payload.size(), codec, sizes.data(),
+                static_cast<uint32_t>(b.size()), nullptr, 0, &dec);
+            if (ds != ARIXV_STATUS_OK) return ARIXV_STATUS_INVALID_ARGUMENT;
+          }
         }
         st.stage1_bytes += raw_bytes;
       }

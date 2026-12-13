@@ -696,6 +696,46 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
       endforeach()
     endif()
 
+    # Extended warm transfer in v1, private ARXQ container
+    # (docs/development/arxp-v15b.md). arxp_v15b_codec.cpp compiles model.cpp
+    # through arxp_warm_root_stream.cpp.
+    set(_v15b_targets arixv_arxp_v15b arixv_arxp_v15b_mem)
+    if(ARIXV_BUILD_TESTS)
+      list(APPEND _v15b_targets arxp_v15b_test)
+    endif()
+    foreach(_t ${_v15b_targets})
+      if(_t STREQUAL "arxp_v15b_test")
+        add_executable(${_t} tests/arxp_v15b_test.cpp
+          tools/research/arxp_v15b_codec.cpp)
+      else()
+        add_executable(${_t} tools/research/arxp_v15b.cpp
+          tools/research/arxp_v15b_codec.cpp)
+      endif()
+      arixv_apply_compile_options(${_t})
+      target_compile_definitions(${_t} PRIVATE ARIXV_JOINT_BENCH=1)
+      target_include_directories(${_t} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/research
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      target_link_libraries(${_t} PRIVATE arixv_internal Threads::Threads)
+    endforeach()
+    target_compile_definitions(arixv_arxp_v15b_mem PRIVATE
+      ARIXV_V15B_MEMORY=1)
+    if(ARIXV_BUILD_TESTS)
+      add_test(NAME arxp_v15b_test COMMAND arxp_v15b_test
+        --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+      foreach(_p 1 8)
+        add_test(NAME arxp_v15b_run_p${_p} COMMAND arixv_arxp_v15b run --det
+          --best best --variant v1
+          --variant s2:order=1,coding=1,hubs=1,cost=1,bias=4000,pref=512,pmax=32
+          --variant q7:order=1,coding=1,hubs=1,cost=1,bias=4000,pref=512,pmax=32,bf=7
+          --variant qx:order=1,coding=1,hubs=1,cost=1,bias=4000,pref=512,pmax=32,bf=255,sf=255,sel=1
+          --variant qm:bf=127,sf=127,age=2,sel=2
+          ${_p} "${_v15a_goldens}/02_two_stage.arxp"
+          "${_v15a_goldens}/07_mixed_dups.arxp"
+          "${_v15a_goldens}/01_solid_mixed.arxp")
+      endforeach()
+    endif()
+
     # Patch-position experiment (docs/development/arxp-patch-positions.md).
     add_executable(arixv_arxp_patch_pos tools/research/arxp_patch_pos_main.cpp
       tools/research/arxp_patch_pos.cpp tools/research/arxp_trace.cpp)

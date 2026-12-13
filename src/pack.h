@@ -153,6 +153,30 @@ void PlanBlockKnobs(const ModuleView* modules, size_t count,
                     const SharedMember* shared, size_t ns,
                     const V1PlanKnobs* knobs, size_t nknobs,
                     uint8_t codec_flags, std::vector<Plan>* plans);
+// Research only (docs/development/arxp-v15b.md): replaces the v1 block
+// coder inside the v1 layout policy, for private research formats. The
+// layout, plans and stored-block rule stay EncodeV1's. Blocks are coded in
+// order: every stage-1 block (index within stage 1), then every stage-2
+// block.
+class V1BlockCoder {
+ public:
+  virtual ~V1BlockCoder() = default;
+  // One coded block payload following `plan` (may be called several times
+  // per block, once per distinct plan).
+  virtual bool Encode(uint32_t stage, uint32_t index, const ModuleView* m,
+                      size_t count, const Plan& plan,
+                      const SharedMember* shared, size_t ns,
+                      std::vector<uint8_t>* payload) = 0;
+  // The block's final choice (the payload kept, or stored) and its member
+  // count; called for every block, including ones stored without Encode.
+  virtual void Commit(uint32_t stage, uint32_t index, bool stored,
+                      size_t count) = 0;
+  // Decodes a kept stage-1 payload back into the shared members stage 2
+  // sees (as DecodeBlock does for v1).
+  virtual bool DecodeStage1(uint32_t index, const std::vector<uint8_t>& payload,
+                            const uint64_t* sizes, uint32_t count,
+                            std::vector<DecodedMember>* out) = 0;
+};
 // Research only: v1 encoder choices within the frozen v1 format (no new
 // flags, unchanged decoder). Null EncodeParams::v1_tuning is production.
 struct V1Tuning {
@@ -175,6 +199,8 @@ struct V1Tuning {
   uint8_t hubs = 0;
   // Optional outputs: winning alternative per coded block (0 = plan).
   std::vector<uint32_t>* wins = nullptr;
+  // Research block coder (private formats only); null codes v1 blocks.
+  V1BlockCoder* coder = nullptr;
 };
 struct PlanTuning;
 // Internal encoder entry point (arixv_pack_encode plus test-only knobs).
