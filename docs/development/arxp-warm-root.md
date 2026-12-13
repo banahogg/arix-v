@@ -466,3 +466,11 @@ python3 scripts/bench/arxp_warm_root_summary.py \
   - `arxp_warm_root_test` passed in RelWithDebInfo, Release (`-O3`), ASan+UBSan, and TSan builds (covering 96 transfer-family/age/mode round-trips, goldens 09–13, exact `rich-local` byte parity vs `arxp_live::Bake`, `ARXW` rejection by `arixv_pack_inspect`, and synthetic edge/regression cases).
   - Corpus multi-threaded runs (`0ad-p8`, `xenia-p16`, `skia-p16`, `sascha_hlsl-p16`) passed cleanly under ASan+UBSan and (`0ad-p8`, `skia-p16`) under TSan with 4 workers.
 - **Determinism and baseline parity:** `--check-det` passed across all 24 dev traces and all 6 held-out traces across all 23 candidate policies; `v2` and `rich-local` matched `/home/esw/dev/arix-v/build/live/confirm.csv` on bytes, fallback counts, and FNV-1a hashes across all 30 `(pack, P)` cases.
+
+## On replanned packs
+
+[arxp-replan.md](arxp-replan.md#warm-roots-on-replanned-packs) measures
+these policies on top of replanned ARXP v2 decisions. After replanning,
+`s1s2-warm-ext-first-wres` adds 2.07% when it warms the replanned winner
+and 2.73% when the plan is chosen by warmed bytes (8.49% below frozen
+rich-local in total). Root-only warming adds 0.7–1.8%.

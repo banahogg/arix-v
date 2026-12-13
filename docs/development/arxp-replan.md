@@ -366,12 +366,262 @@ comparable.
   the prices.
 - **The block scorer is unoptimized.** Its bake-time cost is an upper
   bound.
-- **Timing came from one shared host.** No Jetson or remote runs were
-  made. Decode timings carry several percent of per-case noise.
+- **Phase-1 timing came from one shared host.** The warm-root section
+  adds a Jetson run. Decode timings carry several percent of per-case
+  noise.
 - **The research hooks live in production sources.** They are inert by
   default: the 30 frozen v2 packs and the golden files reproduce byte for
-  byte, and `ctest` passes. `fuzz-smoke` was not run because the default
-  path did not change. Run it before adopting any of this in production.
+  byte, and `ctest` passes. `fuzz-smoke` (all four harnesses, 120 s × 32
+  jobs) and the ASan/UBSan and TSan presets passed before the hooks landed
+  on main as `77172d1`.
+
+## Warm roots on replanned packs
+
+Research only. This combines replanning (landed on main as `77172d1`)
+with the warm-root prototype in [arxp-warm-root.md](arxp-warm-root.md)
+(`24816dd`). It is on branch `t3/arxp-v2-replan-experiment`, not main.
+`arixv_arxp_replan_warm` bakes each warm policy on the v2 decisions that
+every price set produces. It checks that a second bake gives identical
+bytes and that the `ARXW` pack decodes to the input modules. All 600 rows
+passed both checks.
+
+The question was how much warm roots still save once replanning has cut
+ARX2 roots from 786 to 307. The configurations, each over 10 packs ×
+P=1/8/16:
+
+- **frozen:** rich-local on the production plan.
+- **warm-only:** a warm policy on the production plan.
+- **replan:** rich-local, smallest pack of the search set.
+- **warm-winner:** the warm policy applied to the plan that won under
+  rich-local.
+- **warm-select:** the warm policy baked on every set of the search,
+  keeping the smallest warmed pack.
+
+The search sets are single (`fixed`), best of 3 (`v2`, `fixed`, `sk70`)
+and best of 5 (adds `l800p600`, `l600p900`), as in
+[Bounded search at bake time](#bounded-search-at-bake-time). Bytes are
+whole containers.
+
+### Results
+
+Savings against frozen rich-local (2,750,616 B over all 30 cases;
+v2 is 3,176,327 B). Bake time is relative to the frozen pipeline (16.8 s,
+single core). Roots are ARX2 members in the chosen plan:
+
+| Configuration | Bytes | All 30 | Training | Held-out | Bake | Roots |
+|:--|--:|--:|--:|--:|--:|--:|
+| Frozen rich-local | 2,750,616 | — | — | — | 1.00× | 786 |
+| Warm-only wres | 2,622,762 | 4.65% | 4.10% | 8.25% | 1.08× | 786 |
+| Replan, best of 5 | 2,587,786 | 5.92% | 5.69% | 7.41% | 5.07× | 307 |
+| Both, single set, wres | 2,558,645 | 6.98% | 6.75% | 8.46% | 1.08× | 491 |
+| Both, best of 3, warm-select wres | 2,540,850 | 7.63% | 7.39% | 9.18% | 3.27× | 573 |
+| Both, best of 5, warm-winner wres | 2,534,134 | 7.87% | 7.48% | 10.41% | 5.61× | 307 |
+| **Both, best of 5, warm-select wres** | **2,517,202** | **8.49%** | **7.85%** | **12.68%** | **5.53×** | **593** |
+| Both, best of 5, warm-select no-wres | 2,541,141 | 7.62% | 7.07% | 11.20% | 5.19× | 641 |
+| Both, best of 5, warm-select pb-warm-ext | 2,560,938 | 6.90% | 6.48% | 9.62% | 5.17× | 551 |
+
+"wres" is `s1s2-warm-ext-first-wres`, "no-wres" is `s1s2-warm-ext-first`.
+The best configuration saves 20.75% against v2 (ratio 35.70× against
+34.72× for replan alone and 32.67× for frozen).
+
+Incremental warm saving on top of replanning, against the replanned pack
+of the same search set:
+
+| Search | Policy | All: winner | All: select | Held-out: winner | Held-out: select |
+|:--|:--|--:|--:|--:|--:|
+| Best of 5 | wres | 2.07% | 2.73% | 3.24% | 5.69% |
+| Best of 5 | no-wres | 1.01% | 1.80% | 1.94% | 4.10% |
+| Best of 5 | pb-warm-ext | 0.67% | 1.04% | 1.27% | 2.39% |
+| Best of 3 | wres | 1.86% | 2.39% | 2.26% | 2.89% |
+| Single | wres | 2.79% | 2.79% | 5.01% | 5.01% |
+
+On the frozen plan the same policies save 4.65%, 4.05% and 3.17%. Warm
+roots therefore keep 45–59% of their value after replanning with wres
+(winner/select), 25–44% with no-wres and 21–33% with pb-warm-ext. In the
+other direction, best of 5 with warm-select saves 4.02% on top of
+warm-only wres.
+
+By width (best of 5, wres, against replan): warm-winner saves 1.27%,
+2.32% and 2.49% at P=1, 8 and 16; warm-select saves 1.33%, 3.29% and
+3.32%. At P=1 the root-only policies are equal (1.07% / 1.14%), because
+every root sits in one block and residual warming adds only 0.2 points.
+
+### Interactions
+
+- **The two ideas overlap, but less than replanning's root cut
+  suggests.** Roots fall by 61% and root bytes by 56% (945,968 → 415,343
+  B), but wres on the winner still keeps 45% of its frozen-plan saving.
+  Replanning moves bytes into the residual (+58% literal words), and
+  `wres` warms that residual from the stage-1 model. Policies that warm
+  only roots lose more: no-wres keeps 25% and pb-warm-ext 21%.
+- **Warm-select undoes part of the replan.** Choosing by warmed bytes
+  picks plans that keep more roots (593 against 307; 606,556 root bytes)
+  because warmed roots are cheaper than the replanned deltas. Its picks
+  differ from the rich-local winner in 13 of 30 cases. `l600p900`
+  (expensive patches) wins 13 cases under wres, against 6 under
+  rich-local. The production plan wins 6 cases under wres and none under
+  rich-local.
+- **Fixed prices plus wres is the cheap point.** One planner pass plus
+  one warm bake saves 6.98% at 1.08× bake time, more than best of 5 under
+  rich-local alone (5.92% at 5.07×).
+- **The held-out packs gain the most**, as for each idea alone. Sascha
+  HLSL saves 14.15% and Skia 11.22% (warm-select wres, three widths).
+  Warm-select is worth more than warm-winner there (12.68% against
+  10.41%). On the training packs the gap is 0.36 points.
+
+Per pack, best of 5, summed over the three widths (root counts in
+parentheses):
+
+| Pack | Frozen B | Warm-only wres | Replan | Warm-winner wres | Warm-select wres | Frozen roots |
+|:--|--:|--:|--:|--:|--:|--:|
+| 0ad | 104,752 | 3.39% (33) | 0.96% (27) | 3.98% (27) | 3.98% (27) | 33 |
+| angle | 52,534 | 7.48% (38) | 2.36% (22) | 6.65% (22) | 7.48% (38) | 38 |
+| lumos | 320,888 | 9.54% (111) | 6.62% (26) | 9.82% (26) | 10.18% (57) | 111 |
+| quake3e | 34,014 | 10.88% (29) | 8.25% (9) | 13.46% (9) | 14.02% (14) | 29 |
+| sascha_glsl | 204,501 | 10.82% (143) | 6.52% (28) | 9.26% (28) | 11.59% (107) | 143 |
+| sascha_hlsl (held out) | 181,622 | 9.15% (115) | 7.11% (43) | 10.23% (43) | 14.15% (120) | 115 |
+| sascha_slang | 191,414 | 7.12% (101) | 5.84% (44) | 9.87% (44) | 10.99% (99) | 101 |
+| skia (held out) | 182,811 | 7.35% (117) | 7.71% (48) | 10.58% (48) | 11.22% (71) | 117 |
+| wicked | 1,281,687 | 1.44% (82) | 6.02% (50) | 6.91% (50) | 6.91% (50) | 82 |
+| xenia | 196,393 | 0.93% (17) | 4.01% (10) | 4.28% (10) | 4.28% (10) | 17 |
+
+On angle the warm-only pack beats every replanned warm pack: warm-winner
+(6.65%) is worse than warm-only (7.48%), and warm-select falls back to the
+production plan. Wicked and Xenia, where warm roots barely help, get most
+of their gain from replanning.
+
+### Bake time
+
+Ryzen 9 5950X, one core (`taskset -c 0`), under the shared perf lock with
+other experiments active on the host. Summed over the 30 cases. Encode is
+counted once per price set. A rich-local bake is trace parse, refit and
+bake. A warm bake is trace parse, refit and `BakeWarmPack`, including its
+per-block fallback trials. The determinism re-bake, decode check and file
+writes are excluded.
+
+| Stage, production plan | Pass 1 s | Pass 2 s |
+|:--|--:|--:|
+| Encode | 9.24 | 9.25 |
+| Rich-local bake | 7.60 | 7.60 |
+| Warm bake, wres | 9.00 | 9.03 |
+| Warm bake, no-wres | 7.98 | 8.00 |
+| Warm bake, pb-warm-ext | 7.87 | 7.88 |
+
+The second pass repeated `v2` and `fixed` with all policies. Totals moved
+by −0.18% to +0.33%; per-case ratios ranged from 0.96 to 1.08. A wres bake
+costs 1.4 s (18%) more than a rich-local bake. Warm-select replaces the
+rich-local bakes with warm bakes, so it costs less than warm-winner,
+which needs every rich-local bake plus one warm bake.
+
+### Decode time
+
+`arixv_arxp_replan_warm wtime` decodes every pack of a case in one
+process with one persistent worker pool (`DecodeWarmPackWithPool`, the
+warm prototype's benchmark decoder, which also reads `ARXK`). Each of 11
+timed runs follows one warm-up and rotates the order of the eight packs.
+The warm-up decode of every pack must match the first pack byte for
+byte. The frozen pack appears twice to measure A/A noise. Entries sum the
+per-case medians.
+
+**Ryzen 9 5950X**, CPUs 0–15, workers = P, shared perf lock:
+
+| Pack set | All ms | Change | P=1 | P=8 | P=16 | Held-out | Per-case median ratio |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| Frozen | 361 | — | 243 | 68 | 50 | 42 | — |
+| Frozen again (A/A) | 360 | −0.3% | −0.1% | −0.3% | −1.3% | −0.9% | 0.999 (0.93–1.02) |
+| Warm-only wres | 364 | +1.0% | +1.0% | +2.4% | −0.8% | +1.9% | 1.032 |
+| Replan best of 5 | 362 | +0.3% | −0.4% | +1.9% | +1.6% | +2.5% | 1.032 |
+| Warm-winner wres | 363 | +0.6% | +0.0% | +1.9% | +1.4% | +2.5% | 1.056 |
+| Warm-select wres | 361 | +0.1% | −0.1% | +0.3% | +0.7% | +1.9% | 1.041 |
+| Warm-select no-wres | 362 | +0.4% | +0.1% | +0.7% | +1.4% | +4.2% | 1.037 |
+| Warm-select pb-warm-ext | 360 | −0.2% | −0.0% | −1.6% | +1.0% | +2.7% | 1.016 |
+
+**Jetson AGX** (aarch64, 4 cores, g++ 9.4 `-O3`), CPUs 0–3,
+workers = min(P, 4), so P=8 and P=16 packs ran on 4 workers. Built from
+`git archive` of the experiment commit in a `mktemp -d` directory; pack
+hashes were checked after copying and the directory was removed
+afterwards:
+
+| Pack set | All ms | Change | P=1 | P=8 | P=16 | Held-out | Per-case median ratio |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| Frozen | 1558 | — | 841 | 356 | 361 | 174 | — |
+| Frozen again (A/A) | 1547 | −0.7% | −0.3% | −0.5% | −1.7% | −1.0% | 0.993 (0.92–1.03) |
+| Warm-only wres | 1626 | +4.4% | +2.7% | +5.9% | +6.8% | +5.8% | 1.075 |
+| Replan best of 5 | 1536 | −1.4% | −0.9% | −4.0% | +0.1% | +0.2% | 1.022 |
+| Warm-winner wres | 1576 | +1.2% | +0.3% | −0.3% | +4.6% | +3.0% | 1.048 |
+| Warm-select wres | 1588 | +2.0% | +0.4% | +2.3% | +5.2% | +5.0% | 1.092 |
+| Warm-select no-wres | 1567 | +0.6% | −0.4% | −0.1% | +3.4% | +4.2% | 1.053 |
+| Warm-select pb-warm-ext | 1547 | −0.7% | −0.4% | −2.4% | +0.2% | +2.0% | 1.024 |
+
+Wicked is about 57% of every frozen sum and mostly decodes faster after
+replanning (ratios 0.93–1.02 on both hosts), which hides slowdowns on smaller packs. Per
+case, the median ratio of replanned and warm packs is 1.02–1.09, outside
+the A/A median (0.99–1.00) but inside its per-case range. At P=1, 0ad,
+angle, lumos and the three Sascha packs are 1–10% slower after
+replanning on both hosts, with or without warm roots. This is
+replanning's extra residual work, which the phase-1 timing above did not
+resolve. The largest ratios (1.2–1.5) are Quake3e and the Sascha packs at
+P=8/16, which decode in under 3 ms on Ryzen; there, the stage-1 model
+snapshot and the barrier are a larger share of the time. Warm-select wres is the slowest
+policy on the Jetson at P=16 (+5.2%), where stage 2 is 4 workers deep.
+
+### Recommendation
+
+- **Best compression: best of 5 price sets, chosen by warmed bytes, with
+  `s1s2-warm-ext-first-wres`.** 8.49% below frozen rich-local (12.68% on
+  the held-out packs), 20.75% below v2, at 5.5× the bake time. Decode
+  sums change by +0.1% on Ryzen and +2.0% on the Jetson; the per-case
+  median ratios are 1.04 and 1.09.
+- **Cheapest worthwhile point: fixed prices plus wres.** 6.98% at 1.08×
+  bake time, with no search.
+- **Select by warmed bytes, not by rich-local winners.** At the same
+  search, warm-select saves 0.35–0.75 points more for no extra bake
+  time. Warming the rich-local winner loses about a quarter of the wres
+  gain,
+  because the winner already converted the roots that warming would have
+  made cheap.
+- **wres carries most of the remaining warm value.** Without it, warm
+  roots add only 1.0–1.8 points on top of replanning (0.7–1.0 for
+  per-block warming). If wres is not adopted, replanning alone captures
+  most of what warm roots would add.
+- **Next idea:** price sets tuned for warm roots. Under wres the most
+  expensive patch price (`l600p900`) and the production plan win most
+  often, so the search set picked for rich-local is probably not the best
+  one for warm roots.
+
+### Caveats
+
+- **Search sets were chosen for rich-local**, on the training packs only.
+  Nothing here was tuned for warm roots or on the held-out packs.
+- **The warm planner sees v2 prices.** Warm-select picks among plans
+  priced for rich-local; it does not model warm root costs.
+- **Root counts are planner members.** Warm packs keep the same roots
+  as the plan they warm; the counts show how many members stay
+  standalone, not how many get warmed.
+- **Decode times come from the warm prototype's decoder** with a
+  persistent pool, not the production decoder or the `arxp_live.cpp`
+  benchmark decoder in the phase-1 timing. The separate optimized
+  decoder branch was not used.
+- **Jetson P=8/16 used 4 workers.** Those packs were planned for 8 or 16
+  workers.
+- **One shared Ryzen host.** Other experiments were running while the
+  perf lock was held by this one. A/A per-case ratios ranged 0.93–1.02
+  on Ryzen and 0.92–1.03 on the Jetson.
+
+### Checks
+
+- All 600 sweep rows: identical bytes on a second bake and byte-exact
+  decode. Every timed pack matched the first pack of its group on decode,
+  on both hosts. The perf bake pass reproduced the sweep's bytes and
+  hashes.
+- `ctest --preset default`: 11/11 with `check_generated` excluded. The
+  generator check passes against main's pinned grammar.
+- Research build: 25/26, all but `check_generated`, including
+  `arxp_replan_warm_test_p1/p8` and `arxp_warm_root_test`.
+- ASan/UBSan research build: replan, replan-warm and warm-root tests 5/5,
+  and clean corpus runs of 0ad P=8, Skia P=16 and Sascha HLSL P=16 with
+  wres and pb-warm-ext.
+- The branch changes no production source relative to main `77172d1`.
 
 ## Reproduction
 
@@ -407,6 +657,32 @@ python3 scripts/bench/arxp_replan_select.py 5 build/replan/base.csv build/replan
 scripts/bench/build_arxp_replan.sh
 scripts/bench/arxp_replan_perf.sh
 ```
+
+Warm roots on replanned packs (branch `t3/arxp-v2-replan-experiment`):
+
+```bash
+cmake --build build/research -j8 --target arixv_arxp_replan_warm
+ctest --test-dir build/research -R 'arxp_replan|warm_root' --output-on-failure
+OUT=build/replan-o3w WARM=1 scripts/bench/build_arxp_replan.sh
+REPLAN=build/replan-o3w/arixv_arxp_replan_warm OUT=build/replan/w1 KEEP=1 \
+  WARM=s1s2-warm-ext-first-wres,s1s2-warm-ext-first,pb-warm-ext \
+  scripts/bench/arxp_replan_sweep.sh v2 fixed:lit=600,pat=500,cmd=700 \
+  sk70:slit=700,klit=700 l800p600:lit=800,pat=600 l600p900:lit=600,pat=900
+python3 scripts/bench/arxp_replan_warm_summary.py build/replan/w1/all.csv
+# Single-core bake and decode timing (holds the perf lock); writes
+# build/replan/wperf/{bake,decode}.csv, groups.txt and labels.txt
+scripts/bench/arxp_replan_warm_perf.sh
+python3 scripts/bench/arxp_replan_warm_summary.py build/replan/wperf/bake.csv
+# On another host, from a copy with build/replan/w1 and the groups file:
+#   REPLAN=b/arixv_arxp_replan_warm OUT=build/replan/wgroups STAGE=decode \
+#     CPUS=0-3 CAP=4 LOCK=$PWD/lock scripts/bench/arxp_replan_warm_perf.sh
+```
+
+`run --warm POL,...` adds `roots,root_bytes` to every rich-local row and
+one row per policy named `SET+POL`, with `warm_root_blocks,
+warm_res_blocks,s1_model_mem_bytes` appended. `wtime WORKERS RUNS FILE`
+reads one group of packs of the same modules per line and prints
+`file,workers,bytes,median_ms,q1_ms,q3_ms,s1_ms,s2_ms`.
 
 A variant spec is `NAME[:PRICES[/PRICES...]]`. The keys are those in the
 table under [Method](#method), plus `score=1` for the layout scorer. A
