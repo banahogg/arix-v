@@ -397,7 +397,9 @@ struct PracticalModels {
   //   3: same_delta (mapped + slot.pdelta)
   //   4: learned_interp_1 (cache[base_word +- 1] -+ 1)
   //   5: learned_interp_near (cache[base_word +- 2..R] -+ d)
-  Prob t1_prob[2][6];
+  //   6: alternative supplied by the caller (span-local map experiment:
+  //      the remap table's value where a local map overrides it)
+  Prob t1_prob[2][7];
   Prob t2_hit_prob[2];
   Prob t2_idx_tree[32];  // shared adaptive bit-tree for up to 16 Tier-2 cands
   bulk::FullU32Model esc_model[2];  // 0: at_id, 1: !at_id
@@ -1547,6 +1549,92 @@ void Values::Decode(arixv::RangeDecoder& rc, const Copy& copy,
     int Direct(int) { return rc.DecodeBitDirect(); }
   } c{rc};
   state_->Code(c, copy, in, patches);
+}
+}  // namespace joint
+}  // namespace arixv_trace
+
+// Tier 1, one inherited site or patch at a time, for the span-local map
+// experiment (docs/development/arxp-span-local-map.md). With no alternative
+// and the table value as `mapped`, the calls reproduce Values exactly.
+namespace arixv_trace {
+namespace joint {
+struct SiteValues::State {
+  patch_exp::PracticalModels models{};
+  patch_exp::MemberCausalState history;
+  patch_exp::FixedBaseCache cache;
+  const patch_exp::ModeParams params =
+      patch_exp::ParamsFor(patch_exp::PracticalMode::kTier1);
+  uint64_t* hits = nullptr;
+
+  template <class C>
+  uint32_t Code(C& coder, const Words& map, uint32_t slot, uint32_t base,
+                uint32_t mapped, bool at_id, uint32_t alt, uint32_t actual) {
+    auto plan = patch_exp::BuildCandidates(params, models, cache, history, slot,
+                                           base, mapped, at_id, map);
+    if (alt != kNone && alt != mapped) {
+      bool dup = false;
+      for (size_t k = 0; k < plan.nt1; ++k) dup |= plan.t1_vals[k] == alt;
+      if (!dup) {
+        const size_t n = std::min<size_t>(plan.nt1, 7);
+        for (size_t k = n; k > 0; --k) {
+          plan.t1_vals[k] = plan.t1_vals[k - 1];
+          plan.t1_srcs[k] = plan.t1_srcs[k - 1];
+        }
+        plan.t1_vals[0] = alt;
+        plan.t1_srcs[0] = 6;
+        plan.nt1 = n + 1;
+      }
+    }
+    const uint32_t v =
+        patch_exp::CodePracticalPatch(coder, models, plan, at_id, actual);
+    if (hits) {
+      size_t src = 7;
+      for (size_t k = 0; k < plan.nt1; ++k)
+        if (plan.t1_vals[k] == v) {
+          src = plan.t1_srcs[k];
+          break;
+        }
+      ++hits[(at_id ? 8 : 0) + src];
+    }
+    patch_exp::UpdateCausalAfterPatch(params, cache, history, slot, base,
+                                      mapped, at_id, plan.has_nonid_remap, v);
+    return v;
+  }
+};
+SiteValues::SiteValues() : state_(new State) {}
+SiteValues::~SiteValues() = default;
+void SiteValues::SetHitCounter(uint64_t* hits) { state_->hits = hits; }
+void SiteValues::BeginMember(uint32_t slots) {
+  state_->history.Reset(slots);
+  state_->cache.Clear();
+}
+void SiteValues::Observe(uint32_t slot, uint32_t base, uint32_t value) {
+  auto& s = *state_;
+  s.cache.Put(slot, base, value);
+  auto& h = s.history.slots[slot];
+  h.have_bf = true;
+  h.last_b = base;
+  h.last_f = value;
+}
+uint32_t SiteValues::Encode(arixv::RangeEncoder& rc, const Words& map,
+                            uint32_t slot, uint32_t base, uint32_t mapped,
+                            bool at_id, uint32_t alt, uint32_t actual,
+                            double* bits) {
+  patch_exp::EncCoder c(rc);
+  const uint32_t v = state_->Code(c, map, slot, base, mapped, at_id, alt, actual);
+  if (bits) *bits += c.bits;
+  return v;
+}
+uint32_t SiteValues::Decode(arixv::RangeDecoder& rc, const Words& map,
+                            uint32_t slot, uint32_t base, uint32_t mapped,
+                            bool at_id, uint32_t alt) {
+  struct Reader {
+    enum { kEncoding = false };
+    arixv::RangeDecoder& rc;
+    int Bit(arixv::Prob& p, int) { return rc.DecodeBit(p); }
+    int Direct(int) { return rc.DecodeBitDirect(); }
+  } c{rc};
+  return state_->Code(c, map, slot, base, mapped, at_id, alt, 0);
 }
 }  // namespace joint
 }  // namespace arixv_trace

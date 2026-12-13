@@ -22,75 +22,6 @@
 
 namespace arixv_trace::joint {
 namespace ft = arixv::pack::features;
-// Same caller-participating worker pool as pack_api_bench.
-class Pool {
- public:
-  explicit Pool(unsigned workers) {
-    for (unsigned i = 1; i < workers; ++i) {
-      threads_.emplace_back([this] { Loop(); });
-    }
-  }
-  ~Pool() {
-    {
-      std::lock_guard<std::mutex> l(mu_);
-      stop_ = true;
-      ++gen_;
-    }
-    cv_.notify_all();
-    for (auto& t : threads_) t.join();
-  }
-  void Run(size_t n, const std::function<void(size_t)>& task) {
-    if (n == 0) return;
-    {
-      std::lock_guard<std::mutex> l(mu_);
-      task_ = &task;
-      n_ = n;
-      next_.store(0);
-      active_ = threads_.size();
-      ++gen_;
-    }
-    cv_.notify_all();
-    Work();
-    std::unique_lock<std::mutex> l(mu_);
-    done_cv_.wait(l, [this] { return active_ == 0; });
-    task_ = nullptr;
-  }
-
- private:
-  void Work() {
-    for (;;) {
-      const size_t i = next_.fetch_add(1);
-      if (i >= n_) return;
-      (*task_)(i);
-    }
-  }
-  void Loop() {
-    uint64_t seen = 0;
-    for (;;) {
-      {
-        std::unique_lock<std::mutex> l(mu_);
-        cv_.wait(l, [&] { return gen_ != seen; });
-        seen = gen_;
-        if (stop_) return;
-      }
-      Work();
-      {
-        std::lock_guard<std::mutex> l(mu_);
-        if (--active_ == 0) done_cv_.notify_one();
-      }
-    }
-  }
-  std::vector<std::thread> threads_;
-  std::mutex mu_;
-  std::condition_variable cv_, done_cv_;
-  uint64_t gen_ = 0;
-  bool stop_ = false;
-  const std::function<void(size_t)>* task_ = nullptr;
-  size_t n_ = 0;
-  size_t active_ = 0;
-  std::atomic<size_t> next_{0};
-};
-
 struct Job {
   uint32_t bi, first;
   bool stage1;
@@ -101,7 +32,8 @@ struct Job {
   std::vector<bulk::Member> own;
   std::vector<bulk::OwnScan> scans;
   bool Run(uint8_t mode, const std::vector<bulk::Member>& shared,
-           const rm::Stage1Snapshot* snapshot, rm::Stage1SnapshotPtr& part) {
+           const rm::Stage1Snapshot* snapshot, rm::Stage1SnapshotPtr& part,
+           Factory factory, Factory alt) {
     if (!mode)
       return bulk::DecodeBlock(data, len, sizes.data(), outs.data(),
                                sizes.size(), shared.data(), shared.size(), &own,
@@ -120,7 +52,8 @@ struct Job {
     data += n;
     bulk::Models md{};
     Tables tables(mode & 4, bi, stage1 ? 1 : 2, snapshot);
-    auto patches = MakeStream();
+    if ((mode & 16) && !alt) return false;
+    auto patches = (mode & 16) ? alt() : factory();
     Words residual;
     std::unique_ptr<arixv::ResidualStream> stream;
     std::unique_ptr<Context> ctx;
@@ -292,7 +225,8 @@ struct Job {
   }
 };
 
-bool Decode(const Bytes& bytes, Pool& pool, std::vector<Bytes>& out) {
+bool Decode(const Bytes& bytes, Pool& pool, std::vector<Bytes>& out,
+            Factory factory, Factory alt) {
   Directory d;
   if (!Inspect(bytes, d)) return false;
   std::vector<Job> jobs(d.order.size());
@@ -334,7 +268,7 @@ bool Decode(const Bytes& bytes, Pool& pool, std::vector<Bytes>& out) {
         mode = *j.data++;
         --j.len;
       }
-      if (!j.Run(mode, shared, snapshot.get(), parts[i])) {
+      if (!j.Run(mode, shared, snapshot.get(), parts[i], factory, alt)) {
         ok = false;
         return;
       }
@@ -352,6 +286,7 @@ bool Decode(const Bytes& bytes, Pool& pool, std::vector<Bytes>& out) {
   pool.Run(jobs.size() - d.s1, [&](size_t i) { run(i + d.s1); });
   return ok;
 }
+#ifndef ARIXV_LIVE_NO_MAIN
 struct Result {
   const char* name;
   Bytes bytes;
@@ -390,7 +325,7 @@ bool Bench(const char* path, unsigned workers, int runs) {
       if (!i)
         for (auto& m : out) std::fill(m.begin(), m.end(), 0xa5);
       auto start = std::chrono::steady_clock::now();
-      bool ok = Decode(r.bytes, pool, out);
+      bool ok = Decode(r.bytes, pool, out, MakeStream);
       double ms = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - start)
                       .count();
@@ -412,7 +347,9 @@ bool Bench(const char* path, unsigned workers, int runs) {
   std::fflush(stdout);
   return true;
 }
+#endif  // ARIXV_LIVE_NO_MAIN
 }  // namespace arixv_trace::joint
+#ifndef ARIXV_LIVE_NO_MAIN
 int main(int argc, char** argv) {
   if (argc < 4) return 2;
   unsigned workers = std::atoi(argv[1]);
@@ -422,3 +359,4 @@ int main(int argc, char** argv) {
   for (int i = 3; i < argc; ++i)
     if (!arixv_trace::joint::Bench(argv[i], workers, runs)) return 1;
 }
+#endif  // ARIXV_LIVE_NO_MAIN

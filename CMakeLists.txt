@@ -612,6 +612,34 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
       add_test(NAME arxp_live_test COMMAND arixv_arxp_live 2 1 ${_joint_cases})
     endif()
 
+    # Span-local ID mapping experiment on the rich-local stream
+    # (docs/development/arxp-span-local-map.md).
+    add_executable(arixv_arxp_span_map tools/research/arxp_span_map_main.cpp
+      tools/research/arxp_span_map.cpp tools/research/arxp_span_map_analyze.cpp
+      tools/research/arxp_live.cpp tools/research/arxp_stream.cpp
+      tools/research/arxp_joint_main.cpp
+      tools/research/arxp_trace.cpp tools/research/arxp_patch_pos.cpp
+      tools/research/arxp_patch_value_exp.cpp tools/research/arxp_remap_exp.cpp
+      tools/research/arxp_residual_ctx.cpp)
+    arixv_apply_compile_options(arixv_arxp_span_map)
+    target_include_directories(arixv_arxp_span_map PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools/research)
+    target_compile_definitions(arixv_arxp_span_map PRIVATE
+      ARIXV_JOINT_BENCH=1 ARIXV_LIVE_NO_MAIN=1)
+    target_link_libraries(arixv_arxp_span_map PRIVATE arixv_internal
+      Threads::Threads)
+    if(ARIXV_BUILD_TESTS)
+      # Bakes every variant twice (identical bytes required) and decodes it
+      # with the experimental decoder; any mismatch fails.
+      add_test(NAME arxp_span_map_test
+        COMMAND arixv_arxp_span_map bake ${_joint_cases})
+      add_test(NAME arxp_span_map_debug_test
+        COMMAND arixv_arxp_span_map bake --variants seq,repeat,repeat+near+lc
+          ${_joint_cases})
+      set_tests_properties(arxp_span_map_debug_test PROPERTIES
+        ENVIRONMENT "ARIXV_SM_DEBUG=1")
+    endif()
+
     # Patch-position experiment (docs/development/arxp-patch-positions.md).
     add_executable(arixv_arxp_patch_pos tools/research/arxp_patch_pos_main.cpp
       tools/research/arxp_patch_pos.cpp tools/research/arxp_trace.cpp)

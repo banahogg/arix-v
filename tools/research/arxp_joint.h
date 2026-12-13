@@ -67,5 +67,27 @@ class Values {
   std::unique_ptr<State> state_;
 };
 
+// Tier 1 values one site at a time (span-local map experiment). One
+// instance per coded block. `alt` adds a first candidate (kNone: none).
+class SiteValues {
+ public:
+  SiteValues();
+  ~SiteValues();
+  void BeginMember(uint32_t slots);
+  // Research statistics: hits[(at_id ? 8 : 0) + source], 7 = escape.
+  void SetHitCounter(uint64_t* hits);
+  // An inherited site that was not patched; `value` is its final word.
+  void Observe(uint32_t slot, uint32_t base, uint32_t value);
+  uint32_t Encode(arixv::RangeEncoder&, const Words& map, uint32_t slot,
+                  uint32_t base, uint32_t mapped, bool at_id, uint32_t alt,
+                  uint32_t actual, double* bits);
+  uint32_t Decode(arixv::RangeDecoder&, const Words& map, uint32_t slot,
+                  uint32_t base, uint32_t mapped, bool at_id, uint32_t alt);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
+
 }  // namespace joint
 }  // namespace arixv_trace

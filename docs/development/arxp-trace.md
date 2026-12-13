@@ -449,6 +449,11 @@ using its last decoded occurrence in an earlier span of the same slot.
 It fixes 3,147 misses but breaks 76,411 previously correct predictions.
 Many departures from the usual mapping are temporary. A local predictor
 needs a way to recognize an exception before replacing a stable mapping.
+The [span-local mapping experiment](arxp-span-local-map.md) finds the
+exceptions strictly span-local. A one-span temporary map with deviation
+contexts saves 1.07% of whole-pack bytes against rich-local, with real
+round trips. Most of the oracle gap is the cost of signalling each new
+span delta.
 
 This is an offline search over frozen decisions. It repeats sorting and
 command coding, and does not measure production bake time, decode latency
