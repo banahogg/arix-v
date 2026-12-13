@@ -664,6 +664,8 @@ SpanCost MakeSpanCost(uint8_t mode, uint64_t budget) {
       return {true, 8, false};
     case kSpanPlanFastAccept:
       return {true, 4, true};
+    case kSpanPlanTw4:
+      return {true, 4, false};
     case kSpanPlanAuto:
     default: {
       // At default latency_budget_pct (150%) and above, prioritize maximum

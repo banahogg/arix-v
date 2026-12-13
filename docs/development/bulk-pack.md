@@ -579,11 +579,16 @@ standalone-ARX2 `bpw` residual estimate (`oracle`) separate from
 decoder-available quantities:
 
 ```bash
-# Capture traces per policy (requires -DARIXV_BUILD_RESEARCH=ON)
+# Build arixv_arxp_trace with research support enabled
+cmake -S . -B build/research -DCMAKE_BUILD_TYPE=Release -DARIXV_BUILD_RESEARCH_PACK=ON
+cmake --build build/research --target arixv_arxp_trace -j
+# Run from the checkout containing corpus/packs/*.list (or point B/OUT at your worktree)
+mkdir -p build/traces_cal2
 for p in 0ad angle lumos quake3e sascha_glsl sascha_hlsl sascha_slang skia wicked xenia; do
-  for m in legacy size auto; do
+  for m in legacy size tw4; do
     build/research/arixv_arxp_trace capture --parallelism 1 --span-plan "$m" \
-      -o "build/traces_cal2/${p}-p1-${m}.arxt" -- $(cat corpus/packs/${p}.list)
+      --oracle=standalone -o "build/traces_cal2/${p}-p1-${m}.arxt" \
+      -- "@corpus/packs/${p}.list" || exit 1
   done
 done
 python3 scripts/bench/arxp_span_calibration.py \
@@ -618,11 +623,37 @@ Known approximation limitations:
 #### Separating post-remap refinement from time weighting
 
 Three cyclic-rotated passes (`legacy`, `size` [`time_w = 0`], `tw4`
-[`time_w = 4`], 9 decode runs per point, Release+LTO pinned to cores 0–15)
+[`time_w = 4`, `delta_time = false`], all holding the layout budget at the
+default `150%`, 9 decode runs per point, Release+LTO pinned to cores 0–15)
 across all 10 packs at `P = 1, 8, 16` isolate post-remap refinement from time
 weighting under both `--initial-layout` (fixed layout) and `--profile-blocks`
-(production 4-layout planner). All 540 encodes verified byte-exact and
-deterministic across repetitions:
+(production 4-layout planner):
+
+```bash
+cmake --preset release-lto && cmake --build --preset release-lto --target arixv_pack_api_bench -j
+mkdir -p build/bench_cmp2
+B=build/release-lto/arixv_pack_api_bench
+for mode_flag in --initial-layout --profile-blocks; do
+  tag=$([ "$mode_flag" = --initial-layout ] && echo iso || echo prod)
+  for r in 1 2 3; do
+    case "$r" in
+      1) order="legacy size tw4" ;;
+      2) order="size tw4 legacy" ;;
+      3) order="tw4 legacy size" ;;
+    esac
+    for m in $order; do
+      for list in corpus/packs/*.list; do
+        flock -x /tmp/arixv-neon-experiments-perf.lock \
+          taskset -c 0-15 "$B" "$mode_flag" --bulk-only --span-plan "$m" \
+          --parallelism 1,8,16 --workers 1,4,8,16 --runs 9 \
+          --id "$(basename "$list" .list)" -- "@$list" || exit 1
+      done > "build/bench_cmp2/${tag}_${m}_r${r}.jsonl"
+    done
+  done
+done
+```
+
+All 540 encodes verified byte-exact and deterministic across repetitions:
 
 | Scope & P | `legacy` bytes | `size` (`tw=0`) | `tw4` (`tw=4`) | `size` vs `tw4` | `size` enc | `size` med dec (w=P) | `size` vs `tw4` med dec |
 |---|---:|---:|---:|---:|---:|---:|---:|

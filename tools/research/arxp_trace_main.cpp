@@ -60,7 +60,7 @@ int Usage() {
       "usage:\n"
       "  arixv_arxp_trace capture -o OUT.arxt [--parallelism N] [--budget PCT]\n"
       "      [--max-block-bytes N] [--initial-layout]\n"
-      "      [--span-plan auto|legacy|size|fast|fast-accept]\n"
+      "      [--span-plan auto|legacy|size|tw4|fast|fast-accept]\n"
       "      [--oracle=none|standalone|inst] -- FILE... | @LIST\n"
       "  arixv_arxp_trace capture -o OUT.arxt --pack IN.arxp [--oracle=...]\n"
       "  arixv_arxp_trace report TRACE.arxt\n"
@@ -137,6 +137,7 @@ int Capture(int argc, char** argv) {
       if (span_plan_name == "auto") span_plan = arixv::pack::kSpanPlanAuto;
       else if (span_plan_name == "legacy") span_plan = arixv::pack::kSpanPlanLegacy;
       else if (span_plan_name == "size") span_plan = arixv::pack::kSpanPlanSize;
+      else if (span_plan_name == "tw4") span_plan = arixv::pack::kSpanPlanTw4;
       else if (span_plan_name == "fast") span_plan = arixv::pack::kSpanPlanFast;
       else if (span_plan_name == "fast-accept") span_plan = arixv::pack::kSpanPlanFastAccept;
       else return Usage();

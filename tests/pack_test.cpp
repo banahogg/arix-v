@@ -2346,8 +2346,8 @@ void TestSpanPlanning(const std::vector<Bytes>& fx) {
   std::vector<const Bytes*> ms;
   for (const Bytes& m : mods) ms.push_back(&m);
   for (uint8_t mode : {pk::kSpanPlanAuto, pk::kSpanPlanLegacy,
-                       pk::kSpanPlanSize, pk::kSpanPlanFast,
-                       pk::kSpanPlanFastAccept}) {
+                       pk::kSpanPlanSize, pk::kSpanPlanTw4,
+                       pk::kSpanPlanFast, pk::kSpanPlanFastAccept}) {
     for (uint32_t par : {1u, 8u}) {
       pk::EncodeParams p = Bulk(par, 150);
       p.span_plan = mode;

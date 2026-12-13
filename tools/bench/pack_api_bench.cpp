@@ -323,6 +323,7 @@ int main(int argc, char** argv) {
       if (span_plan_name == "auto") span_plan = pk::kSpanPlanAuto;
       else if (span_plan_name == "legacy") span_plan = pk::kSpanPlanLegacy;
       else if (span_plan_name == "size") span_plan = pk::kSpanPlanSize;
+      else if (span_plan_name == "tw4") span_plan = pk::kSpanPlanTw4;
       else if (span_plan_name == "fast") span_plan = pk::kSpanPlanFast;
       else if (span_plan_name == "fast-accept") span_plan = pk::kSpanPlanFastAccept;
       else return 2;

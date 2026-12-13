@@ -154,14 +154,15 @@ struct EncodeParams {
   //                    >= 150 (default), scaling time weight linearly for < 150
   //   kSpanPlanLegacy: pre-Phase-1 greedy spans without post-remap refinement
   //   kSpanPlanSize:   post-remap extend/cut weighted for bytes only
-  //   kSpanPlanFast:   post-remap extend/cut with fixed low-latency weight
-  //   kSpanPlanFastAccept: kSpanPlanFast plus time-weighted delta-vs-ARX2
+  //   kSpanPlanFast:   post-remap extend/cut with fixed low-latency weight (8)
+  //   kSpanPlanFastAccept: time_w=4 plus time-weighted delta-vs-ARX2
+  //   kSpanPlanTw4:    post-remap extend/cut with fixed time_w=4 (delta_time=false)
   uint8_t span_plan = 0;
 };
 inline constexpr uint8_t kBulkOff = 0, kBulkAuto = 1, kBulkOnly = 2;
 inline constexpr uint8_t kSpanPlanAuto = 0, kSpanPlanLegacy = 1,
                          kSpanPlanSize = 2, kSpanPlanFast = 3,
-                         kSpanPlanFastAccept = 4;
+                         kSpanPlanFastAccept = 4, kSpanPlanTw4 = 5;
 struct EncodeStats {
   uint32_t stage1_blocks = 0, stage2_blocks = 0, stored_blocks = 0;
   uint64_t stage1_bytes = 0, largest_block_bytes = 0, header_bytes = 0;
