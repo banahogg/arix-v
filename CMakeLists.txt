@@ -583,6 +583,25 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
     target_link_libraries(arxp_trace_test PRIVATE arixv_internal)
     target_link_libraries(arxp_trace_oracle_test PRIVATE
       arixv_internal_research_cost)
+
+    # Residual-context experiments on those traces
+    # (docs/development/arxp-residual-context.md). Needs the cost library.
+    add_executable(arixv_arxp_residual_ctx tools/research/arxp_residual_ctx.cpp
+      tools/research/arxp_residual_ctx_main.cpp tools/research/arxp_trace.cpp)
+    add_executable(arxp_residual_ctx_test tests/arxp_residual_ctx_test.cpp
+      tools/research/arxp_residual_ctx.cpp tools/research/arxp_trace.cpp)
+    foreach(_rctx arixv_arxp_residual_ctx arxp_residual_ctx_test)
+      arixv_apply_compile_options(${_rctx})
+      target_include_directories(${_rctx} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/research
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      target_link_libraries(${_rctx} PRIVATE arixv_internal_research_cost)
+    endforeach()
+    if(ARIXV_BUILD_TESTS)
+      add_test(NAME arxp_residual_ctx_test
+        COMMAND arxp_residual_ctx_test
+          --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+    endif()
   endif()
 
   if(ARIXV_BUILD_LIBFUZZER)
