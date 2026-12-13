@@ -1458,9 +1458,15 @@ bool SameAbs(const PlanMod& a, size_t i, const PlanMod& b, size_t j) {
 }
 
 // Frames, roles and per-instruction literal costs of a module coded alone.
-bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
+// With `chain`, the module starts from the block's model chain instead (as
+// the coder does: WARM carries the previous structural member's statistics)
+// and the chain advances to its final state.
+bool CostPass(const pack::ModuleView& m, PlanMod* pm,
+              std::unique_ptr<ModelState>* chain = nullptr, bool warm = false) {
   if (!IsSpirvModelEligible(m.data, m.size)) return false;
-  const auto model = std::make_unique<ModelState>();
+  std::unique_ptr<ModelState> model =
+      chain ? pack_transfer::NextModel(*chain, warm)
+            : std::make_unique<ModelState>();
   model->tracker.Reserve(m.size / 4);
   CostBits bits;
   EncodeIO io(m.data, m.size);
@@ -1474,6 +1480,7 @@ bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
   pm->frames = std::move(hook.frames);
   pm->mask = std::move(hook.roles);
   pm->bits = std::move(hook.costs);
+  if (chain) *chain = std::move(model);
   return pm->bits.size() == pm->frames.size();
 }
 
@@ -1484,7 +1491,14 @@ bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
 // its estimated signalling and ID-restoration cost.
 class Planner {
  public:
-  explicit Planner(std::vector<PlanMod>& mods) : mods_(mods) {}
+  explicit Planner(std::vector<PlanMod>& mods,
+                   const pack::V1PlanKnobs& knobs = pack::V1PlanKnobs{})
+      : mods_(mods),
+        lit_pm_(knobs.lit_pm),
+        bias_(knobs.bias_q16),
+        depth_(knobs.depth),
+        pref_(knobs.pref),
+        pref_max_(knobs.pref_max) {}
 
   void AddToIndex(uint32_t ui) {
     const PlanMod& m = mods_[ui];
@@ -1500,6 +1514,8 @@ class Planner {
     const size_t n = T.tok.size();
     maps_.assign(k, {});
     deltas_.assign(k, 0);
+    used_.clear();
+    if (pref_) used_mark_.resize(mods_.size(), 0);
     size_t pos = 0;
     int prev_copy = 0;
     bool have_rep = false;
@@ -1520,8 +1536,25 @@ class Planner {
         if (it != index_.end()) {
           const auto& lst = it->second;
           size_t taken = 0;
-          for (size_t i = lst.size(); i-- > 0 && taken < kPlanDepth;) {
+          size_t i = lst.size();
+          while (i > 0 && taken < depth_) {
+            --i;
             ++taken;
+            if (rep_possible_ && lst[i].first == rep_m &&
+                lst[i].second == rep_p) {
+              continue;
+            }
+            cands.push_back({lst[i].first, lst[i].second, false});
+          }
+          // Research knob (V1PlanKnobs::pref); off in production. At most
+          // `pref_max` extra candidates.
+          for (size_t scanned = 0, extra = 0; pref_ && !used_.empty() &&
+                                              i > 0 && scanned < pref_ &&
+                                              extra < pref_max_;
+               ++scanned) {
+            --i;
+            if (used_mark_[lst[i].first] != k + 1) continue;
+            ++extra;
             if (rep_possible_ && lst[i].first == rep_m &&
                 lst[i].second == rep_p) {
               continue;
@@ -1545,10 +1578,14 @@ class Planner {
           best = c;
         }
       }
-      if (any && best_net > 0) {
+      if (any && best_net > bias_) {
         md_.start[prev_copy].Code(true);
         if (rep_possible_) md_.rep.Code(best.is_rep);
         Commit(T, pos, best.m, best.p, best_len);
+        if (pref_ && used_mark_[best.m] != k + 1) {
+          used_mark_[best.m] = k + 1;
+          used_.push_back(best.m);
+        }
         out->push_back({static_cast<uint32_t>(pos), mods_[best.m].member,
                         best.p, best_len});
         pos += best_len;
@@ -1565,6 +1602,11 @@ class Planner {
   }
 
  private:
+  // Research knob (V1PlanKnobs::lit_pm); 1000 is the production cost.
+  CostQ16 Lit(CostQ16 c) const {
+    return lit_pm_ == 1000 ? c : c * lit_pm_ / 1000;
+  }
+
   uint64_t Key(const PlanMod& m, size_t p) const {
     uint64_t h = 0;
     for (uint32_t j = 0; j < kPlanMinLen; ++j) h = Mix64(h ^ m.tok[p + j]);
@@ -1593,7 +1635,7 @@ class Planner {
     uint32_t best_len = 0;
     for (size_t j = 0; j < limit; ++j) {
       if (!SameAbs(T, pos + j, B, p + j)) break;
-      benefit += T.bits[pos + j] + flag0;
+      benefit += Lit(T.bits[pos + j]) + flag0;
       const Frame& f = B.frames[p + j];
       const uint32_t* bw = B.Inst(p + j);
       const uint32_t* tw = T.Inst(pos + j);
@@ -1668,6 +1710,13 @@ class Planner {
   }
 
   std::vector<PlanMod>& mods_;
+  CostQ16 lit_pm_ = 1000;
+  CostQ16 bias_ = 0;
+  uint32_t depth_ = kPlanDepth;
+  uint32_t pref_ = 0;
+  uint32_t pref_max_ = 0;
+  std::vector<uint32_t> used_;  // pref: bases this target copied from
+  std::vector<uint32_t> used_mark_;  // per member: target k + 1 if used
   PlanModels md_;
   bool rep_possible_ = false;
   std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>>
@@ -1682,11 +1731,15 @@ class Planner {
 
 namespace pack {
 
-void PlanBlock(const ModuleView* modules, size_t count,
-               const SharedMember* shared, size_t ns, Plan* plan) {
+namespace {
+// Unique members' planner views under one literal-cost mode (see
+// V1PlanKnobs::cost). Returns the views in global order.
+std::vector<pack_codec::PlanMod> PlanMods(const ModuleView* modules,
+                                          size_t count,
+                                          const SharedMember* shared,
+                                          size_t ns, uint8_t cost_mode,
+                                          bool warm) {
   using namespace pack_codec;
-  plan->assign(count, {});
-  if (!HostIsLittleEndian()) return;
   auto tokenize = [](PlanMod& pm) {
     pm.tok.resize(pm.frames.size());
     for (size_t i = 0; i < pm.frames.size(); ++i) {
@@ -1702,6 +1755,7 @@ void PlanBlock(const ModuleView* modules, size_t count,
   // Unique members in global order (shared first; exact duplicates are
   // coded as such). Shared members are copy sources only.
   std::vector<PlanMod> mods;
+  std::unique_ptr<ModelState> chain;  // cost mode 1: the block's model chain
   std::unordered_map<uint64_t, std::vector<size_t>> by_hash;
   std::vector<ModuleView> all(ns + count);
   for (size_t j = 0; j < ns; ++j) all[j] = {shared[j].bytes, shared[j].size};
@@ -1741,7 +1795,8 @@ void PlanBlock(const ModuleView* modules, size_t count,
         pm.base_ok = !pm.frames.empty();
         tokenize(pm);
       }
-    } else if (CostPass(m, &pm)) {
+    } else if (cost_mode == 1 ? CostPass(m, &pm, &chain, warm)
+                              : CostPass(m, &pm)) {
       pm.words.resize(m.size / 4);
       std::memcpy(pm.words.data(), m.data, pm.words.size() * 4);
       const bool swapped = pm.words[0] == kSpirvMagicSwapped;
@@ -1755,12 +1810,45 @@ void PlanBlock(const ModuleView* modules, size_t count,
     }
     mods.push_back(std::move(pm));
   }
-  Planner planner(mods);
+  return mods;
+}
+
+void ParsePlan(std::vector<pack_codec::PlanMod>& mods, size_t ns,
+               const V1PlanKnobs& knobs, Plan* plan) {
+  using namespace pack_codec;
+  pack_codec::Planner planner(mods, knobs);
   for (uint32_t ui = 0; ui < mods.size(); ++ui) {
     if (mods[ui].target_ok) {
       planner.Parse(ui, &(*plan)[mods[ui].member - ns]);
     }
     planner.AddToIndex(ui);
+  }
+}
+}  // namespace
+
+void PlanBlock(const ModuleView* modules, size_t count,
+               const SharedMember* shared, size_t ns, Plan* plan) {
+  plan->assign(count, {});
+  if (!HostIsLittleEndian()) return;
+  auto mods = PlanMods(modules, count, shared, ns, 0, false);
+  ParsePlan(mods, ns, V1PlanKnobs{}, plan);
+}
+
+void PlanBlockKnobs(const ModuleView* modules, size_t count,
+                    const SharedMember* shared, size_t ns,
+                    const V1PlanKnobs* knobs, size_t nknobs,
+                    uint8_t codec_flags, std::vector<Plan>* plans) {
+  plans->assign(nknobs, Plan(count));
+  if (!HostIsLittleEndian()) return;
+  const bool warm = (codec_flags & kCodecWarm) != 0;
+  for (uint8_t mode = 0; mode < 2; ++mode) {
+    bool used = false;
+    for (size_t i = 0; i < nknobs; ++i) used |= knobs[i].cost == mode;
+    if (!used) continue;
+    auto mods = PlanMods(modules, count, shared, ns, mode, warm);
+    for (size_t i = 0; i < nknobs; ++i) {
+      if (knobs[i].cost == mode) ParsePlan(mods, ns, knobs[i], &(*plans)[i]);
+    }
   }
 }
 }  // namespace pack

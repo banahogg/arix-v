@@ -2628,6 +2628,95 @@ std::vector<Bytes> PackGoldenInputs(int which, const std::vector<Bytes>& g) {
   return m;
 }
 
+// Research-only v1 encoder choices (EncodeParams::v1_tuning,
+// docs/development/arxp-v15a.md): default knobs reproduce the locked v1
+// encoder; every lever writes a deterministic v1 pack with the requested
+// codec flags that the unchanged decoder reproduces; per-block alternatives
+// never lose to any of their single knob sets.
+void TestV15aResearch(const std::vector<Bytes>& g) {
+  std::vector<std::vector<Bytes>> sets;
+  if (g.size() >= 8) {
+    sets.push_back(PackGoldenInputs(1, g));
+    sets.push_back(PackGoldenInputs(2, g));
+    sets.push_back(PackGoldenInputs(4, g));
+  }
+  {
+    std::vector<Bytes> v;
+    for (uint32_t seed = 0; seed < 6; ++seed) {
+      v.push_back(ShaderLike(seed, seed & 1));
+      v.push_back(Renumber(ShaderLike(seed, seed & 1), 3 + seed));
+    }
+    v.push_back(v[2]);
+    v.push_back(Swapped(ShaderLike(9)));
+    sets.push_back(v);
+  }
+  auto enc = [](const std::vector<const Bytes*>& ms, pk::EncodeParams p,
+                const pk::V1Tuning* tu) {
+    p.v1_tuning = tu;
+    const auto v = Views(ms);
+    Bytes out, again;
+    CHECK(pk::Encode(v.data(), v.size(), p, &out, nullptr) == ARIXV_STATUS_OK);
+    CHECK(pk::Encode(v.data(), v.size(), p, &again, nullptr) ==
+          ARIXV_STATUS_OK);
+    CHECK(again == out);
+    CHECK(out.size() > 7 && out[4] == pk::kVersion &&
+          out[6] == p.codec_flags);
+    return out;
+  };
+  pk::V1PlanKnobs warm_cost;
+  warm_cost.cost = 1;
+  pk::V1PlanKnobs cheap;
+  cheap.lit_pm = 700;
+  pk::V1PlanKnobs strict;
+  strict.bias_q16 = 8 << 16;
+  pk::V1PlanKnobs deep;
+  deep.depth = 32;
+  for (const auto& set : sets) {
+    std::vector<const Bytes*> ms;
+    for (const Bytes& b : set) ms.push_back(&b);
+    for (uint32_t par : {1u, 2u, 4u, 8u}) {
+      for (uint8_t codec : {pk::kCodecWarm, uint8_t{0}}) {
+        pk::EncodeParams p = Par(par);
+        p.codec_flags = codec;
+        const Bytes prod = enc(ms, p, nullptr);
+        const pk::V1Tuning defaults;
+        CHECK(enc(ms, p, &defaults) == prod);
+        size_t best_single = SIZE_MAX;
+        for (const pk::V1PlanKnobs* k : {&warm_cost, &cheap, &strict, &deep}) {
+          pk::V1Tuning tu;
+          tu.plan = *k;
+          const Bytes b = enc(ms, p, &tu);
+          MustRoundTrip(ms, b);
+          best_single = std::min(best_single, b.size());
+        }
+        best_single = std::min(best_single, prod.size());
+        std::vector<uint32_t> wins;
+        pk::V1Tuning multi;
+        multi.alternatives = {warm_cost, cheap, strict, deep};
+        multi.wins = &wins;
+        const Bytes m = enc(ms, p, &multi);
+        MustRoundTrip(ms, m);
+        CHECK(m.size() <= best_single);
+        for (uint32_t w : wins) CHECK(w <= multi.alternatives.size());
+        for (uint8_t order : {0, 1}) {
+          for (uint8_t coding : {0, 1}) {
+            pk::V1Tuning tu;
+            tu.order = order;
+            tu.coding = coding;
+            const Bytes b = enc(ms, p, &tu);
+            MustRoundTrip(ms, b);
+            if (!coding) CHECK(b[5] & pk::kPackImplicitOrder);
+            // Grouping keeps the production block structure.
+            const arixv_pack_info a = Inspect(b), q = Inspect(prod);
+            CHECK(a.stage1_block_count == q.stage1_block_count);
+            if (par == 1) CHECK(a.stage2_block_count == 1);
+          }
+        }
+      }
+    }
+  }
+}
+
 pk::EncodeParams PackGoldenParams(const PackGoldenCase& c) {
   pk::EncodeParams p = Par(c.parallelism, c.budget);
   p.reverse_coding_order = c.reverse;
@@ -2843,6 +2932,7 @@ int main(int argc, char** argv) {
   TestHostile(two_stage);
   TestBulk(fx);
   if (!golden_dir.empty()) TestPackGoldens(golden_dir, false);
+  TestV15aResearch(AllGoldenArx2(golden_dir));
   Fuzz(fx, fuzz_iters);
 #if ARIXV_PACK_FEATURES_ON
   CheckFeatureGate();

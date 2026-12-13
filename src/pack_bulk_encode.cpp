@@ -2485,6 +2485,18 @@ int64_t PatchWorkForTest(uint32_t delta, bool same_delta) {
   return PatchWork(delta, same_delta);
 }
 
+void SimilarityForest(const ModuleView* modules, size_t count,
+                      std::vector<uint32_t>* order,
+                      std::vector<int64_t>* parent,
+                      std::vector<uint64_t>* weight) {
+  std::vector<Mod> mods(count);
+  for (size_t k = 0; k < count; ++k) Analyze(modules[k], &mods[k]);
+  Order ord = SimilarityOrder(mods);
+  *order = std::move(ord.order);
+  *parent = std::move(ord.parent);
+  if (weight) *weight = std::move(ord.weight);
+}
+
 std::vector<SpanRef> RefineSpansForTest(
     const uint32_t* target_body, uint32_t target_words,
     const FrameSpan* frames, size_t nframes, const SpanBaseInput* bases,

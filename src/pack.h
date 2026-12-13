@@ -127,6 +127,55 @@ struct FrameSpan {
 bool ModuleIdRoles(const uint8_t* data, size_t size,
                    std::vector<FrameSpan>* frames, std::vector<uint8_t>* mask);
 
+// Research only (docs/development/arxp-v15a.md): copy-planner knobs for the
+// frozen v1 format. The defaults are the production planner exactly.
+struct V1PlanKnobs {
+  // Permille scale of the literal cost a copied instruction saves.
+  int32_t lit_pm = 1000;
+  // Extra estimated net saving (Q16 bits) a copy must exceed.
+  int64_t bias_q16 = 0;
+  // Index candidates tried per position, most recent first.
+  uint32_t depth = 8;
+  // Past `depth`, scan up to this many more index entries for candidates
+  // in members this target already copied from (their ID maps are warm),
+  // taking at most `pref_max` of them.
+  uint32_t pref = 0;
+  uint32_t pref_max = 8;
+  // Literal costs: 0 each module coded alone (production); 1 the block's
+  // own model chain in coding order (WARM carries statistics, so these are
+  // the in-context costs the coder pays in adapt mode).
+  uint8_t cost = 0;
+};
+// Multi-plan entry: plans[i] follows knobs[i]; literal cost passes are
+// shared between knobs with the same `cost`. codec_flags selects WARM for
+// cost 1.
+void PlanBlockKnobs(const ModuleView* modules, size_t count,
+                    const SharedMember* shared, size_t ns,
+                    const V1PlanKnobs* knobs, size_t nknobs,
+                    uint8_t codec_flags, std::vector<Plan>* plans);
+// Research only: v1 encoder choices within the frozen v1 format (no new
+// flags, unchanged decoder). Null EncodeParams::v1_tuning is production.
+struct V1Tuning {
+  V1PlanKnobs plan;
+  // Per coded block, also encode under each of these and keep the smallest
+  // payload (ties keep the earlier, `plan` first).
+  std::vector<V1PlanKnobs> alternatives;
+  // Stage-2 grouping forest: 0 production (whole-set plan parents, which
+  // copy only from lower module indices); 1 similarity forest (the v2
+  // n-gram maximum spanning forest, any direction).
+  uint8_t order = 0;
+  // Coding order in a block: 0 ascending module index (implicit header
+  // order); 1 forest DFS order (explicit positions in the header); 2 with
+  // order 1, the similarity forest's own (Prim) order. Also applies at
+  // P = 1, where the whole pack is one block.
+  uint8_t coding = 0;
+  // Stage-1 hubs: 0 production (most copied from in the whole-set plan); 1
+  // the largest summed similarity-forest edge weight to children (same
+  // count and size limit).
+  uint8_t hubs = 0;
+  // Optional outputs: winning alternative per coded block (0 = plan).
+  std::vector<uint32_t>* wins = nullptr;
+};
 struct PlanTuning;
 // Internal encoder entry point (arixv_pack_encode plus test-only knobs).
 struct EncodeParams {
@@ -163,6 +212,9 @@ struct EncodeParams {
   // Research-only planner prices (tools/research/arxp_replan.cpp). Null, the
   // default, keeps the production planner exactly.
   const PlanTuning* tuning = nullptr;
+  // Research-only v1 encoder choices (tools/research/arxp_v15a.cpp). Null,
+  // the default, keeps the locked v1 encoder output exactly.
+  const V1Tuning* v1_tuning = nullptr;
 };
 // Planner price scales in permille of the production estimates.
 struct PlanPrices {
@@ -262,6 +314,15 @@ struct SpanStageOptions {
 int64_t PatchPosBytesMbForTest(uint32_t skip);
 int64_t PatchValBytesMbForTest(uint32_t delta, bool same_delta);
 int64_t PatchWorkForTest(uint32_t delta, bool same_delta);
+// Research hook (v1 grouping): the v2 similarity forest. `order` lists every
+// module once, each after its parent; parent[k] is the most similar earlier
+// module in that order (exact duplicates: the first occurrence), or -1, and
+// weight[k] its edge weight (shared 3-instruction n-grams; size / 4 for a
+// duplicate).
+void SimilarityForest(const ModuleView* modules, size_t count,
+                      std::vector<uint32_t>* order,
+                      std::vector<int64_t>* parent,
+                      std::vector<uint64_t>* weight = nullptr);
 std::vector<SpanRef> RefineSpansForTest(
     const uint32_t* target_body, uint32_t target_words,
     const FrameSpan* frames, size_t nframes,

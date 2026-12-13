@@ -678,6 +678,24 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
           --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
     endif()
 
+    # Encoder-only v1 choices (docs/development/arxp-v15a.md).
+    add_executable(arixv_arxp_v15a tools/research/arxp_v15a.cpp)
+    arixv_apply_compile_options(arixv_arxp_v15a)
+    target_link_libraries(arixv_arxp_v15a PRIVATE arixv_internal)
+    if(ARIXV_BUILD_TESTS)
+      set(_v15a_goldens "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/pack")
+      foreach(_p 1 8)
+        add_test(NAME arxp_v15a_test_p${_p} COMMAND arixv_arxp_v15a run --det
+          --best best --variant v1 --variant base:
+          --variant cost:cost=1 --variant tree:coding=1
+          --variant sim:order=1,coding=1 --variant cold:warm=0
+          --variant search:/cost=1/lit=700,cost=1
+          ${_p} "${_v15a_goldens}/02_two_stage.arxp"
+          "${_v15a_goldens}/07_mixed_dups.arxp"
+          "${_v15a_goldens}/01_solid_mixed.arxp")
+      endforeach()
+    endif()
+
     # Patch-position experiment (docs/development/arxp-patch-positions.md).
     add_executable(arixv_arxp_patch_pos tools/research/arxp_patch_pos_main.cpp
       tools/research/arxp_patch_pos.cpp tools/research/arxp_trace.cpp)

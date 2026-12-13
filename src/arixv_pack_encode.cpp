@@ -145,75 +145,98 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
   std::vector<char> in_stage1(count, 0);
   std::vector<uint32_t> seq;  // stage-2 members in assignment order
   std::vector<int64_t> parent(count, -1);
-  if (par > 1) {  // implies count > 1
-    Plan whole;
-    PlanBlock(modules, count, nullptr, 0, &whole);
+  // Research hook (EncodeParams::v1_tuning): null is the locked encoder.
+  const V1Tuning* tu = params.v1_tuning;
+  const bool forest = par > 1 || (tu && (tu->coding || tu->order));
+  if (forest) {  // par > 1 implies count > 1
+    uint64_t want = std::max<uint64_t>(par / 2, 1);
+    want = std::min<uint64_t>(want, count / 4);
+    want = std::min<uint64_t>(want, count - 1);
+    if (par == 1) want = 0;  // research forest at P = 1: one block
+    const uint64_t limit = ScalePct(floor_bytes, budget_pct - 100);
+    // No allowance (100%, or all-empty sets) means no stage 1 at all: even
+    // empty modules would otherwise fit a zero limit.
+    if (limit == 0) want = 0;
+    // Research: the similarity forest (grouping and/or hubs).
+    std::vector<uint32_t> sim_order;
+    std::vector<int64_t> sim_parent;
+    std::vector<uint64_t> sim_weight;
+    if (tu && (tu->order == 1 || tu->hubs == 1)) {
+      bulk::SimilarityForest(modules, count, &sim_order, &sim_parent,
+                             &sim_weight);
+    }
+    // The whole-set plan gives the production parents and hub credits.
+    const bool need_plan =
+        !(tu && tu->order == 1) || (want > 0 && !(tu && tu->hubs == 1));
     std::vector<uint64_t> copied(count, 0);
-    std::vector<uint32_t> from_stamp(count, 0);
-    std::vector<uint64_t> from_val(count, 0);
-    std::vector<uint32_t> touched;
-    for (size_t t = 0; t < whole.size(); ++t) {
-      touched.clear();
-      const uint32_t stamp = static_cast<uint32_t>(t + 1);
-      for (const Copy& c : whole[t]) {
-        copied[c.base] += c.len;
-        if (from_stamp[c.base] != stamp) {
-          from_stamp[c.base] = stamp;
-          from_val[c.base] = 0;
-          touched.push_back(c.base);
+    if (need_plan) {
+      Plan whole;
+      PlanBlock(modules, count, nullptr, 0, &whole);
+      std::vector<uint32_t> from_stamp(count, 0);
+      std::vector<uint64_t> from_val(count, 0);
+      std::vector<uint32_t> touched;
+      for (size_t t = 0; t < whole.size(); ++t) {
+        touched.clear();
+        const uint32_t stamp = static_cast<uint32_t>(t + 1);
+        for (const Copy& c : whole[t]) {
+          copied[c.base] += c.len;
+          if (from_stamp[c.base] != stamp) {
+            from_stamp[c.base] = stamp;
+            from_val[c.base] = 0;
+            touched.push_back(c.base);
+          }
+          from_val[c.base] += c.len;
         }
-        from_val[c.base] += c.len;
-      }
-      // Most-copied base, ties to the lowest index (order-independent).
-      uint64_t best = 0;
-      for (uint32_t base : touched) {
-        const uint64_t v = from_val[base];
-        if (v > best || (v == best && best && base < parent[t])) {
-          best = v;
-          parent[t] = base;
-        }
-      }
-    }
-    // Exact duplicates: parent = first occurrence, credited with an
-    // instruction-count estimate (about 16 bytes per instruction).
-    std::vector<std::pair<uint64_t, uint32_t>> hashed(count);
-    for (uint32_t k = 0; k < count; ++k) {
-      const uint64_t hsh = Fnv1a(modules[k].data, modules[k].size) ^
-                           (uint64_t{modules[k].size} << 1);
-      hashed[k] = {hsh, k};
-    }
-    std::sort(hashed.begin(), hashed.end());
-    for (size_t run = 0; run < count;) {
-      size_t end = run + 1;
-      while (end < count && hashed[end].first == hashed[run].first) ++end;
-      for (size_t a = run + 1; a < end; ++a) {
-        const uint32_t k = hashed[a].second;
-        for (size_t b = run; b < a; ++b) {
-          const uint32_t j = hashed[b].second;
-          if (modules[j].size == modules[k].size &&
-              (modules[k].size == 0 ||
-               std::memcmp(modules[j].data, modules[k].data, modules[k].size) ==
-                   0)) {
-            parent[k] = j;
-            copied[j] += std::max<uint64_t>(1, modules[k].size / 16);
-            break;
+        // Most-copied base, ties to the lowest index (order-independent).
+        uint64_t best = 0;
+        for (uint32_t base : touched) {
+          const uint64_t v = from_val[base];
+          if (v > best || (v == best && best && base < parent[t])) {
+            best = v;
+            parent[t] = base;
           }
         }
       }
-      run = end;
+      // Exact duplicates: parent = first occurrence, credited with an
+      // instruction-count estimate (about 16 bytes per instruction).
+      std::vector<std::pair<uint64_t, uint32_t>> hashed(count);
+      for (uint32_t k = 0; k < count; ++k) {
+        const uint64_t hsh = Fnv1a(modules[k].data, modules[k].size) ^
+                             (uint64_t{modules[k].size} << 1);
+        hashed[k] = {hsh, k};
+      }
+      std::sort(hashed.begin(), hashed.end());
+      for (size_t run = 0; run < count;) {
+        size_t end = run + 1;
+        while (end < count && hashed[end].first == hashed[run].first) ++end;
+        for (size_t a = run + 1; a < end; ++a) {
+          const uint32_t k = hashed[a].second;
+          for (size_t b = run; b < a; ++b) {
+            const uint32_t j = hashed[b].second;
+            if (modules[j].size == modules[k].size &&
+                (modules[k].size == 0 ||
+                 std::memcmp(modules[j].data, modules[k].data,
+                             modules[k].size) == 0)) {
+              parent[k] = j;
+              copied[j] += std::max<uint64_t>(1, modules[k].size / 16);
+              break;
+            }
+          }
+        }
+        run = end;
+      }
+    }  // need_plan
+    if (tu && tu->hubs == 1) {
+      copied.assign(count, 0);
+      for (uint32_t k = 0; k < count; ++k) {
+        if (sim_parent[k] >= 0) copied[sim_parent[k]] += sim_weight[k];
+      }
     }
     std::vector<uint32_t> idx(count);
     std::iota(idx.begin(), idx.end(), 0u);
     std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
       return copied[a] != copied[b] ? copied[a] > copied[b] : a < b;
     });
-    uint64_t want = std::max<uint64_t>(par / 2, 1);
-    want = std::min<uint64_t>(want, count / 4);
-    want = std::min<uint64_t>(want, count - 1);
-    const uint64_t limit = ScalePct(floor_bytes, budget_pct - 100);
-    // No allowance (100%, or all-empty sets) means no stage 1 at all: even
-    // empty modules would otherwise fit a zero limit.
-    if (limit == 0) want = 0;
     for (size_t j = 0, taken = 0; j < count && taken < want; ++j) {
       if (copied[idx[j]] == 0) break;
       if (modules[idx[j]].size > limit) continue;
@@ -226,15 +249,35 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
     // DFS of the parent forest; stage-1 members act as roots' parents.
     std::vector<std::vector<uint32_t>> kids(count);
     std::vector<uint32_t> roots;
-    for (uint32_t k = 0; k < count; ++k) {
-      if (in_stage1[k]) continue;
-      if (parent[k] >= 0 && !in_stage1[parent[k]]) {
-        kids[parent[k]].push_back(k);
-      } else {
-        roots.push_back(k);
+    if (tu && tu->order == 1) {
+      // Research: the similarity forest, children and roots in its order.
+      for (uint32_t k : sim_order) {
+        if (in_stage1[k]) continue;
+        const int64_t p = sim_parent[k];
+        if (p >= 0 && !in_stage1[p]) {
+          kids[p].push_back(k);
+        } else {
+          roots.push_back(k);
+        }
+      }
+    } else {
+      for (uint32_t k = 0; k < count; ++k) {
+        if (in_stage1[k]) continue;
+        if (parent[k] >= 0 && !in_stage1[parent[k]]) {
+          kids[parent[k]].push_back(k);
+        } else {
+          roots.push_back(k);
+        }
       }
     }
     std::vector<uint32_t> stack;
+    if (tu && tu->order == 1 && tu->coding == 2) {
+      // Research: the similarity (Prim) order itself instead of its DFS.
+      for (uint32_t k : sim_order) {
+        if (!in_stage1[k]) seq.push_back(k);
+      }
+      roots.clear();
+    }
     for (uint32_t r : roots) {
       stack.push_back(r);
       while (!stack.empty()) {
@@ -297,7 +340,8 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
     // (plan parents precede their children) and the header can use the
     // implicit order. The test hook reverses it.
     for (auto& blk : s2_blocks) {
-      std::sort(blk.begin(), blk.end());
+      // Research: tree coding order keeps the DFS order (explicit header).
+      if (!(tu && tu->coding)) std::sort(blk.begin(), blk.end());
       if (params.reverse_coding_order) std::reverse(blk.begin(), blk.end());
     }
   }
@@ -374,7 +418,48 @@ arixv_status EncodeV1(const ModuleView* modules, size_t count,
       const uint64_t raw_bytes = bytes_of(b);
       std::vector<uint8_t> payload;
       bool use_stored = raw_bytes > kMaxCodedBlockBytes;
-      if (!use_stored) {
+      if (!use_stored && tu) {
+        // Research: the smallest payload over the knob sets (identical
+        // plans are encoded once).
+        std::vector<V1PlanKnobs> ks{tu->plan};
+        ks.insert(ks.end(), tu->alternatives.begin(), tu->alternatives.end());
+        std::vector<Plan> plans;
+        PlanBlockKnobs(v.data(), v.size(), sh, ns, ks.data(), ks.size(),
+                       codec, &plans);
+        auto same = [](const Plan& a, const Plan& b) {
+          if (a.size() != b.size()) return false;
+          for (size_t m = 0; m < a.size(); ++m) {
+            if (a[m].size() != b[m].size()) return false;
+            for (size_t c = 0; c < a[m].size(); ++c) {
+              const Copy &x = a[m][c], &y = b[m][c];
+              if (x.at != y.at || x.base != y.base || x.pos != y.pos ||
+                  x.len != y.len) {
+                return false;
+              }
+            }
+          }
+          return true;
+        };
+        uint32_t win = 0;
+        for (size_t i = 0; i < plans.size(); ++i) {
+          bool seen = false;
+          for (size_t j = 0; j < i && !seen; ++j) {
+            seen = same(plans[i], plans[j]);
+          }
+          if (seen) continue;
+          std::vector<uint8_t> trial;
+          if (!EncodeBlock(v.data(), v.size(), plans[i], codec, sh, ns,
+                           &trial)) {
+            return ARIXV_STATUS_INVALID_ARGUMENT;
+          }
+          if (i == 0 || trial.size() < payload.size()) {
+            payload = std::move(trial);
+            win = static_cast<uint32_t>(i);
+          }
+        }
+        if (tu->wins) tu->wins->push_back(win);
+        use_stored = payload.size() >= raw_bytes;
+      } else if (!use_stored) {
         Plan plan;
         PlanBlock(v.data(), v.size(), sh, ns, &plan);
         if (!EncodeBlock(v.data(), v.size(), plan, codec, sh, ns, &payload)) {
