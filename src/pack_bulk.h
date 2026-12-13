@@ -78,15 +78,28 @@ ARIXV_FORCE_INLINE void InheritIds(const uint32_t* base_ids, uint32_t ib,
                                    const uint8_t* span,
                                    std::vector<uint32_t>* ids,
                                    uint32_t* max_id) {
+  const uint32_t n = ie - ib;
+  if (n == 0) return;
+  const size_t old_size = ids->size();
+  const size_t need = old_size + n;
+  if (ids->capacity() < need) {
+    const size_t grown = ids->capacity() * 2;
+    ids->reserve(grown > need ? grown : need);
+  }
+  ids->resize(need);
+  uint32_t* const beg = ids->data() + old_size;
+  uint32_t* out = beg;
   uint32_t m = *max_id;
+  const uint32_t delta = at - src;
   for (uint32_t i = ib; i < ie; ++i) {
-    const uint32_t rel = base_ids[i] - src;
-    const uint32_t v = LoadWord(span + 4 * size_t{rel});
+    const uint32_t bp = base_ids[i];
+    const uint32_t v = LoadWord(span + 4 * size_t{bp - src});
     if (v < kMaxMapId) {
-      ids->push_back(at + rel);
+      *out++ = bp + delta;
       if (v > m) m = v;
     }
   }
+  ids->resize(old_size + static_cast<size_t>(out - beg));
   *max_id = m;
 }
 

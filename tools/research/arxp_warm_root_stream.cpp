@@ -16,43 +16,8 @@ namespace arixv {
 inline namespace v1 {
 namespace {
 
-// ---------------------------------------------------------------------------
-// ResidualStream implementation (same as tools/research/arxp_stream.cpp, plus
-// optional warm initialization from a WarmModelSnapshot).
-// ---------------------------------------------------------------------------
-struct ObserveBits {
-  static constexpr bool kEncoding = true, kRawResidual = false;
-  bool CodeBit(Prob& p, bool b) {
-    p.Update(b);
-    return b;
-  }
-  uint32_t CodeBitsDirect(uint32_t v, int) { return v; }
-  template <int N, int Rate>
-  uint32_t CodeSymbol(SymbolCdf& table, uint32_t v) {
-    SymbolCdfUpdate<N, Rate>(table, static_cast<int>(v));
-    return v;
-  }
-  ObserveBits& BeginSymbols() { return *this; }
-  template <int N, int Rate>
-  uint32_t First(SymbolCdf& t, uint32_t v) {
-    return CodeSymbol<N, Rate>(t, v);
-  }
-  template <int N, int Rate>
-  uint32_t Next(SymbolCdf& t, uint32_t v) {
-    return CodeSymbol<N, Rate>(t, v);
-  }
-  bool exhausted() const { return false; }
-};
+#include "arxp_observe.inc"
 
-struct ObserveIO {
-  const uint32_t* data;
-  uint32_t BodyWord(size_t i) const { return data[i]; }
-  const uint32_t* BodyWordPtr(size_t i) const { return data + i; }
-  void EmitBodyWord(uint32_t) {}
-  void PatchBodyWord(size_t, uint32_t) {}
-};
-
-// ---------------------------------------------------------------------------
 // Extended ModelState transfer (research only).
 // Reuses pack_transfer::Walk for v1 families (opcode, count, enum) and adds
 // optional header, id-prob, literal, string-prob and string-history families.
@@ -448,11 +413,18 @@ ResidualStream::ResidualStream(std::vector<uint32_t>& w, const uint8_t* data,
   CodeModuleHeader(*s.model, s.reader->bits, s.reader->io);
 }
 ResidualStream::~ResidualStream() = default;
-void ResidualStream::Observe(const uint32_t* data, uint32_t n) {
+void ResidualStream::ObserveBatch(const ObserveSpan* spans, size_t count) {
+  auto& s = *impl_;
   ObserveBits bits;
-  ObserveIO io{data};
-  size_t p = 0;
-  CodeInstruction(*impl_->model, bits, io, n, p, impl_->carry, impl_->hook);
+  for (size_t i = 0; i < count; ++i) {
+    ObserveIO io{spans[i].words};
+    size_t p = 0;
+    CodeInstruction(*s.model, bits, io, spans[i].count, p, s.carry, s.hook);
+  }
+}
+void ResidualStream::Observe(const uint32_t* data, uint32_t n) {
+  const ObserveSpan span{data, n};
+  ObserveBatch(&span, 1);
 }
 bool ResidualStream::Through(size_t end) {
   auto& s = *impl_;
@@ -582,13 +554,19 @@ WarmResidualStream::WarmResidualStream(std::vector<uint32_t>& w,
 
 WarmResidualStream::~WarmResidualStream() = default;
 
-void WarmResidualStream::Observe(const uint32_t* data, uint32_t n) {
+void WarmResidualStream::ObserveBatch(const ObserveSpan* spans, size_t count) {
+  auto& s = *impl_;
   ObserveBits bits;
-  ObserveIO io{data};
-  size_t p = 0;
-  CodeInstruction(*impl_->model, bits, io, n, p, impl_->carry, impl_->hook);
+  for (size_t i = 0; i < count; ++i) {
+    ObserveIO io{spans[i].words};
+    size_t p = 0;
+    CodeInstruction(*s.model, bits, io, spans[i].count, p, s.carry, s.hook);
+  }
 }
-
+void WarmResidualStream::Observe(const uint32_t* data, uint32_t n) {
+  const ObserveSpan span{data, n};
+  ObserveBatch(&span, 1);
+}
 bool WarmResidualStream::Through(size_t end) {
   auto& s = *impl_;
   return s.writer ? s.Advance(*s.writer, end) : s.Advance(*s.reader, end);

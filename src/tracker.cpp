@@ -69,33 +69,37 @@ constexpr size_t kIdMapMinSlots = 256;
 // the same ballpark as the bucket array the old unordered_map reserved.
 constexpr size_t kIdMapMaxReserveSlots = size_t{1} << 20;
 
-}  // namespace
-
-const Tracker::IdInfo* Tracker::IdMap::Find(uint32_t id) const {
-  if (id == 0) {
-    return has_zero_ ? &zero_info_ : nullptr;
+uint32_t HashStructMembers(const uint32_t* types, uint32_t count) {
+  uint32_t h = 2166136261u ^ count;
+  for (uint32_t i = 0; i < count; ++i) {
+    h = (h ^ types[i]) * 16777619u;
   }
-  if (capacity_ == 0) {
-    return nullptr;
-  }
-  size_t i = HashSlot(id);
-  for (;;) {
-    const uint32_t k = keys_[i];
-    if (k == id) {
-      return &values_[i];
-    }
-    if (k == 0) {
-      return nullptr;
-    }
-    i = (i + 1) & mask_;
-  }
+  return h;
 }
 
-Tracker::IdInfo& Tracker::IdMap::Ensure(uint32_t id) {
+}  // namespace
+
+void Tracker::IdMap::MarkSeenSlow(uint32_t id) {
+  const size_t word = id >> 6;
+  size_t next_size = std::max<size_t>(seen_bits_.size(), 16);
+  while (next_size <= word) {
+    next_size *= 2;
+  }
+  if (next_size > kSeenBitsetCap / 64) {
+    next_size = kSeenBitsetCap / 64;
+  }
+  seen_bits_.resize(next_size, 0ull);
+  seen_bits_[word] |= uint64_t{1} << (id & 63u);
+}
+
+Tracker::IdInfo& Tracker::IdMap::Ensure(uint32_t id, bool* is_new) {
   if (id == 0) {
     if (!has_zero_) {
       has_zero_ = true;
       zero_info_ = IdInfo{};
+      if (is_new) *is_new = true;
+    } else if (is_new) {
+      *is_new = false;
     }
     return zero_info_;
   }
@@ -106,6 +110,7 @@ Tracker::IdInfo& Tracker::IdMap::Ensure(uint32_t id) {
   for (;;) {
     const uint32_t k = keys_[i];
     if (k == id) {
+      if (is_new) *is_new = false;
       return values_[i];
     }
     if (k == 0) {
@@ -123,12 +128,24 @@ Tracker::IdInfo& Tracker::IdMap::Ensure(uint32_t id) {
   keys_[i] = id;
   values_[i] = IdInfo{};
   ++size_;
+  if (id < kSeenBitsetCap) {
+    const size_t word = id >> 6;
+    if (word < seen_bits_.size()) {
+      seen_bits_[word] |= uint64_t{1} << (id & 63u);
+    } else {
+      MarkSeenSlow(id);
+    }
+  }
+  if (is_new) *is_new = true;
   return values_[i];
 }
 
 void Tracker::IdMap::Clear() {
   if (size_ > 0 && capacity_ > 0) {
     std::fill(keys_.get(), keys_.get() + capacity_, 0u);
+  }
+  if (!seen_bits_.empty()) {
+    std::fill(seen_bits_.begin(), seen_bits_.end(), 0ull);
   }
   size_ = 0;
   has_zero_ = false;
@@ -189,16 +206,34 @@ uint32_t RecencyList::MatchMask(uint32_t id) const {
   const __m128i hi = _mm_packs_epi32(e2, e3);
   mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_packs_epi16(lo, hi)));
 #elif ARIXV_RECENCY_NEON
-  const uint32x4_t key = vdupq_n_u32(id);
   const uint32_t* v = items_.data();
-  const uint16x8_t weights = {1, 2, 4, 8, 16, 32, 64, 128};
-  const auto match8 = [key, weights](const uint32_t* entries) {
-    const uint32x4_t lo = vceqq_u32(vld1q_u32(entries), key);
-    const uint32x4_t hi = vceqq_u32(vld1q_u32(entries + 4), key);
-    const uint16x8_t matches = vcombine_u16(vmovn_u32(lo), vmovn_u32(hi));
-    return static_cast<uint32_t>(vaddvq_u16(vandq_u16(matches, weights)));
-  };
-  mask = match8(v) | (match8(v + 8) << 8);
+  if (size_ <= 4) {
+    const uint32_t m = static_cast<uint32_t>(v[0] == id) |
+                       (static_cast<uint32_t>(v[1] == id) << 1) |
+                       (static_cast<uint32_t>(v[2] == id) << 2) |
+                       (static_cast<uint32_t>(v[3] == id) << 3);
+    return m & ((1u << size_) - 1u);
+  }
+  const uint32x4_t key = vdupq_n_u32(id);
+  const uint32x4_t e0 = vceqq_u32(vld1q_u32(v + 0), key);
+  const uint32x4_t e1 = vceqq_u32(vld1q_u32(v + 4), key);
+  const uint8x8_t b0 = vmovn_u16(vcombine_u16(vmovn_u32(e0), vmovn_u32(e1)));
+  if (size_ <= 8) {
+    const uint8x8_t w8 = {1, 2, 4, 8, 16, 32, 64, 128};
+    mask = static_cast<uint32_t>(vaddv_u8(vand_u8(b0, w8)));
+  } else {
+    const uint32x4_t e2 = vceqq_u32(vld1q_u32(v + 8), key);
+    const uint32x4_t e3 = vceqq_u32(vld1q_u32(v + 12), key);
+    const uint8x8_t b1 = vmovn_u16(vcombine_u16(vmovn_u32(e2), vmovn_u32(e3)));
+    const uint8x16_t w16 = {1, 2, 4, 8, 16, 32, 64, 128,
+                            1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t p0 = vandq_u8(vcombine_u8(b0, b1), w16);
+    const uint8x16_t p1 = vpaddq_u8(p0, p0);
+    const uint8x16_t p2 = vpaddq_u8(p1, p1);
+    const uint8x16_t p3 = vpaddq_u8(p2, p2);
+    mask = static_cast<uint32_t>(vgetq_lane_u8(p3, 0)) |
+           (static_cast<uint32_t>(vgetq_lane_u8(p3, 1)) << 8);
+  }
 #else
   for (int i = 0; i < kRecencyListStorageCap; ++i) {
     mask |= static_cast<uint32_t>(items_[static_cast<size_t>(i)] == id) << i;
@@ -207,53 +242,71 @@ uint32_t RecencyList::MatchMask(uint32_t id) const {
   return mask & ((1u << size_) - 1u);
 }
 
-int RecencyList::Find(uint32_t id) const {
+int RecencyList::FindSlow(uint32_t id) const {
+  if (size_ <= 1) {
+    return -1;
+  }
+  if (items_[1] == id) {
+    return 1;
+  }
+  if (size_ == 2) {
+    return -1;
+  }
   const uint32_t mask = MatchMask(id);
   return mask != 0 ? Ctz32(mask) : -1;
 }
 
-void RecencyList::Touch(uint32_t id) {
+void RecencyList::TouchSlow(uint32_t id) {
   if (cap_ <= 0) {
     return;
   }
-  if (size_ > 0 && items_[0] == id) {
+  if (size_ == 0) {
+    items_[0] = id;
+    size_ = 1;
+    return;
+  }
+  if (size_ == 1) {
+    if (cap_ > 1) {
+      items_[1] = items_[0];
+      size_ = 2;
+    }
+    items_[0] = id;
+    return;
+  }
+  if (items_[1] == id) {
+    items_[1] = items_[0];
+    items_[0] = id;
     return;
   }
   const uint32_t mask = MatchMask(id);
-  // `last` is the slot that the move-to-front overwrites: the touched entry
-  // when present, else the first free slot (or the oldest entry when full).
-  int last;
   if (mask != 0) {
-    last = Ctz32(mask);
+    ShiftIn(Ctz32(mask), id);
   } else {
-    last = size_ < cap_ ? size_ : cap_ - 1;
-    if (size_ < cap_) {
-      ++size_;
-    }
+    InsertFront(id);
   }
-  ShiftIn(last, id);
 }
 
-void RecencyList::Replace(uint32_t old_id, uint32_t id) {
+void RecencyList::ReplaceSlow(uint32_t old_id, uint32_t id) {
   if (cap_ <= 0) {
     return;
   }
-  if (size_ > 0 && items_[0] == old_id) {
+  if (size_ == 0) {
+    items_[0] = id;
+    size_ = 1;
+    return;
+  }
+  if (size_ > 1 && items_[1] == old_id) {
+    items_[1] = items_[0];
     items_[0] = id;
     return;
   }
   const uint32_t mask = MatchMask(old_id);
   if (mask == 0) {
     // Insert as a new entry (callers never list id itself already).
-    const int last = size_ < cap_ ? size_ : cap_ - 1;
-    if (size_ < cap_) {
-      ++size_;
-    }
-    ShiftIn(last, id);
+    InsertFront(id);
     return;
   }
-  const int at = Ctz32(mask);
-  ShiftIn(at, id);
+  ShiftIn(Ctz32(mask), id);
 }
 
 void RecencyList::ShiftIn(int last, uint32_t id) {
@@ -261,6 +314,16 @@ void RecencyList::ShiftIn(int last, uint32_t id) {
   // variable-length memmove call; slots past `last` keep their value.
 #if ARIXV_RECENCY_SSE2
   __m128i* v = reinterpret_cast<__m128i*>(items_.data());
+  if (last < 4) {
+    const __m128i v0 = _mm_load_si128(v + 0);
+    const __m128i s0 = _mm_or_si128(_mm_slli_si128(v0, 4),
+                                    _mm_cvtsi32_si128(static_cast<int>(id)));
+    const __m128i limit = _mm_set1_epi32(last + 1);
+    const __m128i take = _mm_cmpgt_epi32(limit, _mm_setr_epi32(0, 1, 2, 3));
+    _mm_store_si128(v + 0, _mm_or_si128(_mm_and_si128(take, s0),
+                                        _mm_andnot_si128(take, v0)));
+    return;
+  }
   const __m128i v0 = _mm_load_si128(v + 0);
   const __m128i v1 = _mm_load_si128(v + 1);
   const __m128i v2 = _mm_load_si128(v + 2);
@@ -279,12 +342,20 @@ void RecencyList::ShiftIn(int last, uint32_t id) {
     return _mm_or_si128(_mm_and_si128(take, shifted),
                         _mm_andnot_si128(take, orig));
   };
-  _mm_store_si128(v + 0, blend(s0, v0, 0));
+  _mm_store_si128(v + 0, s0);
   _mm_store_si128(v + 1, blend(s1, v1, 4));
   _mm_store_si128(v + 2, blend(s2, v2, 8));
   _mm_store_si128(v + 3, blend(s3, v3, 12));
 #elif ARIXV_RECENCY_NEON
   uint32_t* v = items_.data();
+  if (last < 4) {
+    const uint32x4_t v0 = vld1q_u32(v);
+    const uint32x4_t s0 = vextq_u32(vdupq_n_u32(id), v0, 3);
+    const uint32x4_t limit = vdupq_n_u32(static_cast<uint32_t>(last));
+    const uint32x4_t lanes = {0, 1, 2, 3};
+    vst1q_u32(v, vbslq_u32(vcleq_u32(lanes, limit), s0, v0));
+    return;
+  }
   const uint32x4_t v0 = vld1q_u32(v);
   const uint32x4_t v1 = vld1q_u32(v + 4);
   const uint32x4_t v2 = vld1q_u32(v + 8);
@@ -298,7 +369,7 @@ void RecencyList::ShiftIn(int last, uint32_t id) {
   const uint32x4_t s1 = vextq_u32(v0, v1, 3);
   const uint32x4_t s2 = vextq_u32(v1, v2, 3);
   const uint32x4_t s3 = vextq_u32(v2, v3, 3);
-  vst1q_u32(v, blend(s0, v0, uint32x4_t{0, 1, 2, 3}));
+  vst1q_u32(v, s0);
   vst1q_u32(v + 4, blend(s1, v1, uint32x4_t{4, 5, 6, 7}));
   vst1q_u32(v + 8, blend(s2, v2, uint32x4_t{8, 9, 10, 11}));
   vst1q_u32(v + 12, blend(s3, v3, uint32x4_t{12, 13, 14, 15}));
@@ -310,6 +381,89 @@ void RecencyList::ShiftIn(int last, uint32_t id) {
   }
   items_[0] = id;
 #endif
+}
+
+void RecencyList::MoveToFront(int rank) {
+  if (rank <= 0) {
+    return;
+  }
+  if (rank == 1) {
+    const uint32_t id = items_[1];
+    items_[1] = items_[0];
+    items_[0] = id;
+    return;
+  }
+  ShiftIn(rank, items_[static_cast<size_t>(rank)]);
+}
+
+void RecencyList::InsertFront(uint32_t id) {
+  if (cap_ <= 0) {
+    return;
+  }
+  if (size_ == 0) {
+    items_[0] = id;
+    size_ = 1;
+    return;
+  }
+  if (size_ < cap_) {
+    ++size_;
+  }
+#if ARIXV_RECENCY_SSE2
+  __m128i* v = reinterpret_cast<__m128i*>(items_.data());
+  const __m128i v0 = _mm_load_si128(v + 0);
+  const __m128i s0 = _mm_or_si128(_mm_slli_si128(v0, 4),
+                                  _mm_cvtsi32_si128(static_cast<int>(id)));
+  _mm_store_si128(v + 0, s0);
+  if (size_ <= 4) {
+    return;
+  }
+  const __m128i v1 = _mm_load_si128(v + 1);
+  _mm_store_si128(v + 1,
+                  _mm_or_si128(_mm_slli_si128(v1, 4), _mm_srli_si128(v0, 12)));
+  if (size_ <= 8) {
+    return;
+  }
+  const __m128i v2 = _mm_load_si128(v + 2);
+  const __m128i v3 = _mm_load_si128(v + 3);
+  _mm_store_si128(v + 2,
+                  _mm_or_si128(_mm_slli_si128(v2, 4), _mm_srli_si128(v1, 12)));
+  _mm_store_si128(v + 3,
+                  _mm_or_si128(_mm_slli_si128(v3, 4), _mm_srli_si128(v2, 12)));
+#elif ARIXV_RECENCY_NEON
+  uint32_t* v = items_.data();
+  const uint32x4_t v0 = vld1q_u32(v);
+  vst1q_u32(v, vextq_u32(vdupq_n_u32(id), v0, 3));
+  if (size_ <= 4) {
+    return;
+  }
+  const uint32x4_t v1 = vld1q_u32(v + 4);
+  vst1q_u32(v + 4, vextq_u32(v0, v1, 3));
+  if (size_ <= 8) {
+    return;
+  }
+  const uint32x4_t v2 = vld1q_u32(v + 8);
+  const uint32x4_t v3 = vld1q_u32(v + 12);
+  vst1q_u32(v + 8, vextq_u32(v1, v2, 3));
+  vst1q_u32(v + 12, vextq_u32(v2, v3, 3));
+#else
+  for (int i = size_ - 1; i > 0; --i) {
+    items_[static_cast<size_t>(i)] = items_[static_cast<size_t>(i - 1)];
+  }
+  items_[0] = id;
+#endif
+}
+
+void RecencyList::ReplaceAt(int rank, uint32_t id) {
+  if (rank <= 0) {
+    items_[0] = id;
+    return;
+  }
+  if (rank == 1) {
+    items_[1] = items_[0];
+    items_[0] = id;
+    return;
+  }
+  ShiftIn(rank, id);
 }
 
 void RecencyList::Remove(uint32_t id) {
@@ -326,8 +480,17 @@ void RecencyList::Remove(uint32_t id) {
 
 Tracker::Tracker() { Reset(); }
 
-const Tracker::IdInfo* Tracker::Find(uint32_t id) const {
-  return ids_.Find(id);
+uint32_t Tracker::PredictNextResultIdSlow(uint32_t start) const {
+  for (int step = 0; step < kResultScanCap; ++step) {
+    const uint32_t candidate = start + static_cast<uint32_t>(step);
+    if (candidate == 0) {
+      break;
+    }
+    if (candidate > max_seen_id_ || ids_.Find(candidate) == nullptr) {
+      return candidate;
+    }
+  }
+  return start;
 }
 
 uint32_t Tracker::TypeWidth(uint32_t type_id) const {
@@ -341,64 +504,22 @@ uint32_t Tracker::TypeWidth(uint32_t type_id) const {
              : 0;
 }
 
-void Tracker::RecordDerivedType(std::vector<DerivedTypeEntry>& table,
-                                uint32_t key_a, uint32_t key_b,
-                                uint32_t type_id) {
-  if (table.size() >= kMaxDerivedTypeEntries) {
-    return;
-  }
-  for (DerivedTypeEntry& entry : table) {
-    if (entry.key_a == key_a && entry.key_b == key_b) {
-      entry.type_id = type_id;
-      return;
-    }
-  }
-  table.push_back(DerivedTypeEntry{key_a, key_b, type_id});
-}
-
-uint32_t Tracker::LookupDerivedType(const std::vector<DerivedTypeEntry>& table,
-                                    uint32_t key_a, uint32_t key_b) {
-  for (const DerivedTypeEntry& entry : table) {
-    if (entry.key_a == key_a && entry.key_b == key_b) {
-      return entry.type_id;
-    }
-  }
-  return 0;
-}
-
-uint32_t Tracker::PointerTypeOf(uint32_t storage_class,
-                                uint32_t pointee_type) const {
-  return pointee_type != 0
-             ? LookupDerivedType(ptr_types_, storage_class, pointee_type)
-             : 0;
-}
-
-uint32_t Tracker::VectorTypeOf(uint32_t elem_type, uint32_t count) const {
-  return elem_type != 0 ? LookupDerivedType(vec_types_, elem_type, count) : 0;
-}
-
-uint32_t Tracker::MatrixTypeOf(uint32_t col_type, uint32_t count) const {
-  return col_type != 0 ? LookupDerivedType(mat_types_, col_type, count) : 0;
-}
-
-uint32_t Tracker::ArrayTypeOf(uint32_t elem_type, uint32_t length) const {
-  return elem_type != 0 ? LookupDerivedType(arr_types_, elem_type, length) : 0;
-}
-
 uint32_t Tracker::StructTypeOf(const uint32_t* member_types,
                                uint32_t count) const {
-  if (count == 0) {
+  if (count == 0 || struct_types_.empty()) {
     return 0;
   }
-  for (size_t i = struct_types_.size(); i > 0; --i) {
-    const uint32_t sid = struct_types_[i - 1];
-    const IdInfo* info = Find(sid);
-    if (!info || info->kind != IdKind::kType ||
-        info->type_class != TypeClass::kStruct ||
-        info->members.count != count) {
+  if (struct_index_dirty_) {
+    RebuildStructIndex();
+  }
+  const uint32_t h = HashStructMembers(member_types, count);
+  for (int16_t idx = struct_head_[h & (kStructBuckets - 1)]; idx >= 0;
+       idx = struct_next_[static_cast<size_t>(idx)]) {
+    const StructTypeEntry& e = struct_types_[static_cast<size_t>(idx)];
+    if (e.hash != h || e.count != count) {
       continue;
     }
-    const uint32_t* stored = member_types_.data() + info->members.offset;
+    const uint32_t* stored = member_types_.data() + e.offset;
     bool match = true;
     for (uint32_t k = 0; k < count; ++k) {
       if (stored[k] != member_types[k]) {
@@ -407,10 +528,32 @@ uint32_t Tracker::StructTypeOf(const uint32_t* member_types,
       }
     }
     if (match) {
-      return sid;
+      return e.id;
     }
   }
   return 0;
+}
+
+void Tracker::RebuildStructIndex() const {
+  struct_head_.fill(-1);
+  for (size_t i = 0; i < struct_types_.size(); ++i) {
+    StructTypeEntry& e = struct_types_[i];
+    const IdInfo* info = Find(e.id);
+    if (info && info->kind == IdKind::kType &&
+        info->type_class == TypeClass::kStruct && info->members.count > 0) {
+      e.offset = info->members.offset;
+      e.count = info->members.count;
+      e.hash = HashStructMembers(member_types_.data() + e.offset, e.count);
+      const size_t bucket = e.hash & (kStructBuckets - 1);
+      struct_next_[i] = struct_head_[bucket];
+      struct_head_[bucket] = static_cast<int16_t>(i);
+    } else {
+      e.offset = 0;
+      e.count = 0;
+      e.hash = 0;
+    }
+  }
+  struct_index_dirty_ = false;
 }
 
 uint32_t Tracker::WalkCompositeByIds(uint32_t type_id,
@@ -484,25 +627,46 @@ uint32_t Tracker::WalkCompositeByLiterals(uint32_t type_id,
   return cur;
 }
 
-void Tracker::OnInstructionStart(uint32_t opcode, const InstructionDesc* desc,
-                                 uint32_t /*word_count*/) {
-  cur_opcode_ = opcode;
-  cur_desc_ = desc;
-}
-
-Tracker::IdUse Tracker::OnIdUse(uint32_t id, bool touch_recent_ids) {
-  IdInfo& info = Ensure(id);
-  if (!info.defined) {
-    forward_refs_.Touch(id);
+Tracker::IdUse Tracker::OnIdUse(uint32_t id, bool touch_recent_ids,
+                                uint32_t known_list, int known_typed_rank,
+                                int known_recent_rank) {
+  bool is_new = false;
+  IdInfo& info = Ensure(id, &is_new);
+  if ((info.flags & kFlagDefined) == 0) {
+    info.flags |= kFlagForwardRef;
+    if (is_new) {
+      forward_refs_.InsertFront(id);
+    } else {
+      forward_refs_.Touch(id);
+    }
   }
   if (touch_recent_ids) {
-    recent_ids_.Touch(id);
+    if (is_new || known_recent_rank == -1) {
+      recent_ids_.InsertFront(id);
+    } else if (known_recent_rank >= 0) {
+      recent_ids_.MoveToFront(known_recent_rank);
+    } else {
+      recent_ids_.Touch(id);
+    }
   }
   if (info.kind == IdKind::kType) {
-    recent_types_.Touch(id);
+    if (known_list == kRecentTypesList && known_typed_rank >= 0) {
+      recent_types_.MoveToFront(known_typed_rank);
+    } else if (known_list == kRecentTypesList && known_typed_rank == -1) {
+      recent_types_.InsertFront(id);
+    } else {
+      recent_types_.Touch(id);
+    }
   } else if (info.type_list != 0) {
     assert(info.type_list != kRecentTypesList);
-    typed_lists_[info.type_list - 1].Touch(id);
+    RecencyList& tl = typed_lists_[info.type_list - 1];
+    if (info.type_list == known_list && known_typed_rank >= 0) {
+      tl.MoveToFront(known_typed_rank);
+    } else if (info.type_list == known_list && known_typed_rank == -1) {
+      tl.InsertFront(id);
+    } else {
+      tl.Touch(id);
+    }
   }
   return IdUse{info.result_type, info.type_list};
 }
@@ -538,13 +702,25 @@ uint32_t Tracker::KindListFor(IdKind kind) {
 // Result types are coded from recent_types(), so touching recent_ids() here
 // only pushed the values that ID operands reference further down the list
 // (removing it: −0.52% corpus size alone, −1.04% with OnResultId below).
-void Tracker::OnResultTypeUse(uint32_t id) {
-  IdInfo& info = Ensure(id);
-  if (!info.defined) {
-    forward_refs_.Touch(id);
+void Tracker::OnResultTypeUse(uint32_t id, int known_type_rank) {
+  bool is_new = false;
+  IdInfo& info = Ensure(id, &is_new);
+  if ((info.flags & kFlagDefined) == 0) {
+    info.flags |= kFlagForwardRef;
+    if (is_new) {
+      forward_refs_.InsertFront(id);
+    } else {
+      forward_refs_.Touch(id);
+    }
   }
   if (info.kind == IdKind::kType) {
-    recent_types_.Touch(id);
+    if (known_type_rank >= 0) {
+      recent_types_.MoveToFront(known_type_rank);
+    } else if (known_type_rank == -1) {
+      recent_types_.InsertFront(id);
+    } else {
+      recent_types_.Touch(id);
+    }
   }
   if (info.values_list != 0) {
     last_rtype_id_ = id;
@@ -559,13 +735,17 @@ void Tracker::OnResultTypeUse(uint32_t id) {
 // default entry and a missing one read the same to every consumer (Find ->
 // TypeWidth 0 / no ext set; OnIdUse and Ensure create the default). Only
 // max_seen_id_ must see the ID now.
-void Tracker::OnResultId(uint32_t id) {
+void Tracker::OnResultId(uint32_t id, int known_run_rank) {
   if (id > max_seen_id_) {
     max_seen_id_ = id;
   }
-  // Continuing a run moves that run to the front as `id`; anything else
-  // starts a new run.
-  result_runs_.Replace(id - 1, id);
+  if (known_run_rank >= 0) {
+    result_runs_.ReplaceAt(known_run_rank, id);
+  } else if (known_run_rank == -1) {
+    result_runs_.InsertFront(id);
+  } else {
+    result_runs_.Replace(id - 1, id);
+  }
 }
 
 uint32_t Tracker::OnInstructionEnd(const uint32_t* words, uint32_t count,
@@ -594,17 +774,24 @@ uint32_t Tracker::OnInstructionEnd(const uint32_t* words, uint32_t count,
                                    ? words[desc->has_result_type ? 2 : 1]
                                    : 0;
     if (result_id != 0) {
-      IdInfo& info = Ensure(result_id);
-      info.defined = true;
+      bool is_new = false;
+      IdInfo& info = Ensure(result_id, &is_new);
+      if (!is_new) {
+        if ((info.flags & kFlagTrackedStruct) != 0) {
+          struct_index_dirty_ = true;
+        }
+        if ((info.flags & kFlagForwardRef) != 0) {
+          info.flags &= static_cast<uint8_t>(~kFlagForwardRef);
+          forward_refs_.Remove(result_id);
+        }
+      }
+      info.flags |= kFlagDefined;
       info.result_type = desc->has_result_type ? words[1] : 0;
       info.type_class = TypeClass::kOther;
       info.aux_flag = 0;
       info.width = 0;
       info.members = {0, 0};
       info.element_type = 0;
-      if (forward_refs_.size() > 0) {
-        forward_refs_.Remove(result_id);
-      }
       uint32_t list = 0;
       constexpr uint16_t kResultKindFlags =
           static_cast<uint16_t>(kInstDeclaresType) |
@@ -634,18 +821,18 @@ uint32_t Tracker::OnInstructionEnd(const uint32_t* words, uint32_t count,
           bool_type_id_ = result_id;
         } else if (info.type_class == TypeClass::kPointer && count >= 4) {
           info.width = words[2];
-          RecordDerivedType(ptr_types_, words[2], words[3], result_id);
+          ptr_types_.Record(words[2], words[3], result_id);
         } else if (info.type_class == TypeClass::kVector && count >= 4) {
           info.width = words[3];
-          RecordDerivedType(vec_types_, words[2], words[3], result_id);
+          vec_types_.Record(words[2], words[3], result_id);
         } else if (info.type_class == TypeClass::kMatrix && count >= 4) {
           info.width = words[3];
-          RecordDerivedType(mat_types_, words[2], words[3], result_id);
+          mat_types_.Record(words[2], words[3], result_id);
         } else if (info.type_class == TypeClass::kArray && count >= 4) {
           uint32_t len = 0;
           if (ConstantIntValue(words[3], &len)) {
             info.width = len;
-            RecordDerivedType(arr_types_, words[2], len, result_id);
+            arr_types_.Record(words[2], len, result_id);
           }
         } else if (info.type_class == TypeClass::kSampledImage && count >= 3) {
           IdInfo* img = ids_.FindMutable(words[2]);
@@ -668,7 +855,19 @@ uint32_t Tracker::OnInstructionEnd(const uint32_t* words, uint32_t count,
           }
           if (take == num_members && num_members > 0 &&
               struct_types_.size() < kMaxDerivedTypeEntries) {
-            struct_types_.push_back(result_id);
+            const size_t idx = struct_types_.size();
+            if (idx == 0 && !struct_index_dirty_) {
+              struct_head_.fill(-1);
+            }
+            const uint32_t h =
+                struct_index_dirty_ ? 0u : HashStructMembers(words + 2, take);
+            struct_types_.push_back({result_id, h, info.members.offset, take});
+            info.flags |= kFlagTrackedStruct;
+            if (!struct_index_dirty_) {
+              const size_t bucket = h & (kStructBuckets - 1);
+              struct_next_[idx] = struct_head_[bucket];
+              struct_head_[bucket] = static_cast<int16_t>(idx);
+            }
           }
         } else if (info.type_class == TypeClass::kFunction) {
           const uint32_t num_params = count > 3 ? count - 3 : 0;
@@ -684,7 +883,11 @@ uint32_t Tracker::OnInstructionEnd(const uint32_t* words, uint32_t count,
                                  words + 3 + take);
           }
         }
-        recent_types_.Touch(result_id);
+        if (is_new) {
+          recent_types_.InsertFront(result_id);
+        } else {
+          recent_types_.Touch(result_id);
+        }
         list = kRecentTypesList;
       } else if (desc->result_bucket == 1) {
         info.kind = IdKind::kConstant;
@@ -718,14 +921,22 @@ uint32_t Tracker::OnInstructionEnd(const uint32_t* words, uint32_t count,
             ReadString(words, desc->aux_word, count - desc->aux_word));
         list = KindListFor(IdKind::kExtInstSet);
       }
-      recent_ids_.Touch(result_id);
+      if (is_new) {
+        recent_ids_.InsertFront(result_id);
+      } else {
+        recent_ids_.Touch(result_id);
+      }
       if (list == 0 && info.result_type != 0) {
         list = ValuesListFor(info.result_type);
       }
       info.type_list = list;
       defined_res_list = list;
       if (list != 0 && list != kRecentTypesList) {
-        typed_lists_[list - 1].Touch(result_id);
+        if (is_new) {
+          typed_lists_[list - 1].InsertFront(result_id);
+        } else {
+          typed_lists_[list - 1].Touch(result_id);
+        }
       }
     }
   }
@@ -786,10 +997,11 @@ void Tracker::Reset() {
   current_fn_param_index_ = 0;
   member_types_.clear();
   struct_types_.clear();
-  ptr_types_.clear();
-  vec_types_.clear();
-  mat_types_.clear();
-  arr_types_.clear();
+  struct_index_dirty_ = false;
+  ptr_types_.Clear();
+  vec_types_.Clear();
+  mat_types_.Clear();
+  arr_types_.Clear();
   last_rtype_id_ = 0;
   last_rtype_values_list_ = 0;
   cur_desc_ = nullptr;
@@ -806,11 +1018,11 @@ void Tracker::Reserve(size_t word_count) {
   ids_.Reserve(std::min<size_t>(word_count, kMaxReserveWords) / 4);
 }
 
-Tracker::IdInfo& Tracker::Ensure(uint32_t id) {
+Tracker::IdInfo& Tracker::Ensure(uint32_t id, bool* is_new) {
   if (id > max_seen_id_) {
     max_seen_id_ = id;
   }
-  return ids_.Ensure(id);
+  return ids_.Ensure(id, is_new);
 }
 
 Section SectionOfOpcode(uint32_t /*opcode*/, const InstructionDesc* desc) {

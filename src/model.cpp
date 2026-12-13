@@ -1182,16 +1182,27 @@ void TouchString(ModelState& model, std::string&& raw) {
 template <class Bits>
 uint32_t CodeRankedId(Bits& bits, Prob& flag, BitTree<kRankTreeBits>& tree,
                       Arena& arena, ArenaPtr<UintModel>& escape,
-                      const RecencyList& list, uint32_t hint, uint32_t base) {
+                      const RecencyList& list, uint32_t hint, uint32_t base,
+                      int* out_rank = nullptr) {
   const int rank = Bits::kEncoding ? list.Find(hint) : -1;
   const bool in_list = rank >= 0 && rank < (1 << kRankTreeBits);
   if (bits.CodeBit(flag, in_list)) {
     const uint32_t coded_rank =
         tree.CodeValue(bits, in_list ? static_cast<uint32_t>(rank) : 0);
-    if (!Bits::kEncoding && coded_rank < static_cast<uint32_t>(list.size())) {
-      return list.at(static_cast<int>(coded_rank));
+    if constexpr (Bits::kEncoding) {
+      if (out_rank) *out_rank = rank;
+      return hint;
+    } else {
+      if (coded_rank < static_cast<uint32_t>(list.size())) {
+        if (out_rank) *out_rank = static_cast<int>(coded_rank);
+        return list.at(static_cast<int>(coded_rank));
+      }
+      if (out_rank) *out_rank = Tracker::kUnknownRank;
+      return 0;
     }
-    return Bits::kEncoding ? hint : 0;
+  }
+  if (out_rank) {
+    *out_rank = Bits::kEncoding ? rank : Tracker::kUnknownRank;
   }
   if constexpr (Bits::kRawResidual) {
     const uint32_t delta = Bits::kEncoding ? ZigZag32(hint - base) : 0;
@@ -1209,21 +1220,11 @@ uint32_t CodeResultId(Bits& bits, ModelState& model,
   // a function body is built), so predict the smallest never-seen ID above
   // the previous result rather than just previous + 1.
   const Tracker& tracker = model.tracker;
-  const uint32_t max_seen = tracker.max_seen_id();
-  uint32_t predicted = model.prev_result_id + 1;
-  for (int step = 0; step < kResultScanCap; ++step) {
-    const uint32_t candidate = model.prev_result_id + 1 + static_cast<uint32_t>(step);
-    if (candidate == 0) {
-      break;  // wrapped
-    }
-    if (candidate > max_seen || tracker.Find(candidate) == nullptr) {
-      predicted = candidate;
-      break;
-    }
-  }
+  const uint32_t predicted = tracker.PredictNextResultId(model.prev_result_id);
   const bool sequential = Bits::kEncoding && hint == predicted;
   const size_t ctx = tracker.in_function() ? 1u : 0u;
   uint32_t id = predicted;
+  int known_run_rank = Tracker::kUnknownRank;
   if (!bits.CodeBit(model.result_next[ctx], sequential)) {
     // Then: continues one of the recent runs (interleaved ID allocation).
     const RecencyList& runs = tracker.result_runs();
@@ -1233,13 +1234,20 @@ uint32_t CodeResultId(Bits& bits, ModelState& model,
       const uint32_t coded_run = model.result_run_rank.CodeValue(
           bits, run >= 0 ? static_cast<uint32_t>(run) : 0u);
       if (!Bits::kEncoding) {
-        id = coded_run < static_cast<uint32_t>(runs.size())
-                 ? runs.at(static_cast<int>(coded_run)) + 1
-                 : 0;
+        if (coded_run < static_cast<uint32_t>(runs.size())) {
+          id = runs.at(static_cast<int>(coded_run)) + 1;
+          if (coded_run == 0) known_run_rank = 0;
+        } else {
+          id = 0;
+        }
       } else {
         id = hint;
+        known_run_rank = run;
       }
     } else {
+      if constexpr (Bits::kEncoding) {
+        known_run_rank = -1;
+      }
       const int rank = Bits::kEncoding ? fwd.Find(hint) : -1;
       const bool in_fwd = rank >= 0 && rank < (1 << kRankTreeBits);
       if (bits.CodeBit(model.result_in_fwd, in_fwd)) {
@@ -1259,7 +1267,7 @@ uint32_t CodeResultId(Bits& bits, ModelState& model,
       }
     }
   }
-  model.tracker.OnResultId(id);
+  model.tracker.OnResultId(id, known_run_rank);
   model.prev_result_id = id;
   return Bits::kEncoding ? hint : id;
 }
@@ -1268,12 +1276,13 @@ template <class Bits>
 uint32_t CodeResultType(Bits& bits, ModelState& model,
                         const InstructionDesc* desc, uint32_t hint) {
   const size_t cls = ClassBucket(desc);
+  int type_rank = Tracker::kUnknownRank;
   uint32_t id = CodeRankedId(bits, model.type_in_list[cls],
                              model.type_rank[cls],
                              model.arena, model.type_escape[cls],
                              model.tracker.recent_types(), hint,
-                             model.prev_result_id);
-  model.tracker.OnResultTypeUse(id);
+                             model.prev_result_id, &type_rank);
+  model.tracker.OnResultTypeUse(id, type_rank);
   return Bits::kEncoding ? hint : id;
 }
 
@@ -1296,9 +1305,9 @@ ARIXV_NOINLINE int BuildDeferredResultTypeCandidates(
     const uint32_t* operand_types, int num_ids, int total_ids,
     const uint32_t* inst_words, uint32_t word_count,
     uint32_t first_literal_word, uint32_t num_literal_ints, uint32_t* cand,
-    int limit) {
+    int limit, uint32_t stop_at = 0) {
   int count = 0;
-  const auto add = [cand, &count, limit](uint32_t type) {
+  const auto add = [cand, &count, &limit, stop_at](uint32_t type) {
     if (type == 0 || count >= limit) {
       return;
     }
@@ -1308,6 +1317,9 @@ ARIXV_NOINLINE int BuildDeferredResultTypeCandidates(
       }
     }
     cand[count++] = type;
+    if (stop_at != 0 && type == stop_at) {
+      limit = count;
+    }
   };
 
   if (num_ids == 0) {
@@ -1606,7 +1618,7 @@ uint32_t CodeDeferredResultType(Bits& bits, ModelState& model,
       const int count = BuildDeferredResultTypeCandidates(
           model.tracker, id_operands, operand_types, num_ids, total_ids,
           inst_words, word_count, first_literal_word, num_literal_ints, cand,
-          kMaxResultTypeCandidates);
+          kMaxResultTypeCandidates, hint);
       for (int i = 0; i < count; ++i) {
         if (cand[i] == hint) {
           choice = static_cast<uint32_t>(i);
@@ -1819,26 +1831,38 @@ uint32_t CodeIdRef(Bits& bits, ModelState& model, uint16_t inst_index,
   }
   uint32_t id = 0;
   bool coded = false;
+  int known_typed_rank = Tracker::kUnknownRank;
+  int known_recent_rank = Tracker::kUnknownRank;
   const RecencyList* typed = model.tracker.TypedList(chosen_list);
   if (typed != nullptr && typed->size() > 0) {
     const int rank = Bits::kEncoding ? typed->Find(hint) : -1;
+    if constexpr (Bits::kEncoding) {
+      known_typed_rank = rank;
+    }
     if (bits.CodeBit(own.in_typed, rank >= 0)) {
       const uint32_t coded_rank = own.typed_rank.CodeValue(
           bits, rank >= 0 ? static_cast<uint32_t>(rank) : 0u);
-      id = Bits::kEncoding ? hint
-           : coded_rank < static_cast<uint32_t>(typed->size())
-               ? typed->at(static_cast<int>(coded_rank))
-               : 0u;
+      if constexpr (Bits::kEncoding) {
+        id = hint;
+      } else if (coded_rank < static_cast<uint32_t>(typed->size())) {
+        id = typed->at(static_cast<int>(coded_rank));
+        known_typed_rank = static_cast<int>(coded_rank);
+      } else {
+        id = 0u;
+      }
       coded = true;
     }
   }
   if (!coded) {
     id = CodeRankedId(bits, own.in_list, own.rank, model.arena,
                       model.id_escape[bucket][slot],
-                      model.tracker.recent_ids(), hint, base);
+                      model.tracker.recent_ids(), hint, base,
+                      &known_recent_rank);
   }
   group.last_id[key] = id;
-  const Tracker::IdUse use = model.tracker.OnIdUse(id, /*touch_recent_ids=*/!coded);
+  const Tracker::IdUse use = model.tracker.OnIdUse(
+      id, /*touch_recent_ids=*/!coded, chosen_list, known_typed_rank,
+      known_recent_rank);
   model.last_id_operand_type = use.result_type;
   uint8_t next_state = static_cast<uint8_t>(state | 1u);
   if (id_idx == 0) {
@@ -1861,6 +1885,14 @@ uint32_t CodeIdRef(Bits& bits, ModelState& model, uint16_t inst_index,
   return Bits::kEncoding ? hint : id;
 }
 
+template <class T, class = void>
+struct IsObservingCoder : std::false_type {};
+template <class T>
+struct IsObservingCoder<T, std::void_t<decltype(T::kObserving)>>
+    : std::bool_constant<T::kObserving> {};
+template <class T>
+inline constexpr bool kIsObservingCoder = IsObservingCoder<T>::value;
+
 template <class Bits>
 uint32_t CodeValueEnum(Bits& bits, ModelState& model,
                        const OperandCursor::Field& field, uint32_t hint) {
@@ -1870,12 +1902,10 @@ uint32_t CodeValueEnum(Bits& bits, ModelState& model,
   uint32_t index = 0;
   bool known = false;
   if (enumerant && kind.num_enumerants <= 255) {
-    for (uint16_t i = 0; i < kind.num_enumerants; ++i) {
-      if (&GetEnumerant(kind, i) == enumerant) {
-        index = i;
-        known = true;
-        break;
-      }
+    const ptrdiff_t diff = enumerant - &GetEnumerant(kind, 0);
+    if (diff >= 0 && diff < static_cast<ptrdiff_t>(kind.num_enumerants)) {
+      index = static_cast<uint32_t>(diff);
+      known = true;
     }
   }
   if constexpr (Bits::kRawResidual) {
@@ -2130,12 +2160,11 @@ uint32_t CodeExtInstNumber(Bits& bits, ModelState& model,
   uint32_t index = 0;
   bool known = false;
   if (inst) {
-    for (uint16_t i = 0; i < set->num_instructions && i < 256; ++i) {
-      if (&set_insts[i] == inst) {
-        index = i;
-        known = true;
-        break;
-      }
+    const ptrdiff_t diff = inst - set_insts;
+    if (diff >= 0 && diff < static_cast<ptrdiff_t>(set->num_instructions) &&
+        diff < 256) {
+      index = static_cast<uint32_t>(diff);
+      known = true;
     }
   }
   if constexpr (Bits::kRawResidual) {
@@ -2273,7 +2302,7 @@ ARIXV_NOINLINE void CodeString(Bits& bits, ModelState& model,
       *span_out = span == 0 ? 1 : span;
       words.clear();
       for (uint32_t i = 0; i < *span_out; ++i) {
-        words.push_back(WordFromBytes(raw, i));
+        words.push_back(i < remaining ? hint_words[i] : 0u);
       }
       PromoteRecentString(model, static_cast<uint32_t>(rank));
       return;
@@ -2310,8 +2339,6 @@ ARIXV_NOINLINE void CodeString(Bits& bits, ModelState& model,
       }
       PushStringHistory(sm, raw);
     } else if (bits.CodeBit(model.string_canonical, canonical)) {
-      const std::string source = raw;
-      std::string coded;
       uint8_t prev = 0;
       // Match state: the history position predicted to repeat next (0 =
       // none) and how many predictions in a row have held.
@@ -2322,46 +2349,72 @@ ARIXV_NOINLINE void CodeString(Bits& bits, ModelState& model,
         // objects so it fills bytes.arena's 4 KB first block without stranding.
         (void)sm.Table();
       }
-      while (coded.size() < static_cast<size_t>(remaining) * 4u) {
-        if constexpr (!Bits::kEncoding) {
-          if (bits.exhausted()) {
+      if constexpr (Bits::kEncoding) {
+        const size_t limit = static_cast<size_t>(remaining) * 4u;
+        for (size_t pos = 0; pos < limit; ++pos) {
+          const uint8_t hint = static_cast<uint8_t>(raw[pos]);
+          if (match == 0 && pos != 0) {
+            match = sm.Lookup();
+            match_len = 0;
+          }
+          bool predicted = false;
+          if (match != 0) {
+            const uint8_t guess = sm.At(match);
+            Prob& flag = sm.match_flag[match_len < 15 ? match_len : 15];
+            predicted = bits.CodeBit(flag, hint == guess);
+          }
+          if (predicted) {
+            ++match;
+            ++match_len;
+          } else {
+            match = 0;
+            (void)CodeStringByte(bits, sm, prev, hint);
+          }
+          sm.Push(hint);
+          prev = hint;
+          if (hint == 0) {
             break;
           }
         }
-        const uint8_t hint =
-            Bits::kEncoding ? static_cast<uint8_t>(source[coded.size()]) : 0;
-        // Byte 0 follows the previous string's NUL; its order-2 context
-        // (prev_last_char, '\0') crosses unrelated strings.
-        if (match == 0 && !coded.empty()) {
-          match = sm.Lookup();
-          match_len = 0;
+      } else {
+        std::string coded;
+        while (coded.size() < static_cast<size_t>(remaining) * 4u) {
+          if (bits.exhausted()) {
+            break;
+          }
+          // Byte 0 follows the previous string's NUL; its order-2 context
+          // (prev_last_char, '\0') crosses unrelated strings.
+          if (match == 0 && !coded.empty()) {
+            match = sm.Lookup();
+            match_len = 0;
+          }
+          uint8_t b = 0;
+          bool predicted = false;
+          if (match != 0) {
+            const uint8_t guess = sm.At(match);
+            Prob& flag = sm.match_flag[match_len < 15 ? match_len : 15];
+            predicted = bits.CodeBit(flag, false);
+            b = guess;
+          }
+          if (predicted) {
+            ++match;  // still < End(): it trails the byte being appended
+            ++match_len;
+          } else {
+            match = 0;
+            b = CodeStringByte(bits, sm, prev, 0);
+          }
+          sm.Push(b);
+          coded.push_back(static_cast<char>(b));
+          prev = b;
+          if (b == 0) {
+            break;
+          }
         }
-        uint8_t b = 0;
-        bool predicted = false;
-        if (match != 0) {
-          const uint8_t guess = sm.At(match);
-          Prob& flag = sm.match_flag[match_len < 15 ? match_len : 15];
-          predicted = bits.CodeBit(flag, hint == guess);
-          b = guess;
+        while ((coded.size() & 3u) != 0) {
+          coded.push_back('\0');
         }
-        if (predicted) {
-          ++match;  // still < End(): it trails the byte being appended
-          ++match_len;
-        } else {
-          match = 0;
-          b = CodeStringByte(bits, sm, prev, hint);
-        }
-        sm.Push(b);
-        coded.push_back(static_cast<char>(b));
-        prev = b;
-        if (b == 0) {
-          break;
-        }
+        raw = std::move(coded);
       }
-      while ((coded.size() & 3u) != 0) {
-        coded.push_back('\0');
-      }
-      raw = std::move(coded);
     } else {
       raw.clear();
       std::array<uint8_t, 4> prev_bytes = {0, 0, 0, 0};
@@ -2397,46 +2450,79 @@ ARIXV_NOINLINE void CodeString(Bits& bits, ModelState& model,
       static_cast<uint32_t>((raw.size() + 3u) / 4u);
   *span_out = span == 0 ? 1 : span;
   words.clear();
-  for (uint32_t i = 0; i < *span_out; ++i) {
-    words.push_back(WordFromBytes(raw, i));
+  if constexpr (Bits::kEncoding) {
+    for (uint32_t i = 0; i < *span_out; ++i) {
+      words.push_back(i < remaining ? hint_words[i] : 0u);
+    }
+  } else {
+    for (uint32_t i = 0; i < *span_out; ++i) {
+      words.push_back(WordFromBytes(raw, i));
+    }
   }
   TouchString(model, std::move(raw));
+}
+
+// Direct lookup table for low core opcodes (< 512), avoiding binary search
+// on the encoder / observer hot path.
+int FastFindInstructionIndex(uint16_t opcode) {
+  static constexpr uint16_t kFastMax = 512;
+  struct Table {
+    int16_t idx[kFastMax];
+    Table() {
+      for (uint16_t i = 0; i < kFastMax; ++i) idx[i] = -1;
+      const uint16_t n = NumCoreInstructions();
+      for (uint16_t i = 0; i < n; ++i) {
+        const uint16_t op = GetCoreInstruction(i).opcode;
+        if (op < kFastMax) idx[op] = static_cast<int16_t>(i);
+      }
+    }
+  };
+  static const Table t;
+  return opcode < kFastMax ? static_cast<int>(t.idx[opcode])
+                           : FindInstructionIndex(opcode);
 }
 
 template <class Bits>
 uint16_t CodeOpcode(ModelState& model, Bits& bits, uint16_t hint,
                     const InstructionDesc** desc_out,
                     uint16_t* inst_index_out) {
+  static const uint16_t kNumCore = NumCoreInstructions();
+  static const InstructionDesc* const kCoreBase = &GetCoreInstruction(0);
   const Section section = model.tracker.section();
   const bool prev_known = model.tracker.prev_opcode_class() != 0xFF;
   const size_t known_ctx = static_cast<size_t>(section) * 2 +
                            (prev_known ? 1u : 0u);
 
-  const InstructionDesc* hint_desc = Bits::kEncoding ? FindInstruction(hint)
-                                                     : nullptr;
+  const int hint_idx = Bits::kEncoding ? FastFindInstructionIndex(hint) : -1;
   const bool known = bits.CodeBit(model.known_opcode[known_ctx],
-                                  hint_desc != nullptr);
+                                  hint_idx >= 0);
   uint16_t opcode = hint;
   if (known) {
     if constexpr (Bits::kRawResidual) {
       uint32_t index = 0;
       if (Bits::kEncoding) {
-        const int found = FindInstructionIndex(hint);
-        assert(found >= 0);
-        index = static_cast<uint32_t>(found);
+        assert(hint_idx >= 0);
+        index = static_cast<uint32_t>(hint_idx);
       }
       index = bits.CodeBitsDirect(index, 10);
-      if (index >= NumCoreInstructions()) {
-        index = NumCoreInstructions() - 1;
+      if (index >= kNumCore) {
+        index = kNumCore - 1;
       }
       const uint16_t inst_index = static_cast<uint16_t>(index);
-      opcode = GetCoreInstruction(inst_index).opcode;
-      *desc_out = &GetCoreInstruction(inst_index);
+      const InstructionDesc* d = &kCoreBase[inst_index];
+      opcode = d->opcode;
+      *desc_out = d;
       *inst_index_out = inst_index;
       return opcode;
     }
-    const uint16_t* prior =
-        GetOpcodeSectionPrior(static_cast<uint8_t>(section));
+    static const auto& priors = []() -> const std::array<const uint16_t*, static_cast<size_t>(Section::kCount)>& {
+      static std::array<const uint16_t*, static_cast<size_t>(Section::kCount)> p{};
+      for (size_t i = 0; i < p.size(); ++i) {
+        p[i] = GetOpcodeSectionPrior(static_cast<uint8_t>(i));
+      }
+      return p;
+    }();
+    const uint16_t* prior = priors[static_cast<size_t>(section)];
     const uint16_t prev_key = PreviousOpcodeKey(model.tracker);
     ArenaPtr<OpcodeCtx>& order1_slot = model.opcode_contexts[prev_key];
     if (!order1_slot) {
@@ -2446,17 +2532,16 @@ uint16_t CodeOpcode(ModelState& model, Bits& bits, uint16_t hint,
     OpcodeCtx& order1 = *order1_slot;
     uint32_t index = 0;
     if (Bits::kEncoding) {
-      const int found = FindInstructionIndex(hint);
-      assert(found >= 0);
-      index = static_cast<uint32_t>(found);
+      assert(hint_idx >= 0);
+      index = static_cast<uint32_t>(hint_idx);
     }
     if (order1.count < kOpcodeOrder1MinCount) {
+      static const uint8_t kNumClasses = NumInstructionClasses();
       const uint8_t prev_class =
-          prev_known ? model.tracker.prev_opcode_class()
-                     : NumInstructionClasses();
+          prev_known ? model.tracker.prev_opcode_class() : kNumClasses;
       const size_t tree_ctx =
           static_cast<size_t>(section) *
-              (static_cast<size_t>(NumInstructionClasses()) + 1) +
+              (static_cast<size_t>(kNumClasses) + 1) +
           prev_class;
       ArenaPtr<OpcodeTree>& tree_slot = model.opcode_index_trees[tree_ctx];
       if (!tree_slot) {
@@ -2469,25 +2554,26 @@ uint16_t CodeOpcode(ModelState& model, Bits& bits, uint16_t hint,
     } else {
       index = order1.tree.CodeValue(bits, model.arena, index, prior);
     }
-    if (index >= NumCoreInstructions()) {
-      index = NumCoreInstructions() - 1;
+    if (index >= kNumCore) {
+      index = kNumCore - 1;
     }
     const uint16_t inst_index = static_cast<uint16_t>(index);
-    opcode = GetCoreInstruction(inst_index).opcode;
-    *desc_out = &GetCoreInstruction(inst_index);
+    const InstructionDesc* d = &kCoreBase[inst_index];
+    opcode = d->opcode;
+    *desc_out = d;
     *inst_index_out = inst_index;
   } else {
     if constexpr (Bits::kRawResidual) {
       opcode = static_cast<uint16_t>(bits.CodeBitsDirect(hint, 16));
       *desc_out = nullptr;
-      *inst_index_out = NumCoreInstructions();
+      *inst_index_out = kNumCore;
       return opcode;
     }
     opcode = static_cast<uint16_t>(
         EnsureContext(model.arena, model.unknown_opcode_tree)
             .CodeValue(bits, hint));
     *desc_out = nullptr;
-    *inst_index_out = NumCoreInstructions();
+    *inst_index_out = kNumCore;
   }
   return opcode;
 }
@@ -2522,6 +2608,59 @@ bool IsFixedOneWordKind(uint16_t kind_index) {
   }
 }
 
+struct FastLayoutEntry {
+  static constexpr uint8_t kMaxSlots = 16;
+  // mode: 0 = OperandCursor only, 1 = cached fixed slots (use when
+  // CodeWordCount sets fixed_layout), 2 = cached fixed prefix + trailing
+  // kVariadic fixed-one-word slot (use whenever !opaque && !deferred).
+  uint8_t mode = 0;
+  uint8_t num_slots = 0;
+  uint16_t kinds[kMaxSlots]{};
+  OperandCategory cats[kMaxSlots]{};
+};
+
+struct FastLayoutTable {
+  std::vector<FastLayoutEntry> entries;
+  FastLayoutTable() {
+    const uint16_t n = NumCoreInstructions();
+    entries.resize(n);
+    for (uint16_t i = 0; i < n; ++i) {
+      const InstructionDesc& d = GetCoreInstruction(i);
+      if (d.num_operands == 0 || d.num_operands > FastLayoutEntry::kMaxSlots) {
+        continue;
+      }
+      FastLayoutEntry& e = entries[i];
+      e.num_slots = d.num_operands;
+      const OperandSlotDesc* slots = GetOperandSlots(d);
+      bool prefix_ok = (d.opcode != 12 && d.opcode != 52);
+      for (uint8_t j = 0; j < d.num_operands; ++j) {
+        e.kinds[j] = slots[j].kind;
+        e.cats[j] = GetOperandKind(slots[j].kind).category;
+        const bool fixed_kind =
+            IsFixedOneWordKind(slots[j].kind) &&
+            e.cats[j] != OperandCategory::kLiteralExtInstInteger;
+        if (j + 1 < d.num_operands) {
+          if (slots[j].quantifier != Quantifier::kOne || !fixed_kind) {
+            prefix_ok = false;
+          }
+        } else {
+          if (prefix_ok && slots[j].quantifier == Quantifier::kVariadic &&
+              fixed_kind) {
+            e.mode = 2;
+          } else {
+            e.mode = 1;
+          }
+        }
+      }
+    }
+  }
+};
+
+const FastLayoutTable& GetFastLayoutTable() {
+  static const FastLayoutTable table;
+  return table;
+}
+
 // Encoder-only exact check: verifies that walking `desc` over
 // `inst_words[1..count_hint-1]` with OperandCursor using the same deferred
 // budget as CodeModule reaches kEnd without degrading and consumes exactly
@@ -2535,6 +2674,21 @@ ARIXV_NOINLINE bool ValidateGrammarImplied(const InstructionDesc* desc,
   if (!desc || !inst_words || count_hint < desc->min_word_count ||
       count_hint > remaining_body) {
     return false;
+  }
+  if (HasInstructionFlag(desc, kInstConstantNumber) && desc->num_operands == 3) {
+    const uint32_t width = tracker.TypeWidth(inst_words[1]);
+    return width != 0 && count_hint == (width > 32 ? 5u : 4u);
+  }
+  if (HasInstructionFlag(desc, kInstExtInstImport) && desc->num_operands == 2) {
+    if (!WordHasNulByte(inst_words[count_hint - 1])) {
+      return false;
+    }
+    for (uint32_t i = 2; i + 1 < count_hint; ++i) {
+      if (WordHasNulByte(inst_words[i])) {
+        return false;
+      }
+    }
+    return true;
   }
   const uint32_t limit = count_hint - 1;
   const uint32_t budget =
@@ -2860,8 +3014,9 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
   const uint32_t word0_hint = io.BodyWord(body_pos);
   const uint16_t opcode_hint = static_cast<uint16_t>(word0_hint & 0xffffu);
   const uint32_t count_hint = (word0_hint >> 16) & 0xffffu;
+  static const uint16_t kNumCore = NumCoreInstructions();
   const InstructionDesc* desc = nullptr;
-  uint16_t inst_index = NumCoreInstructions();
+  uint16_t inst_index = kNumCore;
   stat(kStatOpcode);
   const uint16_t opcode =
       CodeOpcode(model, bits, opcode_hint, &desc, &inst_index);
@@ -2882,7 +3037,6 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
       patch_word0
           ? (Bits::kEncoding ? word0_hint : static_cast<uint32_t>(opcode))
           : ((declared_count << 16) | opcode);
-  c.inst_words.clear();
   uint32_t operand_words =
       deferred_word_count
           ? static_cast<uint32_t>(std::min<size_t>(
@@ -2892,7 +3046,15 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
                  : static_cast<uint32_t>(std::min<size_t>(
                        declared_count - 1,
                        remaining_body > 0 ? remaining_body - 1 : 0)));
-  c.inst_words.push_back(initial_word0);
+
+  const bool direct_observe =
+      kIsObservingCoder<Bits> && !patch_word0 &&
+      declared_count == operand_words + 1u &&
+      initial_word0 == word0_hint;
+  if (!direct_observe) {
+    c.inst_words.clear();
+    c.inst_words.push_back(initial_word0);
+  }
 
   model.tracker.OnInstructionStart(opcode, desc, declared_count);
   model.cur_prev_res_id = model.tracker.in_block() ? c.prev_inst_result_id : 0u;
@@ -2902,12 +3064,24 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
   io.EmitBodyWord(initial_word0);
 
   std::array<uint8_t, 4> prev_bytes = {0, 0, 0, 0};
-  // Fixed layouts have only required, one-word operands and no enumerant
-  // parameters (including optional-tail instructions whose present prefix is
-  // fixed-one-word). Their slot list therefore describes every decoded field
-  // directly, avoiding the general c.cursor state machine on this common path.
+  // Fast layouts bypass OperandCursor and cross-TU GetOperandKind lookups:
+  // either CodeWordCount certified a fixed_layout prefix, or the instruction
+  // has a fixed-one-word prefix plus a single trailing variadic fixed-one-word
+  // slot (mode == 2: OpTypeStruct, OpAccessChain, OpCompositeConstruct, etc.).
+  const FastLayoutEntry* fast_entry = nullptr;
+  if (desc != nullptr) {
+    const auto& flt = GetFastLayoutTable().entries;
+    if (inst_index < flt.size()) {
+      const FastLayoutEntry& fe = flt[inst_index];
+      if ((fixed_layout && fe.mode != 0 && operand_words <= fe.num_slots) ||
+          (!opaque && !deferred_word_count && fe.mode == 2)) {
+        fast_entry = &fe;
+        fixed_layout = true;
+      }
+    }
+  }
   const OperandSlotDesc* fixed_slots =
-      fixed_layout ? GetOperandSlots(*desc) : nullptr;
+      (fixed_layout && fast_entry == nullptr) ? GetOperandSlots(*desc) : nullptr;
   if (!fixed_layout) {
     c.cursor.Begin(desc,
                  deferred_word_count ? operand_words + 1u : declared_count,
@@ -2939,7 +3113,15 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
     const uint32_t remaining = operand_words - consumed;
     OperandCursor::Field cursor_field;
     OperandCursor::Field field;
-    if (fixed_layout) {
+    if (fast_entry != nullptr) {
+      const uint32_t sidx = consumed < fast_entry->num_slots
+                                ? consumed
+                                : static_cast<uint32_t>(fast_entry->num_slots - 1);
+      field = {OperandCursor::FieldType::kOperand, fast_entry->kinds[sidx],
+               fast_entry->cats[sidx],
+               static_cast<uint8_t>(sidx < 15 ? sidx : 15), false, false,
+               remaining};
+    } else if (fixed_layout) {
       const OperandSlotDesc& slot = fixed_slots[consumed];
       const OperandKindDesc& kind = GetOperandKind(slot.kind);
       field = {OperandCursor::FieldType::kOperand, slot.kind, kind.category,
@@ -3050,10 +3232,9 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
         case OperandCategory::kLiteralInteger:
           stat(kStatLitInt);
           if (num_literal_ints == 0) {
-            first_literal_word = static_cast<uint32_t>(c.inst_words.size());
+            first_literal_word = 1u + consumed;
             num_literal_ints = 1;
-          } else if (first_literal_word + num_literal_ints ==
-                     static_cast<uint32_t>(c.inst_words.size())) {
+          } else if (first_literal_word + num_literal_ints == 1u + consumed) {
             ++num_literal_ints;
           } else {
             literals_contiguous = false;
@@ -3070,11 +3251,10 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
             // Corrupt-stream guard: encoder only defers when TypeWidth > 0.
             consume_span = 1;
           } else {
-            consume_span =
-                SpanForField(field, desc, current_result_type, model.tracker,
-                             c.inst_words.data(),
-                             static_cast<uint32_t>(c.inst_words.size()),
-                             remaining);
+            consume_span = SpanForField(
+                field, desc, current_result_type, model.tracker,
+                direct_observe ? io.BodyWordPtr(body_pos) : c.inst_words.data(),
+                1u + consumed, remaining);
           }
           const uint32_t actual_span = std::min(consume_span, remaining);
           if (actual_span == 1) {
@@ -3164,8 +3344,10 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
     }
 
     if (has_direct_word) {
-      c.inst_words.push_back(direct_word);
-      io.EmitBodyWord(direct_word);
+      if (!direct_observe) {
+        c.inst_words.push_back(direct_word);
+        io.EmitBodyWord(direct_word);
+      }
       if (!fixed_layout) {
         c.cursor.Consume(cursor_field, 1, direct_word);
       }
@@ -3185,10 +3367,12 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
         1, std::min<uint32_t>(consume_span,
                               static_cast<uint32_t>(c.coded_words.size())));
 
-    for (size_t i = 0; i < c.coded_words.size(); ++i) {
-      const uint32_t word = c.coded_words[i];
-      c.inst_words.push_back(word);
-      io.EmitBodyWord(word);
+    if (!direct_observe) {
+      for (size_t i = 0; i < c.coded_words.size(); ++i) {
+        const uint32_t word = c.coded_words[i];
+        c.inst_words.push_back(word);
+        io.EmitBodyWord(word);
+      }
     }
     if (!fixed_layout) {
       c.cursor.Consume(cursor_field, consume_span, c.coded_words.front());
@@ -3196,25 +3380,31 @@ ARIXV_FORCE_INLINE void CodeInstruction(ModelState& model, Bits& bits,
     consumed += static_cast<uint32_t>(c.coded_words.size());
   }
 
+  const uint32_t* const final_words =
+      direct_observe ? io.BodyWordPtr(body_pos) : c.inst_words.data();
+  const uint32_t final_nwords =
+      direct_observe ? (1u + consumed)
+                     : static_cast<uint32_t>(c.inst_words.size());
   if (patch_word0) {
-    const uint32_t final_count =
-        static_cast<uint32_t>(c.inst_words.size()) & 0xffffu;
+    const uint32_t final_count = final_nwords & 0xffffu;
     const uint32_t final_word0 = (final_count << 16) | opcode;
     c.inst_words.data()[0] = final_word0;
     io.PatchBodyWord(body_pos, final_word0);
   }
-  if (result_type_deferred && c.inst_words.size() > 1) {
+  if (result_type_deferred && final_nwords > 1) {
     stat(kStatResultType);
     const uint32_t type = CodeDeferredResultType(
         bits, model, desc, inst_index, id_operands, id_operand_types,
-        num_id_operands, total_id_operands, c.inst_words.data(),
-        static_cast<uint32_t>(c.inst_words.size()), first_literal_word,
-        literals_contiguous ? num_literal_ints : 0u, result_type_hint);
-    c.inst_words.data()[1] = type;
-    io.PatchBodyWord(result_type_body_index, type);
+        num_id_operands, total_id_operands, final_words, final_nwords,
+        first_literal_word, literals_contiguous ? num_literal_ints : 0u,
+        result_type_hint);
+    if (!direct_observe) {
+      c.inst_words.data()[1] = type;
+      io.PatchBodyWord(result_type_body_index, type);
+    }
   }
   c.prev_inst_result_list = model.tracker.OnInstructionEnd(
-      c.inst_words.data(), static_cast<uint32_t>(c.inst_words.size()), inst_index,
+      final_words, final_nwords, inst_index,
       num_id_operands > 0 ? id_operands[0] : 0);
   body_pos += 1 + consumed;
 }

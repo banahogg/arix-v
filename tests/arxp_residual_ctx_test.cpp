@@ -58,6 +58,32 @@ uint32_t Op(uint16_t opcode, uint16_t words) {
   return (static_cast<uint32_t>(words) << 16) | opcode;
 }
 
+// Neither partial declarations nor words inside one are context. A
+// literal span resets framing, so the following complete copy is usable.
+void CheckSplitDeclaration() {
+  struct Sink : rc::ContextSink {
+    unsigned count = 0;
+    void Walked(uint64_t) override {}
+    void Add(uint32_t before, const uint32_t* words, uint32_t n) override {
+      CHECK(before == 2 && n == 2 && words[1] == 42);
+      ++count;
+    }
+  } sink;
+  const uint32_t head[] = {Op(30, 65535)};
+  const uint32_t inside[] = {Op(19, 2), 17};
+  const uint32_t after[] = {Op(19, 2), 42};
+  const rc::SpanView spans[] = {{true, true, 0, 1, 0, 0, head},
+                                {true, true, 1, 2, 0, 0, inside},
+                                {false, false, 3, 1},
+                                {true, true, 4, 2, 0, 0, after}};
+  rc::MemberView m;
+  m.spans = spans;
+  m.num_spans = 4;
+  m.body_words = 6;
+  rc::MakePolicy("decl-dedup")->Context(m, sink);
+  CHECK(sink.count == 1);
+}
+
 struct Rng {
   uint64_t x;
   uint32_t Next() {
@@ -438,6 +464,7 @@ int main(int argc, char** argv) {
     }
   }
   setenv("ARIXV_STATS", "1", 1);
+  CheckSplitDeclaration();
   if (!golden.empty()) {
     for (const char* name :
          {"09_bulk_solid.arxp", "10_bulk_two_stage.arxp", "11_bulk_mixed.arxp",

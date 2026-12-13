@@ -76,6 +76,9 @@ struct BaseView {
   uint32_t num_ids = 0;
   const uint32_t* map = nullptr;  // remap table, nullptr if identity
   uint32_t map_size = 0;
+  // Optional precomputed instruction start offsets of `body`.
+  const uint32_t* inst_starts = nullptr;
+  uint32_t num_inst_starts = 0;
 };
 
 // A delta member with literal spans, when the decoder reaches its first

@@ -46,11 +46,11 @@ struct Prob {
   uint16_t value() const { return state & kValueMask; }
   static uint16_t ValueFromRaw(uint16_t raw) { return raw & kValueMask; }
 
-  void Update(int bit) {
+  ARIXV_FORCE_INLINE void Update(int bit) {
     UpdateFromRaw(state, bit);
   }
 
-  void UpdateFromRaw(uint16_t old_state, int bit) {
+  ARIXV_FORCE_INLINE void UpdateFromRaw(uint16_t old_state, int bit) {
     uint32_t count = old_state >> kProbBits;
     uint32_t v = old_state & kValueMask;
     uint32_t shift;
@@ -72,7 +72,7 @@ struct Prob {
     state = static_cast<uint16_t>((count << kProbBits) | v);
   }
 
-  void UpdateFromRawBranchless(uint16_t old_state, int bit) {
+  ARIXV_FORCE_INLINE void UpdateFromRawBranchless(uint16_t old_state, int bit) {
     uint32_t count = old_state >> kProbBits;
     const uint32_t v = old_state & kValueMask;
     uint32_t shift;
@@ -200,7 +200,7 @@ class RangeEncoder {
   std::vector<uint8_t>& out() { return out_; }
 
  private:
-  void Normalize() {
+  ARIXV_FORCE_INLINE void Normalize() {
     while (range_ < kRangeTop) {
       ShiftLow();
       range_ <<= 8;
@@ -244,7 +244,7 @@ class RangeDecoder {
     }
   }
 
-  int DecodeBit(Prob& p) {
+  ARIXV_FORCE_INLINE int DecodeBit(Prob& p) {
     const uint16_t raw = p.raw();
     const uint32_t bound = (range_ >> kProbBits) * Prob::ValueFromRaw(raw);
     int bit = 0;
@@ -272,7 +272,7 @@ class RangeDecoder {
     return value;
   }
 
-  int DecodeBitDirect() {
+  ARIXV_FORCE_INLINE int DecodeBitDirect() {
     range_ >>= 1;
     const int bit = code_ >= range_ ? 1 : 0;
     code_ -= range_ & (0u - static_cast<uint32_t>(bit));
@@ -338,10 +338,7 @@ class RangeDecoder {
   // Up to kMaxRangeTailSlack reads past the end are virtual zeros (the flush's
   // don't-care tail); anything further means the stream was cut short. The
   // tighter bound pos_ <= size_ + TailSlack() is enforced by exhausted().
-  uint8_t Fetch(size_t& pos) {
-    if (pos < size_) {
-      return data_[pos++];
-    }
+  ARIXV_NOINLINE uint8_t FetchPastEnd(size_t& pos) {
     if (pos - size_ < kMaxRangeTailSlack) {
       ++pos;
       return 0;
@@ -349,9 +346,15 @@ class RangeDecoder {
     exhausted_ = true;
     return 0;
   }
-  uint8_t ReadByte() { return Fetch(pos_); }
+  ARIXV_FORCE_INLINE uint8_t Fetch(size_t& pos) {
+    if (pos < size_) {
+      return data_[pos++];
+    }
+    return FetchPastEnd(pos);
+  }
+  ARIXV_FORCE_INLINE uint8_t ReadByte() { return Fetch(pos_); }
 
-  void Normalize() {
+  ARIXV_FORCE_INLINE void Normalize() {
     while (range_ < kRangeTop) {
       range_ <<= 8;
       code_ = (code_ << 8) | ReadByte();

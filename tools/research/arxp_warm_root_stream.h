@@ -185,6 +185,8 @@ class WarmResidualStream {
                      size_t len, const WarmModelSnapshot* init_model,
                      uint32_t families, AgePolicy age);
   ~WarmResidualStream();
+  using ObserveSpan = ResidualStream::ObserveSpan;
+  void ObserveBatch(const ObserveSpan* spans, size_t count);
   void Observe(const uint32_t* instruction, uint32_t count);
   bool Through(size_t body_end);
   bool Finish();

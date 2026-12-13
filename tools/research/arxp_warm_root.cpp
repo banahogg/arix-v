@@ -19,6 +19,7 @@
 #include "pack.h"
 #include "pack_bulk.h"
 #include "pack_features.h"
+#include "arxp_live_decode.h"
 #include "range_coder.h"
 
 namespace arixv_trace::warm_root {
@@ -221,33 +222,30 @@ class WarmResContext : public rctx::ContextSink {
   bool MemberData(wr::WarmResidualStream& stream, const rctx::MemberView& v,
                   size_t& cursor) {
     entries_.clear();
+    before_.clear();
     policy_->Context(v, *this);
     size_t next = 0;
     for (size_t j = 0; j < v.num_spans; ++j) {
       const auto& sp = v.spans[j];
       if (sp.copy) continue;
-      while (next < entries_.size() && entries_[next].before <= j) {
-        const auto& e = entries_[next++];
-        stream.Observe(e.words, e.n);
-      }
+      const size_t start = next;
+      while (next < before_.size() && before_[next] <= j) ++next;
+      if (next > start) stream.ObserveBatch(entries_.data() + start, next - start);
       cursor += sp.len;
       if (!stream.Through(cursor)) return false;
     }
     return true;
   }
   void Add(uint32_t before, const uint32_t* words, uint32_t n) override {
-    entries_.push_back({before, words, n});
+    before_.push_back(before);
+    entries_.push_back({words, n});
   }
   void Walked(uint64_t) override {}
 
  private:
   std::unique_ptr<rctx::ContextPolicy> policy_;
-  struct Entry {
-    uint32_t before;
-    const uint32_t* words;
-    uint32_t n;
-  };
-  std::vector<Entry> entries_;
+  std::vector<uint32_t> before_;
+  std::vector<wr::WarmResidualStream::ObserveSpan> entries_;
 };
 
 bool EncodeRichResidual(const Trace& t, const Block& b,
@@ -956,10 +954,13 @@ struct DecodeJob {
   std::vector<uint8_t*> outs;
   std::vector<bulk::Member> own;
   std::vector<bulk::OwnScan> scans;
+  std::vector<Words> own_distinct, own_starts;
   wr::WarmModelSnapshot s1_model_out;
   std::vector<wr::V1SharedBase> s1_bases_out;
 
   bool Run(uint8_t mode, uint8_t meta, const std::vector<bulk::Member>& shared,
+           const std::vector<Words>* shared_distinct,
+           const std::vector<Words>* shared_starts,
            const std::vector<wr::WarmModelSnapshot>& s1_models,
            const std::vector<wr::V1SharedBase>& s1_bases,
            const Policy* override_policy) {
@@ -1113,8 +1114,10 @@ struct DecodeJob {
     }
 
     bulk::Models md{};
-    joint::Tables tables(/*graph=*/false, bi, stage1 ? 1 : 2, nullptr);
-    auto patches = joint::MakeStream();
+    joint::Tables tables(/*graph=*/false, bi, stage1 ? 1 : 2, nullptr, shared_distinct);
+    auto patches = std::make_unique<joint::HybridTier1Decoder>();
+    std::vector<rctx::SpanView> spans;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
     Words residual;
     const uint8_t* res_data = nullptr;
     size_t res_bytes = 0;
@@ -1245,15 +1248,24 @@ struct DecodeJob {
         if (key >= ns) EnsureScanned(&own[key - ns], &scans[key - ns]);
         const auto& b = at(key);
         if (!b.indexed) return false;
+        const uint32_t* inst_st = nullptr;
+        uint32_t num_inst_st = 0;
+        if (key < ns && shared_starts && key < shared_starts->size() &&
+            !(*shared_starts)[key].empty()) {
+          inst_st = (*shared_starts)[key].data();
+          num_inst_st = static_cast<uint32_t>((*shared_starts)[key].size());
+        }
         bases[i] = {key < ns ? key : first + key - ns,
                     key < ns,
                     true,
                     reinterpret_cast<const uint32_t*>(b.bytes) + 5,
-                    static_cast<uint32_t>(b.size / 4 - 5),
+                    uint32_t(b.size / 4 - 5),
                     b.ids,
                     b.nids,
                     nullptr,
-                    b.max_id + 1};
+                    b.max_id + 1,
+                    inst_st,
+                    num_inst_st};
       }
       const auto* h = bases[0].body - 5;
       std::memcpy(v.header, h, 20);
@@ -1264,62 +1276,13 @@ struct DecodeJob {
       v.header[3] += static_cast<uint32_t>(delta);
       std::memcpy(out, v.header, 20);
       auto* body = reinterpret_cast<uint32_t*>(out) + 5;
-      std::vector<Words> maps;
-      if (!tables.Decode(rc, v, delta, maps)) return false;
-      uint32_t expected[kMaxBases] = {};
-      uint32_t slot = 0, prev = 0, literals = 0;
-      std::vector<rctx::SpanView> spans;
-      std::vector<std::pair<uint32_t, uint32_t>> ranges;
-      for (uint32_t pos = 0; pos < v.body_words;) {
-        prev = rc.DecodeBit(md.span_is_copy[prev]);
-        if (prev && nb > 1 && rc.DecodeBit(md.switch_base)) {
-          slot = DecU32(rc, md.base_slot);
-        }
-        const auto count = DecGamma(rc, md.span_len[prev]);
-        if (slot >= nb || !count || count > v.body_words - pos) return false;
-        if (!prev) {
-          spans.push_back({false, false, pos, count});
-          literals += count;
-        } else {
-          auto src = expected[slot];
-          if (!rc.DecodeBit(md.src_is_expected)) {
-            src += static_cast<uint32_t>(UnZigZag(DecFull(rc, md.src_delta)));
-          }
-          const auto& b = bases[slot];
-          if (uint64_t(src) + count > b.body_words) return false;
-          expected[slot] = src + count;
-          auto* dst = body + pos;
-          std::memcpy(dst, b.body + src, 4ull * count);
-          const auto& map = maps[slot];
-          uint32_t ib = 0, ie = 0;
-          if (b.num_ids) {
-            ib = static_cast<uint32_t>(
-                std::lower_bound(b.ids, b.ids + b.num_ids, src) - b.ids);
-            ie = ib;
-            while (ie < b.num_ids && b.ids[ie] < src + count) {
-              auto& word = dst[b.ids[ie++] - src];
-              if (!map.empty()) word = map[word];
-            }
-          }
-          joint::Copy c{v.member, nb,
-                        slot,     b.key,
-                        count,    reinterpret_cast<const uint8_t*>(b.body + src),
-                        b.ids,    b.map_size - 1,
-                        map,      src,
-                        ib,       ie};
-          p.offsets.clear();
-          p.values.clear();
-          if (!patches->Decode(rc, c, p)) return false;
-          for (size_t i = 0; i < p.offsets.size(); ++i) {
-            dst[p.offsets[i]] = p.values[i];
-          }
-          spans.push_back({true, true, pos, count, slot, src, dst});
-          ranges.emplace_back(ib, ie);
-        }
-        pos += count;
-      }
-      v.spans = spans.data();
-      v.num_spans = spans.size();
+      const uint32_t* map_ptrs[kMaxBases];
+      uint32_t map_sizes[kMaxBases];
+      if (!tables.DecodeLocal(rc, v, delta, map_ptrs, map_sizes)) return false;
+      uint32_t literals = 0, copy_id_count = 0;
+      if (!joint::DecodeSpans(rc, md, patches.get(), v, body, map_ptrs,
+                              map_sizes, spans, ranges, literals, copy_id_count))
+        return false;
       size_t read = cursor + 5;
       if (literals && (mode & 2)) {
         if (!res_stream) {
@@ -1338,6 +1301,7 @@ struct DecodeJob {
       }
       size_t k = 0;
       auto& ids = scans[j].ids;
+      ids.reserve(size_t{copy_id_count} + size_t{literals} / 2u);
       for (const auto& sp : spans) {
         if (sp.copy) {
           const auto r = ranges[k++];
@@ -1354,7 +1318,7 @@ struct DecodeJob {
       m.scanned = m.indexed = true;
       m.ids = ids.data();
       m.nids = static_cast<uint32_t>(ids.size());
-      tables.Finish(v, m.max_id);
+
     }
 
     if (root_dec) {
@@ -1410,7 +1374,21 @@ bool DecodeWarmPackWithPool(const Bytes& bytes, WorkerPool& pool,
   }
   if (off != bytes.size()) return false;
 
+  const bool need_shared_distinct =
+      (bytes[3] == 'K' || bytes[3] == 'W') && jobs.size() > d.s1;
+  bool need_shared_starts = false;
+  if (need_shared_distinct) {
+    for (size_t i = d.s1; i < jobs.size(); ++i) {
+      if (!d.stored[i] && jobs[i].len > 0 && (jobs[i].data[0] & 2)) {
+        need_shared_starts = true;
+        break;
+      }
+    }
+  }
   std::vector<bulk::Member> shared;
+  std::vector<Words> shared_distinct;
+  std::vector<Words> shared_starts;
+
   std::vector<wr::WarmModelSnapshot> s1_models(d.s1);
   std::vector<wr::V1SharedBase> s1_bases;
   std::atomic<bool> ok{true};
@@ -1444,15 +1422,16 @@ bool DecodeWarmPackWithPool(const Bytes& bytes, WorkerPool& pool,
           --j.len;
         }
       }
-      if (!j.Run(mode, meta, shared, s1_models, s1_bases, override_policy)) {
+      if (!j.Run(mode, meta, shared,
+                 j.stage1 ? nullptr : &shared_distinct,
+                 j.stage1 ? nullptr : &shared_starts, s1_models, s1_bases,
+                 override_policy)) {
         ok = false;
         return;
       }
     }
     if (j.stage1) {
-      for (size_t k = 0; k < j.own.size(); ++k) {
-        bulk::PublishStage1(&j.own[k], &j.scans[k]);
-      }
+      joint::PublishShared(j, need_shared_distinct, need_shared_starts);
     }
   };
 
@@ -1464,6 +1443,16 @@ bool DecodeWarmPackWithPool(const Bytes& bytes, WorkerPool& pool,
   size_t s1_model_mem = 0, s1_base_mem = 0;
   for (size_t i = 0; i < d.s1; ++i) {
     shared.insert(shared.end(), jobs[i].own.begin(), jobs[i].own.end());
+    if (need_shared_distinct) {
+      shared_distinct.insert(shared_distinct.end(),
+                             std::make_move_iterator(jobs[i].own_distinct.begin()),
+                             std::make_move_iterator(jobs[i].own_distinct.end()));
+    }
+    if (need_shared_starts) {
+      shared_starts.insert(shared_starts.end(),
+                           std::make_move_iterator(jobs[i].own_starts.begin()),
+                           std::make_move_iterator(jobs[i].own_starts.end()));
+    }
     if (jobs[i].s1_model_out.Valid()) {
       s1_model_mem += jobs[i].s1_model_out.MemoryBytes();
       s1_models[i] = std::move(jobs[i].s1_model_out);
@@ -1475,7 +1464,8 @@ bool DecodeWarmPackWithPool(const Bytes& bytes, WorkerPool& pool,
   }
   const auto tpub_end = Clock::now();
 
-  pool.Run(jobs.size() - d.s1, [&](size_t i) { run(i + d.s1); });
+  const auto order = joint::Stage2Order(d);
+  pool.Run(order.size(), [&](size_t i) { run(order[i]); });
   const auto t_end = Clock::now();
 
   if (timings) {

@@ -23,18 +23,24 @@ constexpr Mode modes[] = {{false, 0, "local"},
 
 class Tables {
  public:
-  Tables(bool graph, uint32_t block, uint8_t stage, const rm::Stage1Snapshot*);
+  Tables(bool graph, uint32_t block, uint8_t stage, const rm::Stage1Snapshot*,
+         const std::vector<Words>* shared_distinct = nullptr);
   ~Tables();
   rm::Stage1SnapshotPtr Snapshot();
   void Encode(arixv::RangeEncoder&, const Trace&, uint32_t member);
   bool Decode(arixv::RangeDecoder&, const rctx::MemberView&, int32_t bound,
               std::vector<Words>&);
+  bool DecodeLocal(arixv::RangeDecoder&, const rctx::MemberView&, int32_t bound,
+                   const uint32_t** map_ptrs, uint32_t* map_sizes);
   void Finish(const rctx::MemberView&, uint32_t max_id);
 
  private:
   struct State;
   std::unique_ptr<State> state;
 };
+
+void BuildDistinctIds(const bulk::Member& m, Words& out,
+                      std::vector<uint64_t>& seen, Words& scratch);
 
 class Context : public rctx::ContextSink {
  public:
@@ -46,12 +52,8 @@ class Context : public rctx::ContextSink {
 
  private:
   std::unique_ptr<rctx::ContextPolicy> policy;
-  struct Entry {
-    uint32_t before;
-    const uint32_t* words;
-    uint32_t n;
-  };
-  std::vector<Entry> entries;
+  std::vector<uint32_t> entry_before;
+  std::vector<arixv::ResidualStream::ObserveSpan> entry_spans;
 };
 struct Directory {
   uint32_t s1;

@@ -25,19 +25,23 @@ Context::Context(unsigned window)
     : policy(
           rctx::MakePolicy(window == 4 ? "bwindow4" : "decl-dedup+bwindow8")) {}
 void Context::Add(uint32_t before, const uint32_t* words, uint32_t n) {
-  entries.push_back({before, words, n});
+  entry_before.push_back(before);
+  entry_spans.push_back({words, n});
 }
 bool Context::MemberData(arixv::ResidualStream& stream,
                          const rctx::MemberView& v, size_t& cursor) {
-  entries.clear();
+  entry_before.clear();
+  entry_spans.clear();
   policy->Context(v, *this);
   size_t next = 0;
+  const size_t total = entry_before.size();
   for (size_t j = 0; j < v.num_spans; ++j) {
     auto& sp = v.spans[j];
     if (sp.copy) continue;
-    while (next < entries.size() && entries[next].before <= j) {
-      auto& e = entries[next++];
-      stream.Observe(e.words, e.n);
+    const size_t start = next;
+    while (next < total && entry_before[next] <= j) ++next;
+    if (next > start) {
+      stream.ObserveBatch(entry_spans.data() + start, next - start);
     }
     cursor += sp.len;
     if (!stream.Through(cursor)) return false;

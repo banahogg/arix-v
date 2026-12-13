@@ -216,3 +216,105 @@ residual model's tracker work while observing copied instructions.
 closer to rich-local's costs. A bake-time choice among five price sets per
 pack saves another 5.92% against the frozen rich-local packs above, with no
 measurable change in decode time.
+## Second rich-local decoder optimization
+
+A second optimization pass targeted both the tracker/model overhead during
+copied-instruction observation and the research local-remap, Tier-1 patch,
+and context-collection paths relative to `c7d326e`. All compressed bytes,
+FNV-1a hashes, fallback counts, public APIs, and v2 wire format remain
+unchanged; every shared improvement in the production model, tracker, range
+decoder, ID inheritance, and stage-2 block scheduling applies fairly to
+both the v2 control and experimental modes.
+
+Key changes:
+
+- **Tracker & model (`src/tracker.*`, `src/model.cpp`, `src/prob.h`, `src/range_coder.h`, `src/pack_bulk.h`)**:
+  inline `Find` and rank-0 `RecencyList` fast paths; 65,536-ID `seen_bits_`
+  bitset for O(1) `PredictNextResultId`; packed `IdInfo::flags`
+  (`kFlagDefined`, `kFlagTrackedStruct`, `kFlagForwardRef`, keeping
+  `sizeof(IdInfo) == 32`) with lazy 128-bucket `StructTypeOf` and 64-bucket
+  `DerivedTypeTable` indices; known-rank `MoveToFront`/`InsertFront`/`ReplaceAt`
+  plumbing and `Ensure(id, &is_new)` so new definitions avoid `MatchMask`
+  scans; blend-free SIMD `InsertFront` and ARM64 NEON `vpaddq_u8` `MatchMask`;
+  512-entry `FastFindInstructionIndex` and cached core/class counts;
+  `FastLayoutTable` bypassing `OperandCursor` for fixed and single-trailing-variadic
+  instructions; `direct_observe` avoiding `inst_words` copies on observation;
+  O(1) enum/ext-inst indexing; `ARIXV_FORCE_INLINE` on `RangeDecoder::DecodeBit`
+  with out-of-line `FetchPastEnd`; and raw-pointer `InheritIds`.
+- **Observation & context (`tools/research/arxp_stream.*`, `tools/research/arxp_residual_ctx.*`)**:
+  branchless `ObserveBits` probability updates and `ResidualStream::ObserveBatch`
+  to collapse per-instruction cross-TU calls; 512-entry `DeclOpcodeTable` and
+  generation-tagged `DeclPolicy::Fresh`; shared stage-1 instruction-start
+  indices and lazy prefix indexing in `BaseIndexCache`.
+- **Local remap, Tier-1 patch & scheduling (`tools/research/arxp_live*`)**:
+  fused `HybridTier1Decoder` with `uint8_t` generation-stamped member history,
+  compact 9 KB direct-mapped cache, deferred `PendingSpan` queue for unpatched
+  spans, `nnon == 0` fast path, and out-of-line cold helpers (`FlushPendingSpans`,
+  `BeginMember`, `DecNonZeroFull`, `DecodeTier1Value`) to fit ARM64 L1I;
+  undo-tracked `Tables::DecodeLocal` with shared stage-1 distinct-ID bitset
+  extraction; and LPT (longest-block-first) stage-2 scheduling across all modes.
+
+### Measurements
+
+Full five-mode `arixv_arxp_live` sweeps built with `scripts/bench/build_arxp_live.sh`
+(GCC 15.2 on Ryzen 9 5950X pinned to CPUs 0–15 under `flock`, 11 timed runs at
+P=8/P=16 and 7 at P=1; GCC 9.4 on Jetson AGX with 4 online Carmel cores under
+`schedutil`, 7 timed runs at P=8 after a steady-state pass, 5 at P=16, 3 at P=1).
+All 150 pack/mode sizes, FNV-1a hashes, fallback counts, and byte-exact decodes
+matched `build/live/confirm.csv` on both hosts.
+
+| Host | P | Workers | Base v2 ms | Base rich-local ms (ratio) | New v2 ms | New local ms (ratio) | New balanced ms (ratio) | New rich-local ms (vs new v2 / vs base v2) |
+|:-----|--:|--------:|-----------:|---------------------------:|----------:|---------------------:|------------------------:|-------------------------------------------:|
+| Ryzen | 8 | 8 | 40.07 | 68.55 (1.71×) | 35.08 | 37.40 (1.07×) | 44.52 (1.27×) | 49.77 (1.42× / 1.24×) |
+| Ryzen | 16 | 16 | 30.39 | 53.26 (1.75×) | 28.19 | 29.91 (1.06×) | 32.53 (1.15×) | 36.76 (1.30× / 1.21×) |
+| Ryzen | 1 | 1 | 111.74 | 241.80 (2.16×) | 100.95 | 115.93 (1.15×) | 136.31 (1.35×) | 158.39 (1.57× / 1.42×) |
+| Jetson | 8 | 4 | 176.16 | 372.49 (2.11×) | 157.35 | 177.47 (1.13×) | 218.87 (1.39×) | 250.93 (1.59× / 1.42×) |
+| Jetson | 16 | 4 | 189.73 | 360.93 (1.90×) | 169.18 | 192.63 (1.14×) | 233.23 (1.38×) | 263.15 (1.56× / 1.39×) |
+| Jetson | 1 | 1 | 364.37 | 856.41 (2.35×) | 359.67 | 421.14 (1.17×) | 538.48 (1.50×) | 637.15 (1.77× / 1.75×) |
+
+### Tradeoffs and remaining gap
+
+- On Ryzen 5950X, `rich-local` now beats the `<= 1.50×` target at both P=8
+  (`1.42×`, `-27.4%` wall time) and P=16 (`1.30×`, `-31.0%`), while the shared
+  optimizations also sped up the v2 control by `12.4%` at P=8 (`40.07 -> 35.08 ms`).
+- On Jetson AGX, `rich-local` wall time dropped by `32.6%` at P=8 (`372.49 -> 250.93 ms`,
+  `1.42×` vs baseline v2) and `27.1%` at P=16 (`360.93 -> 263.15 ms`), leaving a
+  small `~0.09×` (`~15 ms`) gap above `1.50×` relative to the sped-up current v2
+  (`157.35 ms`, `-10.7%`).
+- ARMv8 Carmel proved sensitive to instruction-cache footprint and L1D working
+  set: force-inlining `DecodeTier1Value`, duplicating `CodeInstruction` fast
+  paths, cross-TU inlining `Tracker::OnIdUse`/`OnResultId`, or widening the
+  distinct-ID bitset to a byte array each regressed Jetson by 5–17 ms and were
+  reverted. Jetson's `schedutil`/EMC governor also exhibits a ~5–10% slower first
+  pass immediately after a build or long idle; steady-state sweeps are reported
+  above.
+- On `wicked-p8` (~52% of P=8 wall time on Jetson), bit-exact observation of
+  copied instructions (`decl-dedup+bwindow8`, ~87k observed instructions,
+  ~245M Ir in Callgrind) plus Tier-1 patch decoding accounts for virtually all
+  remaining overhead over v2.
+
+### Follow-up verification
+
+The P=8 repeat used the five-mode rotation, 11 timed runs on Ryzen with
+eight workers and seven on Jetson with four. All 150 x86 size, hash and
+fallback records across P=1, 8 and 16 matched the original sweep. The
+Jetson repeat checked all 50 P=8 cases. A separate comparison of the
+standalone encoder against c7d326e found matching status, size and output
+hash on 53,356 inputs, including deterministic byte mutations.
+
+Two trials with just v2 and rich-local in rotation did not justify changes.
+
+- Delaying ID derivation until a stage-2 member was used as a base took
+  50.46 vs 50.10 ms on Ryzen and 326.63 vs 303.07 ms on Jetson. Retaining
+  the span descriptions for deferred processing also costs memory.
+- On Jetson, GCC 9.4 with `-O3 -flto=3 -mcpu=native` took 324.60 and
+  299.98 ms against 284.24 and 263.45 ms with the standard build. The
+  two builds ran in reverse order on the second pass. These two-mode
+  runs had different timing from the five-mode sweep and are reported
+  separately. Neither experiment establishes a lower bound on latency.
+
+| Five-mode P=8 repeat | v2 ms | Rich-local ms | Ratio |
+|:--|--:|--:|--:|
+| Ryzen | 35.16 | 50.07 | 1.42× |
+| Jetson after build | 166.33 | 274.19 | 1.65× |
+| Jetson warmed | 160.56 | 259.91 | 1.62× |
