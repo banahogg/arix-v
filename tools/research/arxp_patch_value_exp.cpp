@@ -5,6 +5,7 @@
 // docs/development/arxp-patch-value-experiment.md.
 
 #include "arxp_patch_value_exp.h"
+#include "arxp_joint.h"
 
 #include <algorithm>
 #include <array>
@@ -1478,4 +1479,74 @@ std::vector<Report> RunPatchValueSuite(const Trace& t, bool verify_roundtrip) {
 }
 
 }  // namespace patch_exp
+}  // namespace arixv_trace
+
+// Tier 1 has no literal dependency. Visit inherited ID sites in source
+// order, making each final value available only after decoding its patch.
+namespace arixv_trace {
+namespace joint {
+struct Values::State {
+  patch_exp::PracticalModels models{};
+  patch_exp::MemberCausalState history;
+  patch_exp::FixedBaseCache cache;
+  uint32_t member = kNone;
+
+  template <class C>
+  void Code(C& coder, const Copy& copy, const pos::SpanInput& in, Patches& patches) {
+    const auto params = patch_exp::ParamsFor(patch_exp::PracticalMode::kTier1);
+    if (member != copy.member) {
+      member = copy.member;
+      history.Reset(copy.slots);
+      cache.Clear();
+    }
+    auto& slot = history.slots[copy.slot];
+    size_t site = 0;
+    auto observe = [&](uint32_t until) {
+      while (site < in.sites.size() && in.sites[site].rel < until) {
+        const auto& id = in.sites[site++];
+        cache.Put(copy.slot, id.base_value, id.mapped);
+        slot.have_bf = true;
+        slot.last_b = id.base_value;
+        slot.last_f = id.mapped;
+      }
+    };
+    patches.values.resize(patches.offsets.size());
+    for (size_t i = 0; i < patches.offsets.size(); ++i) {
+      const uint32_t off = patches.offsets[i];
+      observe(off);
+      const bool at_id = site < in.sites.size() && in.sites[site].rel == off;
+      uint32_t base;
+      std::memcpy(&base, copy.source + 4ull * off, 4);
+      const uint32_t mapped = at_id ? in.sites[site++].mapped : base;
+      const auto plan = patch_exp::BuildCandidates(
+          params, models, cache, history, copy.slot, base, mapped, at_id, copy.map);
+      const uint32_t actual = patch_exp::CodePracticalPatch(
+          coder, models, plan, at_id, C::kEncoding ? patches.values[i] : 0);
+      patches.values[i] = actual;
+      patch_exp::UpdateCausalAfterPatch(params, cache, history, copy.slot, base,
+                                       mapped, at_id, plan.has_nonid_remap, actual);
+    }
+    observe(copy.len);
+  }
+};
+
+Values::Values() : state_(new State) {}
+Values::~Values() = default;
+void Values::Encode(arixv::RangeEncoder& rc, const Copy& copy,
+                    const pos::SpanInput& in, Patches& patches) {
+  patch_exp::EncCoder c(rc);
+  state_->Code(c, copy, in, patches);
+}
+void Values::Decode(arixv::RangeDecoder& rc, const Copy& copy,
+                    const pos::SpanInput& in, Patches& patches) {
+  // Use the caller's range state, including every preceding command.
+  struct Reader {
+    enum { kEncoding = false };
+    arixv::RangeDecoder& rc;
+    int Bit(arixv::Prob& p, int) { return rc.DecodeBit(p); }
+    int Direct(int) { return rc.DecodeBitDirect(); }
+  } c{rc};
+  state_->Code(c, copy, in, patches);
+}
+}  // namespace joint
 }  // namespace arixv_trace

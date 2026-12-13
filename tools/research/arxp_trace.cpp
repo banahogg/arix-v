@@ -4,6 +4,7 @@
 // RESEARCH ONLY: see arxp_trace.h and docs/development/arxp-trace.md.
 
 #include "arxp_trace.h"
+#include "arxp_joint.h"
 
 #include <algorithm>
 #include <cmath>
@@ -291,9 +292,10 @@ bool ReadVar(const uint8_t* p, size_t n, size_t* pos, uint64_t* v) {
   return false;
 }
 
-bool ParseHeader(const uint8_t* p, size_t n, Header* h, std::string* err) {
+bool ParseHeader(const uint8_t* p, size_t n, Header* h, std::string* err,
+                 bool live = false) {
   // arixv_pack_inspect has validated the header; this re-reads it.
-  if (n < 8 || std::memcmp(p, "ARXP", 4) != 0) {
+  if (n < 8 || std::memcmp(p, live ? "ARXK" : "ARXP", 4) != 0) {
     *err = "not an ARXP pack";
     return false;
   }
@@ -338,8 +340,9 @@ bool ParseHeader(const uint8_t* p, size_t n, Header* h, std::string* err) {
 class BlockReader {
  public:
   BlockReader(Trace& t, uint32_t block, const uint8_t* payload, size_t n,
-              const std::vector<uint32_t>& shared)
-      : t_(t), bi_(block), p_(payload), n_(n), shared_(shared) {}
+              const std::vector<uint32_t>& shared, joint::Factory factory)
+      : t_(t), bi_(block), p_(payload), n_(n), shared_(shared),
+        stream_(factory ? factory() : nullptr) {}
 
   bool Run(std::string* err);
 
@@ -390,6 +393,7 @@ class BlockReader {
   size_t n_;
   size_t pos_ = 0;
   const std::vector<uint32_t>& shared_;
+  std::unique_ptr<joint::PatchStream> stream_;
   DecCoder* c_ = nullptr;
   Models md_{};
   uint32_t cur_member_ = kNone;
@@ -587,7 +591,15 @@ bool BlockReader::Delta(uint32_t mi, uint64_t g, std::string* err) {
     sp.src = src;
     sp.len = len;
     sp.first_patch = static_cast<uint32_t>(t_.patches.size());
-    if (Code(kHasPatches)) {
+    if (stream_) {
+      joint::Copy copy{mi, nb, cur, sl.member, len, sb + 4ull * src,
+                       bm.ids.data(), bm.max_id, sl.map, src, sp.ib, sp.ie};
+      joint::Patches patches;
+      if (!stream_->Decode(c_->rc, copy, patches))
+        return Fail(err, "bad joint patches");
+      for (size_t j = 0; j < patches.offsets.size(); ++j)
+        std::memcpy(dst + 4ull * patches.offsets[j], &patches.values[j], 4);
+    } else if (Code(kHasPatches)) {
       const uint32_t np = Code(kNumPatches);
       uint64_t off = 0;
       for (uint32_t i = 0; i < np; ++i) {
@@ -711,7 +723,8 @@ bool BlockReader::Run(std::string* err) {
 }  // namespace
 
 // ---- ParsePack -----------------------------------------------------------------------
-bool ParsePack(const uint8_t* pack, size_t size, Trace* t, std::string* err) {
+static bool ReadPack(const uint8_t* pack, size_t size, Trace* t,
+                     std::string* err, joint::Factory factory) {
   std::string meta = std::move(t->meta);
   Oracle oracle = std::move(t->oracle);
   *t = Trace{};
@@ -807,7 +820,7 @@ bool ParsePack(const uint8_t* pack, size_t size, Trace* t, std::string* err) {
       // Stage-1 blocks see no shared members (§3.1).
       static const std::vector<uint32_t> kNoShared;
       BlockReader r(*t, b, payload, static_cast<size_t>(blk.payload_bytes),
-                    b < h.s1 ? kNoShared : shared);
+                    b < h.s1 ? kNoShared : shared, factory);
       if (!r.Run(err)) return false;
     }
     if (b < h.s1) {
@@ -821,6 +834,9 @@ bool ParsePack(const uint8_t* pack, size_t size, Trace* t, std::string* err) {
     *err = "payloads do not end at the pack end";
     return false;
   }
+  // Experimental streams are compared to the original modules by the
+  // prototype driver. The v2 decoder only checks standard streams.
+  if (factory) return true;
   // Independent check: the production decoder must produce the same bytes.
   std::vector<std::vector<uint8_t>> ref(h.m);
   std::vector<void*> outs(h.m);
@@ -859,6 +875,102 @@ bool ParsePack(const uint8_t* pack, size_t size, Trace* t, std::string* err) {
       return false;
     }
   }
+  return true;
+}
+
+bool ParsePack(const uint8_t* pack, size_t size, Trace* t, std::string* err) {
+  return ReadPack(pack, size, t, err, nullptr);
+}
+
+bool joint::DecodePack(const Bytes& input, Factory factory,
+                       std::vector<Bytes>* modules, std::string* err) {
+  if (!factory || input.size() < 8 || std::memcmp(input.data(), "ARXJ", 4))
+    return false;
+  // ARXJ tags an otherwise standard container with a canonical ARXP header
+  // checksum. Restore the magic only for the shared header parser.
+  Bytes bytes = input;
+  bytes[3] = 'P';
+  Trace decoded;
+  if (!ReadPack(bytes.data(), bytes.size(), &decoded, err, factory)) return false;
+  *modules = std::move(decoded.modules);
+  return true;
+}
+
+// Keep every non-patch symbol and the standalone/residual streams intact.
+// Each copy has one kHasPatches event, including copies with zero patches.
+bool joint::EncodePack(const Trace& t, Factory factory, Bytes* out) {
+  namespace pk = ::arixv::pack;
+  std::vector<pk::ModuleView> views;
+  for (const auto& m : t.modules) views.push_back({m.data(), m.size()});
+  std::vector<std::vector<uint32_t>> layout;
+  std::vector<uint8_t> stored;
+  std::vector<Bytes> payloads;
+  for (const Block& b : t.blocks) {
+    layout.emplace_back();
+    for (uint32_t j = 0; j < b.num_members; ++j)
+      layout.back().push_back(t.members[b.first_member + j].module);
+    stored.push_back(b.stored);
+    const auto start = t.pack.begin() + b.payload_off;
+    if (b.stored) {
+      payloads.emplace_back(start, start + b.payload_bytes);
+      continue;
+    }
+    Bytes cmd;
+    RangeEncoder rc(cmd);
+    EncCoder enc(rc);
+    Models models{};
+    auto stream = factory();
+    uint32_t member = kNone, next = 0;
+    std::vector<Words> maps;
+    for (uint32_t i = b.first_symbol; i < b.first_symbol + b.num_symbols; ++i) {
+      const Symbol& sym = t.symbols[i];
+      if (sym.field < kHasPatches) {
+        CodeField(enc, models, sym.field, sym.value);
+        continue;
+      }
+      if (sym.field != kHasPatches) continue;
+      const Member& m = t.members[sym.member];
+      if (member != sym.member) {
+        member = sym.member;
+        next = m.first_span;
+        maps.assign(m.num_bases, {});
+        for (uint32_t s = 0; s < m.num_bases; ++s)
+          if (t.bases[m.first_base + s].remap)
+            detail::BuildRemapTable(t, m.first_base + s, &maps[s]);
+      }
+      const uint32_t end = m.first_span + m.num_spans;
+      while (next < end && !t.spans[next].copy) ++next;
+      if (next == end) return false;
+      const Span& sp = t.spans[next++];
+      const Base& base = t.bases[m.first_base + sp.slot];
+      const Member& bm = t.members[base.member];
+      const auto* src = t.modules[bm.module].data() + 20 + 4ull * sp.src;
+      Copy copy{member, m.num_bases, sp.slot, base.member, sp.len, src,
+                bm.ids.data(), bm.max_id, maps[sp.slot], sp.src, sp.ib, sp.ie};
+      Patches patches;
+      for (uint32_t j = 0; j < sp.num_patches; ++j) {
+        const Patch& patch = t.patches[sp.first_patch + j];
+        patches.offsets.push_back(patch.off);
+        patches.values.push_back(patch.actual);
+      }
+      stream->Encode(rc, copy, patches);
+    }
+    rc.Flush();
+    payloads.emplace_back();
+    auto& payload = payloads.back();
+    size_t n = cmd.size();
+    while (n >= 128) {
+      payload.push_back(static_cast<uint8_t>(n | 128));
+      n >>= 7;
+    }
+    payload.push_back(static_cast<uint8_t>(n));
+    payload.insert(payload.end(), cmd.begin(), cmd.end());
+    payload.insert(payload.end(), start + b.varint_bytes + b.cmd_bytes,
+                   start + b.payload_bytes);
+  }
+  pk::WriteContainer(pk::kVersionBulk, t.pack[6], views.data(), views.size(),
+                     layout, t.s1, payloads, stored, out);
+  (*out)[3] = 'J';
   return true;
 }
 
@@ -1804,3 +1916,7 @@ std::string RecordsJsonl(const Trace& t) {
 }
 
 }  // namespace arixv_trace
+
+#ifdef ARIXV_JOINT_BENCH
+#include "arxp_live_bake.inc"
+#endif

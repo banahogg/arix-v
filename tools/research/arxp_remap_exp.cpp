@@ -85,7 +85,11 @@ struct DecCoder {
   int Bit(Prob& p, int) {
     const uint32_t v = p.value();
     const int b = rc.DecodeBit(p);
+#ifndef ARIXV_JOINT_BENCH
     bits += BitCost(v, b);
+#else
+    (void)v;
+#endif
     return b;
   }
   int Direct(int) {
@@ -131,12 +135,16 @@ uint32_t CodeFull(C& c, bulk::FullU32Model& m, uint32_t v) {
   return out;
 }
 
+}  // namespace
+
 struct SignedGammaModel {
   Prob is_zero;
   Prob is_neg[3];  // 0=neutral, 1=expect_pos, 2=expect_neg
   Prob is_min;     // rare escape for INT32_MIN (0x80000000)
   bulk::GammaModel mag;
 };
+
+namespace {
 
 template <class C>
 int32_t CodeSigned(C& c, SignedGammaModel& m, int32_t v, int sctx) {
@@ -838,6 +846,8 @@ void ApplyResidual(uint32_t map_size, const PriorCandidate* prior,
 }
 
 // ---- Unified Adaptive Models & Templated Slot Codec -------------------------
+}  // namespace
+
 struct RemapModels {
   // Baseline models (used when !use_local_coder)
   bulk::Models base{};
@@ -854,6 +864,8 @@ struct RemapModels {
   bulk::GammaModel ov_skip[2]{};  // o==0 vs o>0
   SignedGammaModel ov_dd{};
 };
+
+namespace {
 
 // Encodes or decodes one SegmentedRemap using baseline or local models.
 template <class C>
@@ -2020,3 +2032,7 @@ bool RunRemapExperiment(const Trace& t, const std::string& name, Report* out) {
 
 }  // namespace remap_exp
 }  // namespace arixv_trace
+
+#ifdef ARIXV_JOINT_BENCH
+#include "arxp_live_tables.inc"
+#endif

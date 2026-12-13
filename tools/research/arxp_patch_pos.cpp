@@ -5,6 +5,7 @@
 // docs/development/arxp-patch-positions.md.
 
 #include "arxp_patch_pos.h"
+#include "arxp_joint.h"
 
 #include <algorithm>
 #include <cmath>
@@ -183,7 +184,11 @@ struct DecC {
   int Bit(Prob& p, int) {
     const uint32_t v = p.value();
     const int b = rc.DecodeBit(p);
+#ifndef ARIXV_JOINT_BENCH
     bits += BitCost(v, b);
+#else
+    (void)v;
+#endif
     ++decisions;
     return b;
   }
@@ -848,4 +853,35 @@ std::string ScoreJson(const PosScore& sc, uint64_t pack_bytes) {
 }
 
 }  // namespace pos
+}  // namespace arixv_trace
+
+// Per-block adapter for the integrated command stream.
+namespace arixv_trace {
+namespace joint {
+namespace {
+pos::Scheme Hybrid() {
+  pos::Scheme s;
+  s.kind = pos::Scheme::kHybrid;
+  s.split = s.ctx_has = true;
+  s.ctx = pos::kHistMember | pos::kPrev | pos::kRemapped;
+  return s;
+}
+}  // namespace
+struct Positions::State {
+  pos::PosCoder coder{Hybrid()};
+};
+Positions::Positions() : state_(new State) {}
+Positions::~Positions() = default;
+void Positions::Encode(arixv::RangeEncoder& rc, const pos::SpanInput& in, Words& offsets) {
+  pos::EncC c(rc);
+  state_->coder.Span(c, in, &offsets);
+}
+void Positions::Decode(arixv::RangeDecoder& rc, const pos::SpanInput& in, Words& offsets) {
+  pos::DecC c(rc);
+  state_->coder.Span(c, in, &offsets);
+}
+void Positions::Finish(const pos::SpanInput& in, const Patches& patches) {
+  state_->coder.EndSpan(in, patches.offsets, patches.values);
+}
+}  // namespace joint
 }  // namespace arixv_trace

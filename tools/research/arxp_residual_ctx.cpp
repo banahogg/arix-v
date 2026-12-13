@@ -16,11 +16,13 @@
 
 #include "grammar_tables.h"
 #include "pack_bulk.h"
-#include "research_pack.h"
 #include "tracker.h"
+#ifndef ARIXV_JOINT_BENCH
+#include "research_pack.h"
 
 #ifndef ARIXV_RESEARCH_INST_COST
 #error "arxp_residual_ctx needs the per-instruction cost library"
+#endif
 #endif
 
 namespace arixv_trace {
@@ -29,6 +31,8 @@ namespace rctx {
 namespace {
 
 constexpr uint16_t kOpFunction = 54;
+constexpr uint16_t kOpVariable = 59;
+#ifndef ARIXV_JOINT_BENCH
 // EncodeModuleInstCosts reads a process-wide double accumulator, so a
 // block's total carries rounding noise that grows with what the process
 // encoded before (each symbol adds up to an ulp of the running total;
@@ -37,7 +41,6 @@ constexpr uint16_t kOpFunction = 54;
 double Tol(const std::vector<double>& cum) {
   return 1e-3 + 1e-14 * std::fabs(cum.back()) * static_cast<double>(cum.size());
 }
-constexpr uint16_t kOpVariable = 59;
 
 const uint32_t* BodyOf(const Trace& t, uint32_t member) {
   return reinterpret_cast<const uint32_t*>(
@@ -46,6 +49,8 @@ const uint32_t* BodyOf(const Trace& t, uint32_t member) {
 uint32_t BodyWords(const Member& m) {
   return m.size >= 20 ? static_cast<uint32_t>(m.size / 4 - 5) : 0;
 }
+
+#endif
 
 // Walks whole instructions of w[0, n) by word count; stops at a word count
 // of 0 or one that runs past n. f(words, wc, offset). Returns headers read.
@@ -420,6 +425,7 @@ class ComboPolicy : public ContextPolicy {
   std::vector<std::unique_ptr<ContextPolicy>> parts_;
 };
 
+#ifndef ARIXV_JOINT_BENCH
 // ---- Engine --------------------------------------------------------------------
 // The synthetic residual module exactly as the pack's (§6.1, ComputeOracle).
 std::vector<uint32_t> ResidualHeader(const Trace& t, uint32_t b) {
@@ -495,6 +501,7 @@ class Sink : public ContextSink {
   void Walked(uint64_t h) override { walked += h; }
 };
 
+#endif
 }  // namespace
 
 const char* OrderName(Order o) {
@@ -564,6 +571,7 @@ std::unique_ptr<ContextPolicy> MakePolicy(const std::string& name) {
   return nullptr;
 }
 
+#ifndef ARIXV_JOINT_BENCH
 std::vector<std::string> DefaultPolicyNames() {
   return {"null",
           // References: every copied instruction, and local windows found
@@ -994,5 +1002,6 @@ std::string OracleJson(const OracleScore& s) {
          ",\"injected_insts\":" + U(s.injected_insts) + "}";
 }
 
+#endif
 }  // namespace rctx
 }  // namespace arixv_trace

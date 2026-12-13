@@ -1,0 +1,66 @@
+// Copyright (c) 2026, Eric Werness
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+#include "arxp_joint.h"
+#include "arxp_remap_exp.h"
+#include "arxp_residual_ctx.h"
+#include "arxp_stream.h"
+#include "pack_bulk.h"
+
+namespace arixv_trace::joint {
+namespace rm = remap_exp;
+namespace bulk = arixv::pack::bulk;
+
+struct Mode {
+  bool graph;
+  unsigned window;
+  const char* name;
+};
+constexpr Mode modes[] = {{false, 0, "local"},
+                          {false, 4, "balanced"},
+                          {true, 8, "max"},
+                          {false, 8, "rich-local"}};
+
+class Tables {
+ public:
+  Tables(bool graph, uint32_t block, uint8_t stage, const rm::Stage1Snapshot*);
+  ~Tables();
+  rm::Stage1SnapshotPtr Snapshot();
+  void Encode(arixv::RangeEncoder&, const Trace&, uint32_t member);
+  bool Decode(arixv::RangeDecoder&, const rctx::MemberView&, int32_t bound,
+              std::vector<Words>&);
+  void Finish(const rctx::MemberView&, uint32_t max_id);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state;
+};
+
+class Context : public rctx::ContextSink {
+ public:
+  explicit Context(unsigned window);
+  bool MemberData(arixv::ResidualStream&, const rctx::MemberView&,
+                  size_t& cursor);
+  void Add(uint32_t before, const uint32_t* words, uint32_t n) override;
+  void Walked(uint64_t) override {}
+
+ private:
+  std::unique_ptr<rctx::ContextPolicy> policy;
+  struct Entry {
+    uint32_t before;
+    const uint32_t* words;
+    uint32_t n;
+  };
+  std::vector<Entry> entries;
+};
+struct Directory {
+  uint32_t s1;
+  std::vector<uint64_t> sizes, lengths;
+  std::vector<uint8_t> stored;
+  std::vector<std::vector<uint32_t>> order;
+  size_t offset;
+};
+bool Inspect(const Bytes&, Directory&);
+bool Bake(const Trace&, Factory, Mode, Bytes&, unsigned& fallbacks);
+std::unique_ptr<PatchStream> MakeStream();
+}  // namespace arixv_trace::joint

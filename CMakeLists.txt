@@ -584,6 +584,34 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
     target_link_libraries(arxp_trace_oracle_test PRIVATE
       arixv_internal_research_cost)
 
+    # Integrated patch prototype, restricted to trusted research inputs.
+    add_executable(arixv_arxp_joint tools/research/arxp_joint_main.cpp
+      tools/research/arxp_trace.cpp tools/research/arxp_patch_pos.cpp
+      tools/research/arxp_patch_value_exp.cpp)
+    arixv_apply_compile_options(arixv_arxp_joint)
+    target_link_libraries(arixv_arxp_joint PRIVATE arixv_internal)
+    # The stream adapter compiles model.cpp in its own translation unit.
+    # Its definitions satisfy the archive's model references.
+    add_executable(arixv_arxp_live tools/research/arxp_live.cpp
+      tools/research/arxp_stream.cpp tools/research/arxp_joint_main.cpp
+      tools/research/arxp_trace.cpp tools/research/arxp_patch_pos.cpp
+      tools/research/arxp_patch_value_exp.cpp tools/research/arxp_remap_exp.cpp
+      tools/research/arxp_residual_ctx.cpp)
+    arixv_apply_compile_options(arixv_arxp_live)
+    target_compile_definitions(arixv_arxp_live PRIVATE ARIXV_JOINT_BENCH=1)
+    target_link_libraries(arixv_arxp_live PRIVATE arixv_internal Threads::Threads)
+    if(ARIXV_BUILD_TESTS)
+      set(_joint_goldens "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/pack")
+      set(_joint_cases
+        "${_joint_goldens}/09_bulk_solid.arxp"
+        "${_joint_goldens}/10_bulk_two_stage.arxp"
+        "${_joint_goldens}/11_bulk_mixed.arxp"
+        "${_joint_goldens}/12_bulk_stored_noise.arxp"
+        "${_joint_goldens}/13_bulk_stage1_chains.arxp")
+      add_test(NAME arxp_joint_test COMMAND arixv_arxp_joint ${_joint_cases})
+      add_test(NAME arxp_live_test COMMAND arixv_arxp_live 2 1 ${_joint_cases})
+    endif()
+
     # Patch-position experiment (docs/development/arxp-patch-positions.md).
     add_executable(arixv_arxp_patch_pos tools/research/arxp_patch_pos_main.cpp
       tools/research/arxp_patch_pos.cpp tools/research/arxp_trace.cpp)
