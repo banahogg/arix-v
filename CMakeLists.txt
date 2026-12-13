@@ -600,6 +600,32 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
       add_test(NAME arxp_patch_pos_test COMMAND arxp_patch_pos_test
         --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
     endif()
+
+    # Research-only ARXP v2 causal patch-value experiments
+    # (docs/development/arxp-patch-value-experiment.md).
+    add_executable(arixv_arxp_patch_value_exp
+      tools/research/arxp_trace.cpp
+      tools/research/arxp_patch_value_exp.cpp
+      tools/research/arxp_patch_value_main.cpp)
+    arixv_apply_compile_options(arixv_arxp_patch_value_exp)
+    target_include_directories(arixv_arxp_patch_value_exp PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools/research)
+    target_link_libraries(arixv_arxp_patch_value_exp PRIVATE arixv_internal)
+
+    add_executable(arxp_patch_value_exp_test
+      tests/arxp_patch_value_exp_test.cpp
+      tools/research/arxp_trace.cpp
+      tools/research/arxp_patch_value_exp.cpp)
+    arixv_apply_compile_options(arxp_patch_value_exp_test)
+    target_include_directories(arxp_patch_value_exp_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools/research
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(arxp_patch_value_exp_test PRIVATE arixv_internal)
+    if(ARIXV_BUILD_TESTS)
+      add_test(NAME arxp_patch_value_exp_test
+        COMMAND arxp_patch_value_exp_test
+          --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+    endif()
   endif()
 
   if(ARIXV_BUILD_LIBFUZZER)
