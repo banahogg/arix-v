@@ -1925,6 +1925,265 @@ void TestTamperedScratch() {
   CHECK(reached > runs / 2 && wrong > 0);
 }
 
+// Targeted unit tests for the extracted post-remap span-planning helpers
+// (ExtendCopySpanEdges, BridgeAndCoalesceSpans, CutDensePatchSpans) and the
+// calibrated patch cost functions.
+void TestSpanHelpers() {
+  // 1. Calibrated patch cost monotonicity and boundaries.
+  CHECK(pk::bulk::PatchPosBytesMbForTest(0) == 180);
+  CHECK(pk::bulk::PatchPosBytesMbForTest(1) == 275);
+  CHECK(pk::bulk::PatchPosBytesMbForTest(2) == 275);
+  CHECK(pk::bulk::PatchPosBytesMbForTest(3) <
+        pk::bulk::PatchPosBytesMbForTest(7));
+  CHECK(pk::bulk::PatchPosBytesMbForTest(7) <
+        pk::bulk::PatchPosBytesMbForTest(15));
+  CHECK(pk::bulk::PatchPosBytesMbForTest(15) <
+        pk::bulk::PatchPosBytesMbForTest(63));
+  CHECK(pk::bulk::PatchPosBytesMbForTest(63) <
+        pk::bulk::PatchPosBytesMbForTest(1024));
+  CHECK(pk::bulk::PatchValBytesMbForTest(1, true) == 65);
+  CHECK(pk::bulk::PatchValBytesMbForTest(1, true) <
+        pk::bulk::PatchValBytesMbForTest(1, false));
+  CHECK(pk::bulk::PatchValBytesMbForTest(1, false) <
+        pk::bulk::PatchValBytesMbForTest(16, false));
+  CHECK(pk::bulk::PatchValBytesMbForTest(16, false) <
+        pk::bulk::PatchValBytesMbForTest(1000, false));
+  CHECK(pk::bulk::PatchValBytesMbForTest(1000, false) <
+        pk::bulk::PatchValBytesMbForTest(0x7fffffffu, false));
+  CHECK(pk::bulk::PatchWorkForTest(1, true) <
+        pk::bulk::PatchWorkForTest(1, false));
+  CHECK(pk::bulk::PatchWorkForTest(1, false) <
+        pk::bulk::PatchWorkForTest(0x10000u, false));
+
+  // 2. ExtendCopySpanEdges: forward extension, backward true-skip tracking
+  // (not hardcoded skip=1), and non-overlap clamping across adjacent spans.
+  {
+    // Forward extension across two 5-word frames with 1 cheap patch each.
+    std::vector<uint32_t> base(14, 100), tgt = base;
+    tgt[5] = 101;
+    tgt[10] = 102;
+    const pk::FrameSpan fr[] = {{0, 4}, {4, 5}, {9, 5}};
+    const pk::bulk::SpanBaseInput b{base.data(), 14, nullptr, 0, nullptr, 0};
+    pk::bulk::SpanStageOptions opts;
+    opts.bpw = 500;
+    opts.run_extend = true;
+    const auto out = pk::bulk::RefineSpansForTest(
+        tgt.data(), 14, fr, 3, &b, 1, {{0, 0, 4, 0, 0, 1}}, opts);
+    CHECK(out.size() == 1);
+    CHECK(out[0].tw == 0 && out[0].bw == 0 && out[0].len == 14 &&
+          out[0].t_inst == 0 && out[0].t_len == 3);
+  }
+  {
+    // Backward extension true-skip test (bpw=500 -> res_word_cost=625):
+    // f0=[0..2) (2 words, res=1250) has patch delta=4 (val=800) at word 0.
+    // f1=[2..22) (20 words) has patch delta=1 at word 21 (dist=0).
+    // True inter-patch skip to word 0 is 20 (pos=1000 -> 1800 > 1250: reject).
+    // A hardcoded skip=1 (pos=275 -> 1075 < 1250) would wrongly extend f0.
+    std::vector<uint32_t> base(27, 100), tgt = base;
+    tgt[0] = 104;
+    tgt[21] = 101;
+    const pk::FrameSpan fr[] = {{0, 2}, {2, 20}, {22, 5}};
+    const pk::bulk::SpanBaseInput b{base.data(), 27, nullptr, 0, nullptr, 0};
+    pk::bulk::SpanStageOptions opts;
+    opts.bpw = 500;
+    opts.run_extend = true;
+    const auto out_far = pk::bulk::RefineSpansForTest(
+        tgt.data(), 27, fr, 3, &b, 1, {{22, 22, 5, 0, 2, 1}}, opts);
+    CHECK(out_far.size() == 1);
+    CHECK(out_far[0].tw == 2 && out_far[0].bw == 2 && out_far[0].len == 25 &&
+          out_far[0].t_inst == 1 && out_far[0].t_len == 2);
+
+    // Control: moving the two patches adjacent (word 1 and word 2, skip=0 ->
+    // 180 + 800 = 980 < 1250) extends backward into f0 as well.
+    tgt = base;
+    tgt[1] = 104;
+    tgt[2] = 101;
+    const auto out_near = pk::bulk::RefineSpansForTest(
+        tgt.data(), 27, fr, 3, &b, 1, {{22, 22, 5, 0, 2, 1}}, opts);
+    CHECK(out_near.size() == 1);
+    CHECK(out_near[0].tw == 0 && out_near[0].bw == 0 && out_near[0].len == 27 &&
+          out_near[0].t_inst == 0 && out_near[0].t_len == 3);
+  }
+  {
+    // Non-overlap clamping between two adjacent spans on different bases.
+    std::vector<uint32_t> b0(14, 10), b1(14, 10), tgt(14, 10);
+    const pk::FrameSpan fr[] = {{0, 4}, {4, 3}, {7, 3}, {10, 4}};
+    const pk::bulk::SpanBaseInput bs[] = {
+        {b0.data(), 14, nullptr, 0, nullptr, 0},
+        {b1.data(), 14, nullptr, 0, nullptr, 0},
+    };
+    pk::bulk::SpanStageOptions opts;
+    opts.bpw = 500;
+    opts.run_extend = true;
+    const auto out = pk::bulk::RefineSpansForTest(
+        tgt.data(), 14, fr, 4, bs, 2,
+        {{0, 0, 4, 0, 0, 1}, {10, 10, 4, 1, 3, 1}}, opts);
+    CHECK(out.size() == 2);
+    CHECK(out[0].tw + out[0].len <= out[1].tw);
+  }
+
+  // 3. BridgeAndCoalesceSpans: touching coalesce, cheap gap bridge, expensive
+  // gap reject, unequal-gap reject, and cross-slot reject.
+  {
+    std::vector<uint32_t> base(20, 50), tgt = base;
+    const pk::FrameSpan fr[] = {{0, 4}, {4, 4}, {8, 4}, {12, 4}, {16, 4}};
+    const pk::bulk::SpanBaseInput bs[] = {
+        {base.data(), 20, nullptr, 0, nullptr, 0},
+        {base.data(), 20, nullptr, 0, nullptr, 0},
+    };
+    pk::bulk::SpanStageOptions opts;
+    opts.bpw = 500;
+    opts.run_bridge = true;
+
+    // Touching same-base spans coalesce.
+    auto out = pk::bulk::RefineSpansForTest(
+        tgt.data(), 20, fr, 5, bs, 2,
+        {{0, 0, 4, 0, 0, 1}, {4, 4, 4, 0, 1, 1}}, opts);
+    CHECK(out.size() == 1 && out[0].tw == 0 && out[0].len == 8 &&
+          out[0].t_len == 2);
+
+    // Equal-word gap [4..8) with 1 cheap patch bridges.
+    tgt[5] = 51;
+    out = pk::bulk::RefineSpansForTest(
+        tgt.data(), 20, fr, 5, bs, 2,
+        {{0, 0, 4, 0, 0, 1}, {8, 8, 4, 0, 2, 1}}, opts);
+    CHECK(out.size() == 1 && out[0].tw == 0 && out[0].len == 12 &&
+          out[0].t_len == 3);
+
+    // Equal-word gap [4..8) with 4 huge distinct 32-bit patches does NOT bridge.
+    for (uint32_t i = 0; i < 4; ++i) tgt[4 + i] = 0x10000000u * (i + 1);
+    out = pk::bulk::RefineSpansForTest(
+        tgt.data(), 20, fr, 5, bs, 2,
+        {{0, 0, 4, 0, 0, 1}, {8, 8, 4, 0, 2, 1}}, opts);
+    CHECK(out.size() == 2);
+
+    // Unequal target vs base gap does NOT bridge even when words match.
+    tgt = base;
+    out = pk::bulk::RefineSpansForTest(
+        tgt.data(), 20, fr, 5, bs, 2,
+        {{0, 0, 4, 0, 0, 1}, {8, 10, 4, 0, 2, 1}}, opts);
+    CHECK(out.size() == 2);
+
+    // Different base slots do NOT coalesce or bridge.
+    out = pk::bulk::RefineSpansForTest(
+        tgt.data(), 20, fr, 5, bs, 2,
+        {{0, 0, 4, 0, 0, 1}, {4, 4, 4, 1, 1, 1}}, opts);
+    CHECK(out.size() == 2);
+  }
+
+  // 4. CutDensePatchSpans: interior cut, prefix/suffix/whole cuts, decoupled
+  // patch state across cuts, fresh-span skip reset, and per-slot carryover.
+  {
+    auto fill_dense = [](std::vector<uint32_t>& tgt, uint32_t off, uint32_t n) {
+      for (uint32_t i = 0; i < n; ++i) {
+        tgt[off + i] = 0x11111111u * (i + 1) + 0x01020304u;
+      }
+    };
+    pk::bulk::SpanStageOptions opts;
+    opts.bpw = 500;
+    opts.run_cut = true;
+
+    // 4a. Interior cut (C -> I -> C).
+    {
+      std::vector<uint32_t> base(25, 10), tgt = base;
+      fill_dense(tgt, 10, 5);
+      const pk::FrameSpan fr[] = {{0, 10}, {10, 5}, {15, 10}};
+      const pk::bulk::SpanBaseInput b{base.data(), 25, nullptr, 0, nullptr, 0};
+      const auto out = pk::bulk::RefineSpansForTest(
+          tgt.data(), 25, fr, 3, &b, 1, {{0, 0, 25, 0, 0, 3}}, opts);
+      CHECK(out.size() == 2);
+      CHECK(out[0].tw == 0 && out[0].len == 10 && out[1].tw == 15 &&
+            out[1].len == 10);
+    }
+
+    // 4b. Prefix trim (P -> C), suffix trim (C -> I), whole-span cut (P -> P).
+    {
+      std::vector<uint32_t> base(15, 10), tgt = base;
+      const pk::FrameSpan fr[] = {{0, 5}, {5, 10}};
+      const pk::bulk::SpanBaseInput b{base.data(), 15, nullptr, 0, nullptr, 0};
+      fill_dense(tgt, 0, 5);
+      auto out = pk::bulk::RefineSpansForTest(
+          tgt.data(), 15, fr, 2, &b, 1, {{0, 0, 15, 0, 0, 2}}, opts);
+      CHECK(out.size() == 1 && out[0].tw == 5 && out[0].len == 10);
+
+      tgt = base;
+      fill_dense(tgt, 5, 10);
+      out = pk::bulk::RefineSpansForTest(
+          tgt.data(), 15, fr, 2, &b, 1, {{0, 0, 15, 0, 0, 2}}, opts);
+      CHECK(out.size() == 1 && out[0].tw == 0 && out[0].len == 5);
+
+      fill_dense(tgt, 0, 15);
+      out = pk::bulk::RefineSpansForTest(
+          tgt.data(), 15, fr, 2, &b, 1, {{0, 0, 15, 0, 0, 2}}, opts);
+      CHECK(out.empty());
+    }
+
+    // 4c. Decoupled patch state: cut instruction f1 must NOT overwrite pdelta.
+    // f0 sets pdelta=0x20000; f1 is dense and cut; f2=[15..17) (res=1250) has
+    // delta=0x20000 at word 15; f3=[17..27) is clean. With decoupled pdelta,
+    // f2 sees same_delta=true (180+65=245 < 1250 -> kept). If f1 contaminated
+    // pdelta, f2 would pay 180+3050=3230 > 1250 and be cut.
+    {
+      std::vector<uint32_t> base(27, 10), tgt = base;
+      tgt[9] = 10 + 0x20000u;
+      fill_dense(tgt, 10, 5);
+      tgt[15] = 10 + 0x20000u;
+      const pk::FrameSpan fr[] = {{0, 10}, {10, 5}, {15, 2}, {17, 10}};
+      const pk::bulk::SpanBaseInput b{base.data(), 27, nullptr, 0, nullptr, 0};
+      const auto out = pk::bulk::RefineSpansForTest(
+          tgt.data(), 27, fr, 4, &b, 1, {{0, 0, 27, 0, 0, 4}}, opts);
+      CHECK(out.size() == 2);
+      CHECK(out[0].tw == 0 && out[0].len == 10);
+      CHECK(out[1].tw == 15 && out[1].len == 12);
+    }
+
+    // 4d. Fresh-span skip reset on I -> C: f0 patches word 0, f1=[10..15) is
+    // cut, f2=[15..17) (res=1250) has delta=4 (val=800) at word 15, f3 clean.
+    // Fresh skip=0 -> 180+800=980 < 1250 (kept); stale skip=14 -> 800+800=1600
+    // > 1250 (would wrongly cut f2).
+    {
+      std::vector<uint32_t> base(27, 10), tgt = base;
+      tgt[0] = 11;
+      fill_dense(tgt, 10, 5);
+      tgt[15] = 14;
+      const pk::FrameSpan fr[] = {{0, 10}, {10, 5}, {15, 2}, {17, 10}};
+      const pk::bulk::SpanBaseInput b{base.data(), 27, nullptr, 0, nullptr, 0};
+      const auto out = pk::bulk::RefineSpansForTest(
+          tgt.data(), 27, fr, 4, &b, 1, {{0, 0, 27, 0, 0, 4}}, opts);
+      CHECK(out.size() == 2);
+      CHECK(out[1].tw == 15 && out[1].len == 12);
+    }
+
+    // 4e. Per-slot pdelta carryover across separate spans of the same slot,
+    // and isolation from a different base slot.
+    {
+      std::vector<uint32_t> b0(34, 10), b1(34, 10), tgt(34, 10);
+      tgt[19] = 10 + 0x20000u;  // tail patch in span 0 (20 words -> kept)
+      tgt[22] = 10 + 0x20000u;  // first word of span 1 (f2, 2 words, res=1250)
+      const pk::FrameSpan fr[] = {{0, 20}, {20, 2}, {22, 2}, {24, 10}};
+      const pk::bulk::SpanBaseInput bs[] = {
+          {b0.data(), 34, nullptr, 0, nullptr, 0},
+          {b1.data(), 34, nullptr, 0, nullptr, 0},
+      };
+      // Same slot (0 -> 0): carryover makes f2 cost 180+65=245 < 1250+1170 ->
+      // keeps f2 (out[1].tw == 22).
+      const auto same_slot = pk::bulk::RefineSpansForTest(
+          tgt.data(), 34, fr, 4, bs, 2,
+          {{0, 0, 20, 0, 0, 1}, {22, 22, 12, 0, 2, 2}}, opts);
+      CHECK(same_slot.size() == 2 && same_slot[1].tw == 22 &&
+            same_slot[1].len == 12);
+
+      // Different slot (1 -> 0): no carryover -> f2 costs 180+3050=3230 >
+      // 1250+1170=2420 -> trims f2 (out[1].tw == 24).
+      const auto diff_slot = pk::bulk::RefineSpansForTest(
+          tgt.data(), 34, fr, 4, bs, 2,
+          {{0, 0, 20, 1, 0, 1}, {22, 22, 12, 0, 2, 2}}, opts);
+      CHECK(diff_slot.size() == 2 && diff_slot[1].tw == 24 &&
+            diff_slot[1].len == 10);
+    }
+  }
+}
+
 // Focused regression tests for ARXP v2 post-remap span planning:
 //  1. Extending/bridging copy spans across consecutive literal-diff
 //     instructions instead of cutting them into the ARX2 residual.
@@ -1934,6 +2193,7 @@ void TestTamperedScratch() {
 //  4. Pruning base slots whose copy spans are all cut, and verifying
 //     determinism and round trips across all internal span-plan modes.
 void TestSpanPlanning(const std::vector<Bytes>& fx) {
+  TestSpanHelpers();
   auto make_shader = [](const std::vector<uint32_t>& extra, uint32_t bound) {
     std::vector<uint32_t> b;
     b.insert(b.end(), {Op(17, 2), 1});
@@ -2022,11 +2282,13 @@ void TestSpanPlanning(const std::vector<Bytes>& fx) {
   }
 
   // 3. latency_budget_pct shifts the copy+patch vs residual balance.
+  // Default budget (150%) and above use byte-only refinement (time_w = 0);
+  // tighter budgets (< 150%) trade bytes for lower decode work.
   {
     std::vector<uint32_t> eb, ev;
     for (uint32_t i = 0; i < 16; ++i) {
       // Two distinct ~7-9 bit ID patches per 5-word instruction:
-      // byte-only (budget >= 200) cuts to residual; low-latency (budget 100)
+      // byte-only (budget >= 150) cuts to residual; low-latency (budget 100)
       // keeps them as copied words with patches.
       eb.insert(eb.end(), {Op(129, 5), 7, 60, 15, 20});
       ev.insert(ev.end(), {Op(129, 5), 7, 60, 70 + 7 * i, 90 + 9 * i});
@@ -2034,16 +2296,19 @@ void TestSpanPlanning(const std::vector<Bytes>& fx) {
     const Bytes base = make_shader(eb, 400);
     const Bytes var = make_shader(ev, 400);
     std::vector<const Bytes*> ms = {&base, &var};
-    pk::EncodeStats st100, st200;
+    pk::EncodeStats st100, st150, st200;
     const Bytes p100 = MustEncode(ms, Bulk(1, 100), &st100);
+    const Bytes p150 = MustEncode(ms, Bulk(1, 150), &st150);
     const Bytes p200 = MustEncode(ms, Bulk(1, 200), &st200);
     MustRoundTrip(ms, p100);
+    MustRoundTrip(ms, p150);
     MustRoundTrip(ms, p200);
     CHECK(p100 == MustEncode(ms, Bulk(1, 100)));
-    CHECK(p200 == MustEncode(ms, Bulk(1, 200)));
-    CHECK(st100.bulk_copied_words > st200.bulk_copied_words);
-    CHECK(st100.bulk_residual_words < st200.bulk_residual_words);
-    CHECK(st100.bulk_patches > st200.bulk_patches);
+    CHECK(p150 == MustEncode(ms, Bulk(1, 150)));
+    CHECK(p150 == p200);  // default 150% matches pure byte-cost >= 150%
+    CHECK(st100.bulk_copied_words > st150.bulk_copied_words);
+    CHECK(st100.bulk_residual_words < st150.bulk_residual_words);
+    CHECK(st100.bulk_patches > st150.bulk_patches);
   }
 
   // 4. Base-slot pruning: a two-base target where one base's only span has

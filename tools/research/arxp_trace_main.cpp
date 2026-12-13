@@ -59,8 +59,9 @@ int Usage() {
       stderr,
       "usage:\n"
       "  arixv_arxp_trace capture -o OUT.arxt [--parallelism N] [--budget PCT]\n"
-      "      [--max-block-bytes N] [--initial-layout] [--oracle=none|standalone|inst]\n"
-      "      -- FILE... | @LIST\n"
+      "      [--max-block-bytes N] [--initial-layout]\n"
+      "      [--span-plan auto|legacy|size|fast|fast-accept]\n"
+      "      [--oracle=none|standalone|inst] -- FILE... | @LIST\n"
       "  arixv_arxp_trace capture -o OUT.arxt --pack IN.arxp [--oracle=...]\n"
       "  arixv_arxp_trace report TRACE.arxt\n"
       "  arixv_arxp_trace replay TRACE.arxt [--exp NAME,...] [--json]\n"
@@ -93,6 +94,9 @@ int Capture(int argc, char** argv) {
   uint32_t parallelism = 0, budget = 0;
   uint64_t max_block = 0;
   bool initial = false;
+  bool span_plan_set = false;
+  uint8_t span_plan = arixv::pack::kSpanPlanAuto;
+  std::string span_plan_name = "default";
   std::vector<std::string> inputs;
   int i = 0;
   for (; i < argc; ++i) {
@@ -125,6 +129,17 @@ int Capture(int argc, char** argv) {
       max_block = std::strtoull(v, nullptr, 10);
     } else if (a == "--initial-layout") {
       initial = true;
+    } else if (a == "--span-plan") {
+      const char* v = next();
+      if (!v) return Usage();
+      span_plan_name = v;
+      span_plan_set = true;
+      if (span_plan_name == "auto") span_plan = arixv::pack::kSpanPlanAuto;
+      else if (span_plan_name == "legacy") span_plan = arixv::pack::kSpanPlanLegacy;
+      else if (span_plan_name == "size") span_plan = arixv::pack::kSpanPlanSize;
+      else if (span_plan_name == "fast") span_plan = arixv::pack::kSpanPlanFast;
+      else if (span_plan_name == "fast-accept") span_plan = arixv::pack::kSpanPlanFastAccept;
+      else return Usage();
     } else if (a.rfind("--oracle=", 0) == 0) {
       oracle = a.substr(9);
     } else {
@@ -180,8 +195,8 @@ int Capture(int argc, char** argv) {
       sizes[k] = mods[k].size();
     }
     arixv_status st;
-    if (initial) {
-      // The encoder's first layout without the bounded search (internal).
+    if (initial || span_plan_set) {
+      // Internal encoder path for --initial-layout or explicit --span-plan.
       std::vector<arixv::pack::ModuleView> views(inputs.size());
       for (size_t k = 0; k < inputs.size(); ++k) {
         views[k] = {mods[k].data(), mods[k].size()};
@@ -191,7 +206,8 @@ int Capture(int argc, char** argv) {
       params.latency_budget_pct = budget;
       params.max_block_bytes = max_block;
       params.bulk = arixv::pack::kBulkOnly;
-      params.single_layout = true;
+      params.single_layout = initial;
+      if (span_plan_set) params.span_plan = span_plan;
       st = arixv::pack::Encode(views.data(), views.size(), params, &pack,
                                nullptr);
     } else {
@@ -214,8 +230,11 @@ int Capture(int argc, char** argv) {
       std::fprintf(stderr, "encode failed: %s\n", arixv_status_string(st));
       return 1;
     }
-    meta += ",\"source\":\"encode\",\"encoder\":" +
-            JsonString(initial ? "internal-initial-layout" : "public") +
+    const std::string enc_label =
+        initial ? "internal-initial-layout"
+                : (span_plan_set ? "internal-span-plan" : "public");
+    meta += ",\"source\":\"encode\",\"encoder\":" + JsonString(enc_label) +
+            ",\"span_plan\":" + JsonString(span_plan_name) +
             ",\"flags\":\"BULK_ONLY\",\"parallelism\":" +
             std::to_string(parallelism) + ",\"latency_budget_pct\":" +
             std::to_string(budget) + ",\"max_block_bytes\":" +

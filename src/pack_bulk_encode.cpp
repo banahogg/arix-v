@@ -644,7 +644,8 @@ class Index {
 // Integer cost model for post-remap span planning (extending copy spans with
 // patches vs cutting them into the ARX2 residual). Costs are in milli-bytes;
 // work units match the block scheduler (60 = 15 * 4 extra units per residual
-// word relative to a copied word).
+// word relative to a copied word). Byte slopes are calibrated against traced
+// command-stream model bits (scripts/bench/arxp_span_calibration.py).
 struct SpanCost {
   bool refine = false;
   int64_t time_w = 0;        // milli-bytes per work unit (0 = pure size)
@@ -665,26 +666,41 @@ SpanCost MakeSpanCost(uint8_t mode, uint64_t budget) {
       return {true, 4, true};
     case kSpanPlanAuto:
     default: {
-      // Higher latency_budget_pct shifts weight toward size; lower shifts
-      // toward decode speed. At default 150%, time_w = 4; at >=200%, 0;
-      // at 100%, 8.
+      // At default latency_budget_pct (150%) and above, prioritize maximum
+      // compression (time_w = 0). When the caller tightens latency_budget_pct
+      // below 150%, scale time weight linearly from 0 at 150% up to 8 at 100%.
       const int64_t tw =
-          budget >= 200 ? 0
-                        : static_cast<int64_t>((200 - std::max<uint64_t>(100, budget)) * 8 / 100);
+          budget >= 150
+              ? 0
+              : static_cast<int64_t>(
+                    (150 - std::max<uint64_t>(100, budget)) * 8 / 50);
       return {true, tw, false};
     }
   }
 }
 
-// Estimated range-coded bytes (milli-bytes) of one patch record.
-int64_t PatchBytesMb(uint32_t skip, uint32_t delta, bool same_delta) {
+// Estimated range-coded bytes (milli-bytes) of a patch skip position
+// (patch_skip: gamma(skip + 1), calibrated to traced model bits).
+int64_t PatchPosBytesMb(uint32_t skip) {
+  if (skip == 0) return 180;
   const uint32_t sbw = BitWidth(skip + 1u);
-  const int64_t skip_bits = skip == 0 ? 2 : static_cast<int64_t>(sbw) + 2;
-  if (same_delta) return (skip_bits + 1) * 125;
+  if (sbw == 2) return 275;
+  return 200 * static_cast<int64_t>(sbw);
+}
+
+// Estimated range-coded bytes (milli-bytes) of a patch value
+// (patch_same_delta + patch_delta, calibrated to traced model bits).
+int64_t PatchValBytesMb(uint32_t delta, bool same_delta) {
+  if (same_delta) return 65;
   const uint32_t z = ZigZag(static_cast<int32_t>(delta));
   const uint32_t bw = BitWidth(z);
-  const int64_t val_bits = bw >= 32 ? 33 : static_cast<int64_t>(bw) + 4;
-  return (skip_bits + 1 + val_bits) * 125;
+  if (bw >= 32) return 4700;
+  if (bw <= 16) return 280 + 130 * static_cast<int64_t>(bw);
+  return 2360 + 230 * static_cast<int64_t>(bw - 16);
+}
+
+int64_t PatchBytesMb(uint32_t skip, uint32_t delta, bool same_delta) {
+  return PatchPosBytesMb(skip) + PatchValBytesMb(delta, same_delta);
 }
 
 // Estimated decode work units of one patch record (relative to kResWordWork).
@@ -699,6 +715,609 @@ int64_t PatchCost(uint32_t skip, uint32_t delta, bool same_delta,
                   const SpanCost& sc) {
   return PatchBytesMb(skip, delta, same_delta) +
          sc.time_w * PatchWork(delta, same_delta);
+}
+
+// Bundle of deterministic integer costs for post-remap span refinement.
+struct SpanPricing {
+  SpanCost sc;
+  int64_t res_word_cost = 0;     // per residual word (bytes + time)
+  int64_t lit_frame_cost = 0;    // literal span command framing (~900 mB)
+  int64_t copy_off_cost = 0;     // copy span framing with src_delta (~3050 mB)
+  int64_t prefix_shift_cost = 0; // shifting a copy span's src (~1170 mB)
+  int64_t split_cost = 0;        // interior split = lit + copy_off (~3950 mB)
+  int64_t edge_draw = 0;         // max drawdown during edge extension
+};
+
+SpanPricing MakeSpanPricing(int64_t bpw, const SpanCost& sc) {
+  SpanPricing p;
+  p.sc = sc;
+  const int64_t res_word_bytes = std::max<int64_t>(600, bpw * 125 / 100);
+  p.res_word_cost = res_word_bytes + sc.time_w * kResWordWork;
+  p.lit_frame_cost = 900 + sc.time_w * 40;
+  p.copy_off_cost = 3050 + sc.time_w * 80;
+  p.prefix_shift_cost = 1170 + sc.time_w * 30;
+  p.split_cost = p.lit_frame_cost + p.copy_off_cost;
+  p.edge_draw = 8000 + sc.time_w * 480;
+  return p;
+}
+
+// Lightweight non-owning context shared by all post-remap span refinement
+// helpers (both Matcher::Plan and the unit-test hooks).
+struct SpanContext {
+  const uint32_t* target_body = nullptr;
+  uint32_t target_words = 0;
+  const Frame* frames = nullptr;
+  size_t nframes = 0;
+  const SpanBaseInput* bases = nullptr;
+  size_t nbases = 0;
+  SpanPricing pricing;
+
+  void SimRange(uint32_t slot, uint32_t bw, uint32_t len,
+                std::vector<uint32_t>* sim) const {
+    const SpanBaseInput& b = bases[slot];
+    sim->assign(b.body + bw, b.body + bw + len);
+    if (b.map && b.nids) {
+      const uint32_t* it = std::lower_bound(b.ids, b.ids + b.nids, bw);
+      const uint32_t* end = std::lower_bound(it, b.ids + b.nids, bw + len);
+      for (; it != end; ++it) (*sim)[*it - bw] = b.map[b.body[*it]];
+    }
+  }
+
+  uint32_t MappedWord(const SpanBaseInput& b, size_t& id_idx,
+                      uint32_t pos) const {
+    uint32_t w = b.body[pos];
+    if (b.map && b.nids) {
+      while (id_idx < b.nids && b.ids[id_idx] < pos) ++id_idx;
+      if (id_idx < b.nids && b.ids[id_idx] == pos) w = b.map[w];
+    }
+    return w;
+  }
+
+  uint32_t MappedWordRev(const SpanBaseInput& b, size_t& id_idx,
+                         uint32_t pos) const {
+    uint32_t w = b.body[pos];
+    if (b.map && b.nids) {
+      while (id_idx > 0 && b.ids[id_idx - 1] > pos) --id_idx;
+      if (id_idx > 0 && b.ids[id_idx - 1] == pos) w = b.map[w];
+    }
+    return w;
+  }
+
+  // Finds the last differing word inside copy span [bw, bw+len) vs
+  // target[tw, tw+len). Returns true if any patch exists, setting *last_off
+  // (in [0, len)) and *last_delta.
+  bool LastPatchInSpan(uint32_t slot, uint32_t tw, uint32_t bw, uint32_t len,
+                       uint32_t* last_off, uint32_t* last_delta) const {
+    const SpanBaseInput& b = bases[slot];
+    size_t id_idx = (b.map && b.nids)
+                        ? static_cast<size_t>(
+                              std::lower_bound(b.ids, b.ids + b.nids,
+                                               bw + len) -
+                              b.ids)
+                        : 0;
+    for (uint32_t i = len; i-- > 0;) {
+      const uint32_t mw = MappedWordRev(b, id_idx, bw + i);
+      const uint32_t tv = target_body[tw + i];
+      if (mw != tv) {
+        *last_off = i;
+        *last_delta = tv - mw;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+// Pass 1: Extend each copy span forward and backward across adjacent literal
+// instructions on target instruction boundaries.
+void ExtendCopySpanEdges(const SpanContext& ctx, std::vector<SpanRef>* wspans) {
+  const SpanPricing& pr = ctx.pricing;
+  std::vector<uint32_t> slot_pdelta(ctx.nbases, 0);
+  std::vector<uint8_t> slot_have_p(ctx.nbases, 0);
+
+  for (size_t idx = 0; idx < wspans->size(); ++idx) {
+    SpanRef& w = (*wspans)[idx];
+    const SpanBaseInput& b = ctx.bases[w.slot];
+    const uint32_t next_tw =
+        (idx + 1 < wspans->size()) ? (*wspans)[idx + 1].tw : ctx.target_words;
+
+    // Seed patch state from the tail of `w` (or the slot's carried pdelta).
+    uint32_t tail_off = 0, tail_d = 0;
+    const bool span_has_tail =
+        ctx.LastPatchInSpan(w.slot, w.tw, w.bw, w.len, &tail_off, &tail_d);
+    if (span_has_tail) {
+      slot_pdelta[w.slot] = tail_d;
+      slot_have_p[w.slot] = 1;
+    }
+
+    // Forward edge extension.
+    if (w.tw + w.len < next_tw && w.bw + w.len < b.body_words) {
+      const uint32_t t_end = w.t_inst + w.t_len;
+      const uint32_t cur_bw = w.bw + w.len;
+      size_t id_idx = (b.map && b.nids)
+                          ? static_cast<size_t>(
+                                std::lower_bound(b.ids, b.ids + b.nids,
+                                                 cur_bw) -
+                                b.ids)
+                          : 0;
+      int64_t acc = 0, best_acc = 0;
+      uint32_t best_w = 0, best_i = 0, add_w = 0, add_i = 0;
+      uint32_t last_d = slot_pdelta[w.slot];
+      bool have_d = slot_have_p[w.slot] != 0;
+      bool in_span_p = span_has_tail;
+      uint32_t prev_off = tail_off;
+      uint32_t best_d = last_d;
+      bool best_have_d = have_d;
+      while (t_end + add_i < ctx.nframes) {
+        const Frame& fr = ctx.frames[t_end + add_i];
+        if (fr.nwords > next_tw - fr.begin) break;
+        if (fr.nwords > b.body_words - (cur_bw + add_w)) break;
+        int64_t pcost = 0;
+        for (uint32_t i = 0; i < fr.nwords; ++i) {
+          const uint32_t mw = ctx.MappedWord(b, id_idx, cur_bw + add_w + i);
+          const uint32_t tv = ctx.target_body[fr.begin + i];
+          if (mw != tv) {
+            const uint32_t off = w.len + add_w + i;
+            const uint32_t d = tv - mw;
+            const uint32_t skip = in_span_p ? off - prev_off - 1 : off;
+            const bool same = have_d && d == last_d;
+            pcost += PatchCost(skip, d, same, pr.sc);
+            last_d = d;
+            have_d = true;
+            prev_off = off;
+            in_span_p = true;
+          }
+        }
+        acc += int64_t{fr.nwords} * pr.res_word_cost - pcost;
+        add_w += fr.nwords;
+        ++add_i;
+        if (acc > best_acc) {
+          best_acc = acc;
+          best_w = add_w;
+          best_i = add_i;
+          best_d = last_d;
+          best_have_d = have_d;
+        }
+        if (acc < best_acc - pr.edge_draw) break;
+      }
+      if (best_w > 0) {
+        w.len += best_w;
+        w.t_len += best_i;
+        if (best_have_d) {
+          slot_pdelta[w.slot] = best_d;
+          slot_have_p[w.slot] = 1;
+        }
+      }
+    }
+
+    // Backward edge extension: track actual leftward patch distances so every
+    // adjacent patch pair uses its true inter-patch skip (not a fixed 1).
+    const uint32_t prev_tw =
+        idx > 0 ? (*wspans)[idx - 1].tw + (*wspans)[idx - 1].len : 0;
+    if (w.tw > prev_tw && w.bw > 0) {
+      size_t id_idx = (b.map && b.nids)
+                          ? static_cast<size_t>(
+                                std::lower_bound(b.ids, b.ids + b.nids, w.bw) -
+                                b.ids)
+                          : 0;
+      int64_t acc = 0, best_acc = 0;
+      uint32_t best_w = 0, best_i = 0, add_w = 0, add_i = 0;
+      uint32_t last_d = 0, prev_dist = 0;
+      bool have_p = false;
+      while (w.t_inst > add_i) {
+        const Frame& fr = ctx.frames[w.t_inst - add_i - 1];
+        if (fr.begin < prev_tw) break;
+        if (fr.nwords > w.bw - add_w) break;
+        int64_t pcost = 0;
+        const uint32_t base_start = w.bw - add_w - fr.nwords;
+        for (uint32_t i = fr.nwords; i-- > 0;) {
+          const uint32_t mw = ctx.MappedWordRev(b, id_idx, base_start + i);
+          const uint32_t tv = ctx.target_body[fr.begin + i];
+          if (mw != tv) {
+            const uint32_t dist = add_w + (fr.nwords - 1 - i);
+            const uint32_t skip = have_p ? dist - prev_dist - 1 : dist;
+            const uint32_t d = tv - mw;
+            const bool same = have_p && d == last_d;
+            pcost += PatchCost(skip, d, same, pr.sc);
+            last_d = d;
+            prev_dist = dist;
+            have_p = true;
+          }
+        }
+        acc += int64_t{fr.nwords} * pr.res_word_cost - pcost;
+        add_w += fr.nwords;
+        ++add_i;
+        if (acc > best_acc) {
+          best_acc = acc;
+          best_w = add_w;
+          best_i = add_i;
+        }
+        if (acc < best_acc - pr.edge_draw) break;
+      }
+      if (best_w > 0) {
+        w.tw -= best_w;
+        w.bw -= best_w;
+        w.len += best_w;
+        w.t_inst -= best_i;
+        w.t_len += best_i;
+      }
+    }
+  }
+}
+
+// Pass 2: Coalesce touching same-base spans and bridge equal-word literal gaps
+// between same-base spans when patching the gap beats cutting and restarting.
+void BridgeAndCoalesceSpans(const SpanContext& ctx,
+                            std::vector<SpanRef>* wspans) {
+  if (wspans->size() < 2) return;
+  const SpanPricing& pr = ctx.pricing;
+  std::vector<SpanRef> merged;
+  merged.reserve(wspans->size());
+  std::vector<uint32_t> sim;
+  std::vector<uint32_t> slot_pdelta(ctx.nbases, 0);
+  std::vector<uint8_t> slot_have_p(ctx.nbases, 0);
+
+  for (const SpanRef& w : *wspans) {
+    if (!merged.empty() && merged.back().slot == w.slot) {
+      SpanRef& prev = merged.back();
+      const uint32_t tw_end = prev.tw + prev.len;
+      const uint32_t bw_end = prev.bw + prev.len;
+      if (w.tw == tw_end && w.bw == bw_end) {
+        prev.len += w.len;
+        prev.t_len += w.t_len;
+        uint32_t lo = 0, ld = 0;
+        if (ctx.LastPatchInSpan(w.slot, w.tw, w.bw, w.len, &lo, &ld)) {
+          slot_pdelta[w.slot] = ld;
+          slot_have_p[w.slot] = 1;
+        }
+        continue;
+      }
+      if (w.tw > tw_end && w.bw > bw_end &&
+          (w.tw - tw_end) == (w.bw - bw_end)) {
+        const uint32_t gap = w.tw - tw_end;
+        uint32_t tail_off = 0, tail_d = 0;
+        const bool prev_has_p = ctx.LastPatchInSpan(
+            prev.slot, prev.tw, prev.bw, prev.len, &tail_off, &tail_d);
+        uint32_t last_d = prev_has_p ? tail_d : slot_pdelta[w.slot];
+        bool have_d = prev_has_p || slot_have_p[w.slot] != 0;
+        bool in_span_p = prev_has_p;
+        uint32_t prev_off = tail_off;
+
+        ctx.SimRange(w.slot, bw_end, gap, &sim);
+        int64_t patch_cost = 0;
+        for (uint32_t i = 0; i < gap; ++i) {
+          if (sim[i] != ctx.target_body[tw_end + i]) {
+            const uint32_t off = prev.len + i;
+            const uint32_t d = ctx.target_body[tw_end + i] - sim[i];
+            const uint32_t skip = in_span_p ? off - prev_off - 1 : off;
+            const bool same = have_d && d == last_d;
+            patch_cost += PatchCost(skip, d, same, pr.sc);
+            last_d = d;
+            have_d = true;
+            prev_off = off;
+            in_span_p = true;
+          }
+        }
+        if (patch_cost < pr.split_cost + int64_t{gap} * pr.res_word_cost) {
+          prev.len = (w.tw + w.len) - prev.tw;
+          prev.t_len = (w.t_inst + w.t_len) - prev.t_inst;
+          uint32_t lo = 0, ld = 0;
+          if (ctx.LastPatchInSpan(w.slot, w.tw, w.bw, w.len, &lo, &ld)) {
+            slot_pdelta[w.slot] = ld;
+            slot_have_p[w.slot] = 1;
+          } else if (have_d) {
+            slot_pdelta[w.slot] = last_d;
+            slot_have_p[w.slot] = 1;
+          }
+          continue;
+        }
+      }
+    }
+    uint32_t lo = 0, ld = 0;
+    if (ctx.LastPatchInSpan(w.slot, w.tw, w.bw, w.len, &lo, &ld)) {
+      slot_pdelta[w.slot] = ld;
+      slot_have_p[w.slot] = 1;
+    }
+    merged.push_back(w);
+  }
+  wspans->swap(merged);
+}
+
+// Pass 3: Instruction-boundary 3-state DP (P = prefix cut, C = kept copy,
+// I = interior/suffix cut) that cuts dense-patch regions into the shared ARX2
+// residual. Tracks per-base-slot pdelta across spans and decouples copy-state
+// vs cut-state patch history so cut instructions never contaminate kept spans.
+void CutDensePatchSpans(const SpanContext& ctx,
+                        const std::vector<SpanRef>& wspans,
+                        std::vector<SpanRef>* final_wspans) {
+  final_wspans->clear();
+  final_wspans->reserve(wspans.size());
+  const SpanPricing& pr = ctx.pricing;
+  constexpr int64_t kInf = INT64_MAX / 4;
+
+  // Per-slot last patch delta carried across spans of the same base slot.
+  std::vector<uint32_t> slot_pdelta(ctx.nbases, 0);
+  std::vector<uint8_t> slot_have_p(ctx.nbases, 0);
+  std::vector<uint32_t> sim;
+  std::vector<uint8_t> trC, trI, keep;
+
+  // Evaluates the patch cost of one instruction `fr` (at offset `rel` within
+  // `sim`), starting from `(in_d, in_have_d, in_span_p, in_prev_off)` where
+  // `span_start` is the offset of the current copy span's start within `sim`.
+  auto eval_inst = [&](const uint32_t* tgt, uint32_t rel, uint32_t nwords,
+                       uint32_t span_start, uint32_t in_d, bool in_have_d,
+                       bool in_span_p, uint32_t in_prev_off, uint32_t* out_d,
+                       bool* out_have_d, bool* out_span_p,
+                       uint32_t* out_prev_off) -> int64_t {
+    int64_t cost = 0;
+    uint32_t d_cur = in_d;
+    bool have_d = in_have_d;
+    bool span_p = in_span_p;
+    uint32_t prev_off = in_prev_off;
+    for (uint32_t i = 0; i < nwords; ++i) {
+      const uint32_t idx = rel + i;
+      if (sim[idx] != tgt[idx]) {
+        const uint32_t off = idx - span_start;
+        const uint32_t d = tgt[idx] - sim[idx];
+        const uint32_t skip = span_p ? off - prev_off - 1 : off;
+        const bool same = have_d && d == d_cur;
+        cost += PatchCost(skip, d, same, pr.sc);
+        d_cur = d;
+        have_d = true;
+        prev_off = off;
+        span_p = true;
+      }
+    }
+    *out_d = d_cur;
+    *out_have_d = have_d;
+    *out_span_p = span_p;
+    *out_prev_off = prev_off;
+    return cost;
+  };
+
+  for (size_t wi = 0; wi < wspans.size(); ++wi) {
+    const SpanRef& w = wspans[wi];
+    const uint32_t ninst = w.t_len;
+    if (ninst == 0 || w.t_inst + ninst > ctx.nframes ||
+        ctx.frames[w.t_inst].begin != w.tw ||
+        ctx.frames[w.t_inst + ninst - 1].begin +
+                ctx.frames[w.t_inst + ninst - 1].nwords !=
+            w.tw + w.len) {
+      final_wspans->push_back(w);
+      continue;
+    }
+    ctx.SimRange(w.slot, w.bw, w.len, &sim);
+    const uint32_t* tgt = ctx.target_body + w.tw;
+    uint32_t total_p = 0;
+    for (uint32_t i = 0; i < w.len; ++i) total_p += (sim[i] != tgt[i]);
+    if (total_p == 0) {
+      final_wspans->push_back(w);
+      continue;
+    }
+    const bool lit_before =
+        (wi == 0 ? w.tw > 0 : w.tw > wspans[wi - 1].tw + wspans[wi - 1].len);
+    const bool lit_after =
+        (wi + 1 == wspans.size() ? w.tw + w.len < ctx.target_words
+                                 : wspans[wi + 1].tw > w.tw + w.len);
+
+    trC.resize(ninst);
+    trI.resize(ninst);
+    const uint32_t init_d = slot_pdelta[w.slot];
+    const bool init_have_d = slot_have_p[w.slot] != 0;
+
+    // State P (prefix cut): costP; patch history stays at (init_d, init_have_d).
+    int64_t costP = lit_before ? 0 : pr.lit_frame_cost;
+    // State C (in copy): costC plus active copy-span patch state.
+    int64_t costC = 0;
+    uint32_t dC = init_d, prev_offC = 0, span_startC = 0;
+    bool have_dC = init_have_d, span_pC = false;
+    // State I (interior/suffix cut): costI plus last pdelta before the cut.
+    int64_t costI = kInf;
+    uint32_t dI = init_d;
+    bool have_dI = init_have_d;
+
+    for (uint32_t k = 0; k < ninst; ++k) {
+      const Frame& fr = ctx.frames[w.t_inst + k];
+      const uint32_t rel = fr.begin - w.tw;
+      const int64_t c_lit = int64_t{fr.nwords} * pr.res_word_cost;
+
+      // Transitions into C at instruction k:
+      uint32_t nd0 = 0, np0 = 0;
+      bool nh0 = false, ns0 = false;
+      const int64_t fromC =
+          costC + eval_inst(tgt, rel, fr.nwords, span_startC, dC, have_dC,
+                            span_pC, prev_offC, &nd0, &nh0, &ns0, &np0);
+
+      uint32_t ndP = 0, npP = 0;
+      bool nhP = false, nsP = false;
+      int64_t fromP = kInf;
+      if (k > 0) {
+        fromP = costP + pr.prefix_shift_cost +
+                eval_inst(tgt, rel, fr.nwords, rel, init_d, init_have_d, false,
+                          0, &ndP, &nhP, &nsP, &npP);
+      }
+
+      uint32_t ndI = 0, npI = 0;
+      bool nhI = false, nsI = false;
+      int64_t fromI = kInf;
+      if (costI < kInf) {
+        fromI = costI + pr.copy_off_cost +
+                eval_inst(tgt, rel, fr.nwords, rel, dI, have_dI, false, 0,
+                          &ndI, &nhI, &nsI, &npI);
+      }
+
+      // Transitions into I at instruction k (computed from pre-update C and I).
+      // State I requires at least one preceding kept instruction (k > 0);
+      // cutting instruction 0 belongs to prefix-cut state P.
+      const int64_t keepI = costI < kInf ? costI + c_lit : kInf;
+      const int64_t enterI = k > 0 ? costC + pr.lit_frame_cost + c_lit : kInf;
+      int64_t nextI;
+      uint32_t next_dI;
+      bool next_have_dI;
+      if (keepI <= enterI) {
+        nextI = keepI;
+        next_dI = dI;
+        next_have_dI = have_dI;
+        trI[k] = 2;  // stayed in I
+      } else {
+        nextI = enterI;
+        next_dI = dC;
+        next_have_dI = have_dC;
+        trI[k] = 0;  // entered I from C
+      }
+
+      // Commit next C (state 0 = from C, 1 = from P, 2 = from I).
+      if (fromC <= fromP && fromC <= fromI) {
+        costC = fromC;
+        dC = nd0;
+        have_dC = nh0;
+        span_pC = ns0;
+        prev_offC = np0;
+        trC[k] = 0;
+      } else if (fromP <= fromI) {
+        costC = fromP;
+        dC = ndP;
+        have_dC = nhP;
+        span_pC = nsP;
+        prev_offC = npP;
+        span_startC = rel;
+        trC[k] = 1;
+      } else {
+        costC = fromI;
+        dC = ndI;
+        have_dC = nhI;
+        span_pC = nsI;
+        prev_offC = npI;
+        span_startC = rel;
+        trC[k] = 2;
+      }
+
+      // Commit next P and I.
+      costP += c_lit;
+      costI = nextI;
+      dI = next_dI;
+      have_dI = next_have_dI;
+    }
+
+    const int64_t endC = costC;
+    const int64_t endI =
+        costI < kInf ? costI - (lit_after ? pr.lit_frame_cost : 0) : kInf;
+    const int64_t endP =
+        costP - pr.copy_off_cost - (lit_after ? pr.lit_frame_cost : 0);
+
+    int state = 0;  // 0 = C, 1 = P, 2 = I
+    int64_t best_end = endC;
+    if (endI < best_end) {
+      best_end = endI;
+      state = 2;
+    }
+    if (endP < best_end) {
+      state = 1;
+    }
+
+    keep.resize(ninst);
+    for (uint32_t k = ninst; k-- > 0;) {
+      keep[k] = (state == 0) ? 1 : 0;
+      if (state == 0) {
+        state = trC[k];
+      } else if (state == 2) {
+        state = trI[k];
+      }
+      // state == 1 (P) stays 1 back to k = 0.
+    }
+
+    for (uint32_t k = 0; k < ninst;) {
+      if (!keep[k]) {
+        ++k;
+        continue;
+      }
+      uint32_t e = k;
+      while (e < ninst && keep[e]) ++e;
+      const uint32_t tw0 = ctx.frames[w.t_inst + k].begin;
+      const Frame& fl = ctx.frames[w.t_inst + e - 1];
+      const uint32_t sub_len = (fl.begin + fl.nwords) - tw0;
+      const uint32_t sub_rel = tw0 - w.tw;
+      // Update per-slot pdelta from the actual kept sub-span.
+      for (uint32_t i = sub_len; i-- > 0;) {
+        if (sim[sub_rel + i] != tgt[sub_rel + i]) {
+          slot_pdelta[w.slot] = tgt[sub_rel + i] - sim[sub_rel + i];
+          slot_have_p[w.slot] = 1;
+          break;
+        }
+      }
+      final_wspans->push_back(
+          {tw0, w.bw + sub_rel, sub_len, w.slot, w.t_inst + k, e - k});
+      k = e;
+    }
+  }
+}
+
+// Removes base slots with zero remaining copy spans and refreshes header
+// deltas if slot 0 changed.
+void PruneUnusedBases(const Mod& t, const std::vector<const Mod*>& bases,
+                      DeltaPlan* out,
+                      std::vector<std::vector<uint32_t>>* maps,
+                      std::vector<SpanRef>* wspans) {
+  std::vector<uint8_t> slot_used(out->bases.size(), 0);
+  for (const SpanRef& w : *wspans) slot_used[w.slot] = 1;
+  bool any_unused = false;
+  for (uint8_t u : slot_used) {
+    if (!u) any_unused = true;
+  }
+  if (!any_unused) return;
+  std::vector<uint32_t> remap_slot(out->bases.size(), kNone);
+  std::vector<BasePlan> kept_bases;
+  std::vector<std::vector<uint32_t>> kept_maps;
+  for (size_t s = 0; s < out->bases.size(); ++s) {
+    if (!slot_used[s]) continue;
+    remap_slot[s] = static_cast<uint32_t>(kept_bases.size());
+    kept_bases.push_back(std::move(out->bases[s]));
+    kept_maps.push_back(std::move((*maps)[s]));
+  }
+  out->bases.swap(kept_bases);
+  maps->swap(kept_maps);
+  for (SpanRef& w : *wspans) w.slot = remap_slot[w.slot];
+  const Mod& nb0 = *bases[out->bases[0].local];
+  out->same_hdr = t.words[1] == nb0.words[1] && t.words[2] == nb0.words[2] &&
+                  t.words[4] == nb0.words[4];
+  out->bound_delta = static_cast<int32_t>(t.words[3] - nb0.words[3]);
+}
+
+// Emits literal gaps into out->residual and simulated copy spans into
+// out->spans.
+void EmitSpans(const SpanContext& ctx, const std::vector<SpanRef>& wspans,
+               DeltaPlan* out) {
+  std::vector<uint32_t> sim;
+  uint32_t at = 0;
+  for (const SpanRef& w : wspans) {
+    if (w.tw > at) {
+      Span lit;
+      lit.len = w.tw - at;
+      out->spans.push_back(std::move(lit));
+      out->residual.insert(out->residual.end(), ctx.target_body + at,
+                           ctx.target_body + w.tw);
+    }
+    ctx.SimRange(w.slot, w.bw, w.len, &sim);
+    Span sp;
+    sp.copy = true;
+    sp.slot = w.slot;
+    sp.src = w.bw;
+    sp.len = w.len;
+    const uint32_t* tgt = ctx.target_body + w.tw;
+    for (uint32_t i = 0; i < w.len; ++i) {
+      if (sim[i] != tgt[i]) sp.patches.push_back({i, tgt[i], sim[i]});
+    }
+    out->copied += w.len;
+    out->spans.push_back(std::move(sp));
+    at = w.tw + w.len;
+  }
+  if (at < ctx.target_words) {
+    Span lit;
+    lit.len = ctx.target_words - at;
+    out->spans.push_back(std::move(lit));
+    out->residual.insert(out->residual.end(), ctx.target_body + at,
+                         ctx.target_body + ctx.target_words);
+  }
 }
 
 // A copy base as the decoder sees it: the module and its ID positions
@@ -913,410 +1532,65 @@ void Matcher::Plan(const Mod& t, uint32_t hint, int64_t bpw_in,
                  views_[out->bases[s].local].max_id + 1);
     }
   }
-  // Spans: literal gaps go to the residual; copies are simulated exactly as
-  // the decoder runs them and every differing word becomes a patch.
-  const uint32_t body = t.BodyWords();
-  std::vector<uint32_t> sim;
-  auto sim_range = [&](uint32_t base_local, uint32_t slot, uint32_t bw,
-                       uint32_t len) {
-    const Mod& b = *bases_[base_local];
-    sim.assign(b.Body() + bw, b.Body() + bw + len);
-    if (out->bases[slot].remap) {
-      const std::vector<uint32_t>& ids = *views_[base_local].ids;
-      auto it = std::lower_bound(ids.begin(), ids.end(), bw);
-      auto end = std::lower_bound(it, ids.end(), bw + len);
-      for (; it != end; ++it) sim[*it - bw] = maps[slot][b.Body()[*it]];
-    }
-  };
-  if (!sc.refine) {
-    uint32_t at = 0;
-    for (const Cand& c : copies) {
-      const uint32_t tw = t.frames[c.t_inst].begin;
-      const uint32_t len = static_cast<uint32_t>(words_of(c));
-      if (tw > at) {
-        Span lit;
-        lit.len = tw - at;
-        out->spans.push_back(std::move(lit));
-        out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + tw);
-      }
-      const uint32_t s = slot_of[c.base];
-      const Mod& b = *bases_[c.base];
-      const uint32_t bw = b.frames[c.b_inst].begin;
-      sim_range(c.base, s, bw, len);
-      Span sp;
-      sp.copy = true;
-      sp.slot = s;
-      sp.src = bw;
-      sp.len = len;
-      const uint32_t* tgt = t.Body() + tw;
-      for (uint32_t i = 0; i < len; ++i) {
-        if (sim[i] != tgt[i]) sp.patches.push_back({i, tgt[i], sim[i]});
-      }
-      out->copied += len;
-      out->spans.push_back(std::move(sp));
-      at = tw + len;
-    }
-    if (at < body) {
-      Span lit;
-      lit.len = body - at;
-      out->spans.push_back(std::move(lit));
-      out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + body);
-    }
-    out->use = true;
-    return;
+  // Build SpanContext over the chosen base slots and their remap tables.
+  std::vector<SpanBaseInput> base_inputs(out->bases.size());
+  for (size_t s = 0; s < out->bases.size(); ++s) {
+    const uint32_t local = out->bases[s].local;
+    const Mod& b = *bases_[local];
+    const std::vector<uint32_t>& ids = *views_[local].ids;
+    base_inputs[s] = {b.Body(),
+                      b.BodyWords(),
+                      ids.data(),
+                      static_cast<uint32_t>(ids.size()),
+                      out->bases[s].remap ? maps[s].data() : nullptr,
+                      out->bases[s].remap ? static_cast<uint32_t>(maps[s].size())
+                                          : 0u};
   }
+  SpanContext ctx{t.Body(),
+                  t.BodyWords(),
+                  t.frames.data(),
+                  t.frames.size(),
+                  base_inputs.data(),
+                  base_inputs.size(),
+                  MakeSpanPricing(bpw, sc)};
 
-  // Post-remap span refinement: using the exact remap tables, compare
-  // extending copy spans with patches (edge extension and same-base gap
-  // bridging) against cutting high-patch instructions into the residual.
-  const int64_t res_word_bytes = std::max<int64_t>(550, bpw * 135 / 100);
-  const int64_t res_word_cost = res_word_bytes + sc.time_w * kResWordWork;
-  const int64_t split_cost = 3200 + sc.time_w * 120;
-  const int64_t cut_open = split_cost / 2;
-  const int64_t edge_draw = 8000 + sc.time_w * 480;
-
-  auto mapped_word = [&](const Mod& b, uint32_t slot,
-                         const std::vector<uint32_t>& ids, size_t& id_idx,
-                         uint32_t pos) -> uint32_t {
-    uint32_t w = b.Body()[pos];
-    if (out->bases[slot].remap) {
-      while (id_idx < ids.size() && ids[id_idx] < pos) ++id_idx;
-      if (id_idx < ids.size() && ids[id_idx] == pos) w = maps[slot][w];
-    }
-    return w;
-  };
-  auto mapped_word_rev = [&](const Mod& b, uint32_t slot,
-                             const std::vector<uint32_t>& ids, size_t& id_idx,
-                             uint32_t pos) -> uint32_t {
-    uint32_t w = b.Body()[pos];
-    if (out->bases[slot].remap) {
-      while (id_idx > 0 && ids[id_idx - 1] > pos) --id_idx;
-      if (id_idx > 0 && ids[id_idx - 1] == pos) w = maps[slot][w];
-    }
-    return w;
-  };
-
-  struct WSpan {
-    uint32_t tw, bw, len, base, slot, t_inst, t_len;
-  };
-  std::vector<WSpan> wspans;
+  std::vector<SpanRef> wspans;
   wspans.reserve(copies.size());
   for (const Cand& c : copies) {
     const uint32_t s = slot_of[c.base];
     const Mod& b = *bases_[c.base];
     wspans.push_back({t.frames[c.t_inst].begin, b.frames[c.b_inst].begin,
-                      static_cast<uint32_t>(words_of(c)), c.base, s, c.t_inst,
+                      static_cast<uint32_t>(words_of(c)), s, c.t_inst,
                       c.t_len});
   }
 
-  // 1. Extend copy spans forward and backward across adjacent literal
-  // instructions on target instruction boundaries.
-  for (size_t idx = 0; idx < wspans.size(); ++idx) {
-    WSpan& w = wspans[idx];
-    const Mod& b = *bases_[w.base];
-    const uint32_t b_body = b.BodyWords();
-    const std::vector<uint32_t>& ids = *views_[w.base].ids;
-    const uint32_t next_tw =
-        (idx + 1 < wspans.size()) ? wspans[idx + 1].tw : body;
-    if (w.tw + w.len < next_tw && w.bw + w.len < b_body) {
-      const uint32_t t_end = w.t_inst + w.t_len;
-      const uint32_t cur_bw = w.bw + w.len;
-      size_t id_idx = out->bases[w.slot].remap
-                          ? static_cast<size_t>(std::lower_bound(
-                                                    ids.begin(), ids.end(),
-                                                    cur_bw) -
-                                                ids.begin())
-                          : 0;
-      int64_t acc = 0, best_acc = 0;
-      uint32_t best_w = 0, best_i = 0, add_w = 0, add_i = 0;
-      uint32_t last_d = 0, prev_off = 0;
-      bool have_p = false;
-      while (t_end + add_i < t.frames.size()) {
-        const Frame& fr = t.frames[t_end + add_i];
-        if (fr.nwords > next_tw - fr.begin) break;
-        if (fr.nwords > b_body - (cur_bw + add_w)) break;
-        int64_t pcost = 0;
-        for (uint32_t i = 0; i < fr.nwords; ++i) {
-          const uint32_t mw =
-              mapped_word(b, w.slot, ids, id_idx, cur_bw + add_w + i);
-          const uint32_t tv = t.Body()[fr.begin + i];
-          if (mw != tv) {
-            const uint32_t off = add_w + i;
-            const uint32_t d = tv - mw;
-            const uint32_t skip = have_p ? off - prev_off - 1 : off;
-            const bool same = have_p && d == last_d;
-            pcost += PatchCost(skip, d, same, sc);
-            last_d = d;
-            prev_off = off;
-            have_p = true;
-          }
-        }
-        acc += int64_t{fr.nwords} * res_word_cost - pcost;
-        add_w += fr.nwords;
-        ++add_i;
-        if (acc > best_acc) {
-          best_acc = acc;
-          best_w = add_w;
-          best_i = add_i;
-        }
-        if (acc < best_acc - edge_draw) break;
-      }
-      if (best_w > 0) {
-        w.len += best_w;
-        w.t_len += best_i;
-      }
+  if (sc.refine) {
+    ExtendCopySpanEdges(ctx, &wspans);
+    BridgeAndCoalesceSpans(ctx, &wspans);
+    std::vector<SpanRef> cut_wspans;
+    CutDensePatchSpans(ctx, wspans, &cut_wspans);
+    if (cut_wspans.empty()) return;
+    PruneUnusedBases(t, bases_, out, &maps, &cut_wspans);
+    // Refresh base_inputs after optional base-slot pruning.
+    base_inputs.resize(out->bases.size());
+    for (size_t s = 0; s < out->bases.size(); ++s) {
+      const uint32_t local = out->bases[s].local;
+      const Mod& b = *bases_[local];
+      const std::vector<uint32_t>& ids = *views_[local].ids;
+      base_inputs[s] = {
+          b.Body(),
+          b.BodyWords(),
+          ids.data(),
+          static_cast<uint32_t>(ids.size()),
+          out->bases[s].remap ? maps[s].data() : nullptr,
+          out->bases[s].remap ? static_cast<uint32_t>(maps[s].size()) : 0u};
     }
-    const uint32_t prev_tw =
-        idx > 0 ? wspans[idx - 1].tw + wspans[idx - 1].len : 0;
-    if (w.tw > prev_tw && w.bw > 0) {
-      size_t id_idx = out->bases[w.slot].remap
-                          ? static_cast<size_t>(std::lower_bound(
-                                                    ids.begin(), ids.end(),
-                                                    w.bw) -
-                                                ids.begin())
-                          : 0;
-      int64_t acc = 0, best_acc = 0;
-      uint32_t best_w = 0, best_i = 0, add_w = 0, add_i = 0;
-      uint32_t last_d = 0;
-      bool have_p = false;
-      while (w.t_inst > add_i) {
-        const Frame& fr = t.frames[w.t_inst - add_i - 1];
-        if (fr.begin < prev_tw) break;
-        if (fr.nwords > w.bw - add_w) break;
-        int64_t pcost = 0;
-        const uint32_t base_start = w.bw - add_w - fr.nwords;
-        for (uint32_t i = fr.nwords; i-- > 0;) {
-          const uint32_t mw =
-              mapped_word_rev(b, w.slot, ids, id_idx, base_start + i);
-          const uint32_t tv = t.Body()[fr.begin + i];
-          if (mw != tv) {
-            const uint32_t d = tv - mw;
-            const bool same = have_p && d == last_d;
-            pcost += PatchCost(1, d, same, sc);
-            last_d = d;
-            have_p = true;
-          }
-        }
-        acc += int64_t{fr.nwords} * res_word_cost - pcost;
-        add_w += fr.nwords;
-        ++add_i;
-        if (acc > best_acc) {
-          best_acc = acc;
-          best_w = add_w;
-          best_i = add_i;
-        }
-        if (acc < best_acc - edge_draw) break;
-      }
-      if (best_w > 0) {
-        w.tw -= best_w;
-        w.bw -= best_w;
-        w.len += best_w;
-        w.t_inst -= best_i;
-        w.t_len += best_i;
-      }
-    }
+    ctx.bases = base_inputs.data();
+    ctx.nbases = base_inputs.size();
+    wspans.swap(cut_wspans);
   }
 
-  // 2. Coalesce touching same-base spans and bridge equal-word literal gaps
-  // when patching the gap beats cutting and restarting the copy span.
-  if (wspans.size() >= 2) {
-    std::vector<WSpan> merged;
-    merged.reserve(wspans.size());
-    for (const WSpan& w : wspans) {
-      if (!merged.empty() && merged.back().base == w.base) {
-        WSpan& prev = merged.back();
-        const uint32_t tw_end = prev.tw + prev.len;
-        const uint32_t bw_end = prev.bw + prev.len;
-        if (w.tw == tw_end && w.bw == bw_end) {
-          prev.len += w.len;
-          prev.t_len += w.t_len;
-          continue;
-        }
-        if (w.tw > tw_end && w.bw > bw_end &&
-            (w.tw - tw_end) == (w.bw - bw_end)) {
-          const uint32_t gap = w.tw - tw_end;
-          sim_range(w.base, w.slot, bw_end, gap);
-          int64_t patch_cost = 0;
-          uint32_t last_d = 0, prev_off = 0;
-          bool have_p = false;
-          for (uint32_t i = 0; i < gap; ++i) {
-            if (sim[i] != t.Body()[tw_end + i]) {
-              const uint32_t d = t.Body()[tw_end + i] - sim[i];
-              const uint32_t skip = have_p ? i - prev_off - 1 : i;
-              const bool same = have_p && d == last_d;
-              patch_cost += PatchCost(skip, d, same, sc);
-              last_d = d;
-              prev_off = i;
-              have_p = true;
-            }
-          }
-          if (patch_cost < split_cost + int64_t{gap} * res_word_cost) {
-            prev.len = (w.tw + w.len) - prev.tw;
-            prev.t_len = (w.t_inst + w.t_len) - prev.t_inst;
-            continue;
-          }
-        }
-      }
-      merged.push_back(w);
-    }
-    wspans.swap(merged);
-  }
-
-  // 3. Instruction-boundary 2-state DP: cut high-patch regions out of copy
-  // spans into literal spans when residual coding beats patching.
-  std::vector<WSpan> final_wspans;
-  final_wspans.reserve(wspans.size());
-  std::vector<int64_t> dp0, dp1;
-  std::vector<uint8_t> tr0, tr1, keep;
-  for (size_t wi = 0; wi < wspans.size(); ++wi) {
-    const WSpan& w = wspans[wi];
-    const uint32_t ninst = w.t_len;
-    if (ninst == 0 || w.t_inst + ninst > t.frames.size() ||
-        t.frames[w.t_inst].begin != w.tw ||
-        t.frames[w.t_inst + ninst - 1].begin +
-                t.frames[w.t_inst + ninst - 1].nwords !=
-            w.tw + w.len) {
-      final_wspans.push_back(w);
-      continue;
-    }
-    sim_range(w.base, w.slot, w.bw, w.len);
-    const uint32_t* tgt = t.Body() + w.tw;
-    uint32_t total_p = 0;
-    for (uint32_t i = 0; i < w.len; ++i) total_p += (sim[i] != tgt[i]);
-    if (total_p == 0) {
-      final_wspans.push_back(w);
-      continue;
-    }
-    const bool lit_before =
-        (wi == 0 ? w.tw > 0 : w.tw > wspans[wi - 1].tw + wspans[wi - 1].len);
-    const bool lit_after =
-        (wi + 1 == wspans.size() ? w.tw + w.len < body
-                                 : wspans[wi + 1].tw > w.tw + w.len);
-    dp0.resize(ninst + 1);
-    dp1.resize(ninst + 1);
-    tr0.resize(ninst);
-    tr1.resize(ninst);
-    dp0[0] = 0;
-    dp1[0] = lit_before ? 0 : cut_open;
-    uint32_t last_d = 0, prev_off = 0;
-    bool have_p = false;
-    for (uint32_t k = 0; k < ninst; ++k) {
-      const Frame& fr = t.frames[w.t_inst + k];
-      const uint32_t rel = fr.begin - w.tw;
-      int64_t c_copy = 0;
-      for (uint32_t i = 0; i < fr.nwords; ++i) {
-        const uint32_t idx = rel + i;
-        if (sim[idx] != tgt[idx]) {
-          const uint32_t d = tgt[idx] - sim[idx];
-          const uint32_t skip = have_p ? idx - prev_off - 1 : idx;
-          const bool same = have_p && d == last_d;
-          c_copy += PatchCost(skip, d, same, sc);
-          last_d = d;
-          prev_off = idx;
-          have_p = true;
-        }
-      }
-      const int64_t c_lit = int64_t{fr.nwords} * res_word_cost;
-      const int64_t f00 = dp0[k] + c_copy;
-      const int64_t f10 = dp1[k] + cut_open + c_copy;
-      if (f00 <= f10) {
-        dp0[k + 1] = f00;
-        tr0[k] = 0;
-      } else {
-        dp0[k + 1] = f10;
-        tr0[k] = 1;
-      }
-      const int64_t f11 = dp1[k] + c_lit;
-      const int64_t f01 = dp0[k] + cut_open + c_lit;
-      if (f11 <= f01) {
-        dp1[k + 1] = f11;
-        tr1[k] = 1;
-      } else {
-        dp1[k + 1] = f01;
-        tr1[k] = 0;
-      }
-    }
-    keep.resize(ninst);
-    const int64_t end1 = dp1[ninst] - (lit_after ? cut_open : 0);
-    int state = (dp0[ninst] <= end1) ? 0 : 1;
-    for (uint32_t k = ninst; k-- > 0;) {
-      keep[k] = (state == 0) ? 1 : 0;
-      state = (state == 0) ? tr0[k] : tr1[k];
-    }
-    for (uint32_t k = 0; k < ninst;) {
-      if (!keep[k]) {
-        ++k;
-        continue;
-      }
-      uint32_t e = k;
-      while (e < ninst && keep[e]) ++e;
-      const uint32_t tw0 = t.frames[w.t_inst + k].begin;
-      const Frame& fl = t.frames[w.t_inst + e - 1];
-      const uint32_t sub_len = (fl.begin + fl.nwords) - tw0;
-      final_wspans.push_back({tw0, w.bw + (tw0 - w.tw), sub_len, w.base, w.slot,
-                              w.t_inst + k, e - k});
-      k = e;
-    }
-  }
-
-  if (final_wspans.empty()) return;
-
-  // Prune any base slot whose copy spans were all cut into the residual.
-  {
-    std::vector<uint8_t> slot_used(out->bases.size(), 0);
-    for (const WSpan& w : final_wspans) slot_used[w.slot] = 1;
-    bool any_unused = false;
-    for (uint8_t u : slot_used) {
-      if (!u) any_unused = true;
-    }
-    if (any_unused) {
-      std::vector<uint32_t> remap_slot(out->bases.size(), kNone);
-      std::vector<BasePlan> kept_bases;
-      std::vector<std::vector<uint32_t>> kept_maps;
-      for (size_t s = 0; s < out->bases.size(); ++s) {
-        if (!slot_used[s]) continue;
-        remap_slot[s] = static_cast<uint32_t>(kept_bases.size());
-        kept_bases.push_back(std::move(out->bases[s]));
-        kept_maps.push_back(std::move(maps[s]));
-      }
-      out->bases.swap(kept_bases);
-      maps.swap(kept_maps);
-      for (WSpan& w : final_wspans) w.slot = remap_slot[w.slot];
-      const Mod& nb0 = *bases_[out->bases[0].local];
-      out->same_hdr = t.words[1] == nb0.words[1] &&
-                      t.words[2] == nb0.words[2] && t.words[4] == nb0.words[4];
-      out->bound_delta = static_cast<int32_t>(t.words[3] - nb0.words[3]);
-    }
-  }
-
-  uint32_t at = 0;
-  for (const WSpan& w : final_wspans) {
-    if (w.tw > at) {
-      Span lit;
-      lit.len = w.tw - at;
-      out->spans.push_back(std::move(lit));
-      out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + w.tw);
-    }
-    sim_range(w.base, w.slot, w.bw, w.len);
-    Span sp;
-    sp.copy = true;
-    sp.slot = w.slot;
-    sp.src = w.bw;
-    sp.len = w.len;
-    const uint32_t* tgt = t.Body() + w.tw;
-    for (uint32_t i = 0; i < w.len; ++i) {
-      if (sim[i] != tgt[i]) sp.patches.push_back({i, tgt[i], sim[i]});
-    }
-    out->copied += w.len;
-    out->spans.push_back(std::move(sp));
-    at = w.tw + w.len;
-  }
-  if (at < body) {
-    Span lit;
-    lit.len = body - at;
-    out->spans.push_back(std::move(lit));
-    out->residual.insert(out->residual.end(), t.Body() + at, t.Body() + body);
-  }
+  EmitSpans(ctx, wspans, out);
   out->use = true;
 }
 
@@ -2112,6 +2386,37 @@ arixv_status Encode(const ModuleView* modules, size_t count,
     if (profile) profile->swap(records);
   }
   return ARIXV_STATUS_OK;
+}
+
+int64_t PatchPosBytesMbForTest(uint32_t skip) { return PatchPosBytesMb(skip); }
+
+int64_t PatchValBytesMbForTest(uint32_t delta, bool same_delta) {
+  return PatchValBytesMb(delta, same_delta);
+}
+
+int64_t PatchWorkForTest(uint32_t delta, bool same_delta) {
+  return PatchWork(delta, same_delta);
+}
+
+std::vector<SpanRef> RefineSpansForTest(
+    const uint32_t* target_body, uint32_t target_words,
+    const FrameSpan* frames, size_t nframes, const SpanBaseInput* bases,
+    size_t nbases, const std::vector<SpanRef>& initial,
+    const SpanStageOptions& opts) {
+  std::vector<Frame> fr(nframes);
+  for (size_t i = 0; i < nframes; ++i) fr[i] = {frames[i].begin, frames[i].nwords};
+  const SpanCost sc{true, opts.time_w, false};
+  SpanContext ctx{target_body, target_words, fr.data(), fr.size(),
+                  bases,       nbases,       MakeSpanPricing(opts.bpw, sc)};
+  std::vector<SpanRef> cur = initial;
+  if (opts.run_extend) ExtendCopySpanEdges(ctx, &cur);
+  if (opts.run_bridge) BridgeAndCoalesceSpans(ctx, &cur);
+  if (opts.run_cut) {
+    std::vector<SpanRef> cut;
+    CutDensePatchSpans(ctx, cur, &cut);
+    cur.swap(cut);
+  }
+  return cur;
 }
 
 }  // namespace bulk

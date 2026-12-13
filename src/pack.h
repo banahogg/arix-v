@@ -150,7 +150,8 @@ struct EncodeParams {
   uint32_t hub_target = UINT32_MAX;
   uint32_t stage2_target = 0;
   // Version 2 span-planning policy (internal):
-  //   kSpanPlanAuto:   post-remap extend/cut using latency_budget_pct
+  //   kSpanPlanAuto:   post-remap extend/cut; byte-only at latency_budget_pct
+  //                    >= 150 (default), scaling time weight linearly for < 150
   //   kSpanPlanLegacy: pre-Phase-1 greedy spans without post-remap refinement
   //   kSpanPlanSize:   post-remap extend/cut weighted for bytes only
   //   kSpanPlanFast:   post-remap extend/cut with fixed low-latency weight
@@ -201,6 +202,34 @@ arixv_status Encode(const ModuleView* modules, size_t count,
                     const EncodeParams& params, std::vector<uint8_t>* out,
                     EncodeStats* stats,
                     std::vector<BlockProfile>* profile = nullptr);
+
+// Test hooks for post-remap span refinement helpers (src/pack_bulk_encode.cpp).
+struct SpanRef {
+  uint32_t tw, bw, len, slot, t_inst, t_len;
+};
+struct SpanBaseInput {
+  const uint32_t* body = nullptr;
+  uint32_t body_words = 0;
+  const uint32_t* ids = nullptr;
+  uint32_t nids = 0;
+  const uint32_t* map = nullptr;  // nullptr when unmapped
+  uint32_t map_size = 0;
+};
+struct SpanStageOptions {
+  int64_t bpw = 550;
+  int64_t time_w = 0;
+  bool run_extend = false;
+  bool run_bridge = false;
+  bool run_cut = false;
+};
+int64_t PatchPosBytesMbForTest(uint32_t skip);
+int64_t PatchValBytesMbForTest(uint32_t delta, bool same_delta);
+int64_t PatchWorkForTest(uint32_t delta, bool same_delta);
+std::vector<SpanRef> RefineSpansForTest(
+    const uint32_t* target_body, uint32_t target_words,
+    const FrameSpan* frames, size_t nframes,
+    const SpanBaseInput* bases, size_t nbases,
+    const std::vector<SpanRef>& initial, const SpanStageOptions& opts);
 }  // namespace bulk
 #endif
 

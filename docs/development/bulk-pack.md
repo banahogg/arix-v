@@ -549,6 +549,112 @@ allowed slowdown, with one miss (Skia at +11.0%). This smaller sample
 and looser resource limit should be evaluated separately from the main
 sweep.
 
+### Post-remap span planning and calibration
+
+After `BuildRemap` fixes each base slot's ID remap table (keeping the
+pre-remap greedy matcher unchanged so remaps are not polluted by noisy
+matches), `Matcher::Plan` refines the chosen copy spans in three focused
+helpers (`src/pack_bulk_encode.cpp`):
+
+1. `ExtendCopySpanEdges`: extends each copy span forward and backward on
+   target instruction boundaries when patching beats ARX2 residual coding,
+   tracking true leftward inter-patch skips in backward extension (not a
+   fixed `skip = 1`).
+2. `BridgeAndCoalesceSpans`: coalesces touching same-base spans and bridges
+   equal-word gaps between same-base spans when patching the gap beats
+   interior framing (`split_cost`) plus residual words.
+3. `CutDensePatchSpans`: runs a 3-state instruction-boundary DP (`P` prefix
+   cut, `C` kept copy, `I` interior/suffix cut) that decouples kept-span
+   patch state from cut instructions, resets patch `skip` at fresh copy
+   spans (`P->C`, `I->C`), and carries per-base-slot `pdelta` across spans.
+   `PruneUnusedBases` then drops any base slot whose spans were all cut.
+
+#### Calibration with `arxp_trace`
+
+`scripts/bench/arxp_span_calibration.py` compares the planner's deterministic
+integer milli-byte estimates (`PatchPosBytesMb`, `PatchValBytesMb`,
+`MakeSpanPricing`) against traced command-stream adaptive model bits
+(`model`, decoder-available) and emitted pack bytes (`actual`), keeping the
+standalone-ARX2 `bpw` residual estimate (`oracle`) separate from
+decoder-available quantities:
+
+```bash
+# Capture traces per policy (requires -DARIXV_BUILD_RESEARCH=ON)
+for p in 0ad angle lumos quake3e sascha_glsl sascha_hlsl sascha_slang skia wicked xenia; do
+  for m in legacy size auto; do
+    build/research/arixv_arxp_trace capture --parallelism 1 --span-plan "$m" \
+      -o "build/traces_cal2/${p}-p1-${m}.arxt" -- $(cat corpus/packs/${p}.list)
+  done
+done
+python3 scripts/bench/arxp_span_calibration.py \
+  --trace-bin build/research/arixv_arxp_trace --model calibrated \
+  build/traces_cal2/*-p1-size.arxt
+```
+
+Across all 10 packs at `P = 1` (`164k` patches under calibrated `size`):
+
+| Quantity | Uncalibrated (`2844237`) | Calibrated | Traced `model` / `actual` |
+|---|---:|---:|---:|
+| Total patch mean (mB/patch) | 1,100 (+246 bias) | 882 (+9 bias) | 873 (`model`) |
+| Total patch MAE (mB/patch) | 352 | 220 (−38%) | — |
+| `skip = 0` / `1..3` / `4..15` / `64+` (mB) | 250 / 525 / 692 / 1,279 | 180 / 337 / 706 / 1,648 | 182 / 281 / 719 / 1,655 |
+| `same_delta` / `diff_delta` value (mB) | 125 / 1,396 | 65 / 1,094 | 67 / 1,129 |
+| Interior split framing (`lit + copy_off`, mB) | 3,200 | 3,950 | 3,974 (`model`) |
+| Residual cost (`wicked` / `0ad` / `lumos`, mB/word) | 684 / 694 / 726 (`oracle`) | 633 / 643 / 672 (`oracle`) | 626 / 657 / 670 (`actual`) |
+
+First-in-span `pdelta` carryover from earlier spans of the same base slot hits
+`same_delta` on 4.9% of spans overall (up to 8.0% on `sascha_hlsl` and 6.9% on
+`angle`). Tracking actual leftward skips in backward extension avoids the
+fixed-`skip = 1` bias (275 mB vs 719–1,655 mB for `skip >= 4`).
+
+Known approximation limitations:
+- Static cost curves cannot capture per-block range-coder adaptation (`skip
+  1..3` remains +56 mB high; rare 17..31-bit deltas at <1% frequency remain
+  −356 mB low).
+- The `bpw` residual estimate is an encoder-side oracle based on standalone
+  ARX2 compression; shared-block residual coding differs from standalone ARX2
+  (+11–18% overestimate on Sascha/Xenia, −9..−21% underestimate on Quake3e/ANGLE).
+
+#### Separating post-remap refinement from time weighting
+
+Three cyclic-rotated passes (`legacy`, `size` [`time_w = 0`], `tw4`
+[`time_w = 4`], 9 decode runs per point, Release+LTO pinned to cores 0–15)
+across all 10 packs at `P = 1, 8, 16` isolate post-remap refinement from time
+weighting under both `--initial-layout` (fixed layout) and `--profile-blocks`
+(production 4-layout planner). All 540 encodes verified byte-exact and
+deterministic across repetitions:
+
+| Scope & P | `legacy` bytes | `size` (`tw=0`) | `tw4` (`tw=4`) | `size` vs `tw4` | `size` enc | `size` med dec (w=P) | `size` vs `tw4` med dec |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Isolated `P=1` | 953,471 | 931,488 (−2.31%, 9/10) | 935,326 (−1.90%, 9/10) | −0.41% (10/10) | +1.4% | −1.86% | +0.41% |
+| Isolated `P=8` | 1,129,128 | 1,105,926 (−2.05%, 9/10) | 1,109,640 (−1.73%, 9/10) | −0.33% (9/10) | +4.2% | −1.76% | −1.17% |
+| Isolated `P=16` | 1,286,361 | 1,267,398 (−1.47%, 10/10) | 1,271,394 (−1.16%, 8/10) | −0.31% (9/10) | −1.5% | −5.08% | −1.35% |
+| Production `P=1` | 953,471 | 931,488 (−2.31%, 9/10) | 935,326 (−1.90%, 9/10) | −0.41% (10/10) | −0.5% | −2.14% | +0.44% |
+| Production `P=8` | 1,114,141 | 1,082,995 (−2.80%, 8/10) | 1,087,066 (−2.43%, 8/10) | −0.37% (9/10) | +13.2% | −0.89% | −0.17% |
+| Production `P=16` | 1,185,582 | 1,161,844 (−2.00%, 10/10) | 1,168,499 (−1.44%, 8/10) | −0.57% (9/10) | +9.1% | −0.21% | +0.10% |
+
+Key findings behind the production default:
+- Almost all of the decode speedup over `legacy` (−1.4% to −5.1% across
+  workers in isolated mode) comes from post-remap span refinement itself, not
+  from `time_w = 4`.
+- Once costs are calibrated, `size` (`time_w = 0`) beats `tw4` on 28/30
+  isolated cases and 28/30 production cases, with median decode time within
+  noise (±0.1–0.5% vs 3–14% inter-rep turbo jitter).
+- Production layout switches vs `legacy`: on `wicked P=8`, both `size`
+  (−4.20%, 554,594 B) and `tw4` (−4.03%, 555,591 B) switch `4/8 -> 1/8`
+  within the 150% budget (+10.9% at 8 workers, while isolated `4/8` is
+  −1.97% faster). On `sascha_glsl`, `size` preserves `2/8` (−1.05%) and
+  `2/16` (−0.38%), whereas `tw4` falls back to `4/8` (+0.54%) and `8/16`
+  (+3.56%). On `sascha_hlsl P=8`, `size` falls back to `4/8` (+0.17%, +117 B)
+  while `tw4` keeps `2/8` (−0.18%). High single-pack spreads (e.g., `lumos`
+  P=1 bimodal 9.55/10.75 ms and `wicked` P=16 14.3% spread) reflect host
+  frequency jitter rather than layout or span regressions.
+- **Production default (`kSpanPlanAuto`):** uses `time_w = 0` at default
+  `latency_budget_pct = 150` and above (maximum compression at bounded bake
+  cost, faster decode than `legacy`), and scales `time_w` linearly from `0`
+  at `150` to `8` at `100` (`(150 - max(100, budget)) * 8 / 50`) when a
+  caller explicitly tightens `latency_budget_pct < 150`.
+
 ## Limitations
 
 - **Inherited ID positions.** A delta member's ID positions (§6.2) are
