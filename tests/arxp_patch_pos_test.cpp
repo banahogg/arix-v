@@ -143,6 +143,7 @@ const char* const kSchemes[] = {
     "flags/k+has:hm,hb,role,prev,remap,gap,tgt",
     "hybrid",
     "hybrid/3+has:hm,prev",
+    "hybrid/3+has:hm,prev,remap",
     "hybrid+has:hm,hb,role,prev,tgt",
     "oracle-id",
 };

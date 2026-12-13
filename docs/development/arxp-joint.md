@@ -179,3 +179,33 @@ The summary checks sizes, FNV-1a hashes and fallback counts on both
 hosts for all 150 combinations, and rejects whole-pack growth. Each
 decode is independently checked against every original module outside
 the timed region. Raw CSVs contain per-pack medians and quartiles.
+
+## First rich-local decoder optimization
+
+A sampled profile of single-worker Wicked led to two changes relative to
+`7c66328`. The window policy now indexes instruction boundaries without
+looking up opcodes or hashing every result ID. Only the gap-definitions
+experiment builds that dictionary. The hybrid position coder retains
+scratch capacity across spans and skips block history when the scheme
+only uses member history. Both changes also apply when baking packs.
+
+For this comparison the benchmark ran just v2 and rich-local, alternating
+their order. The Ryzen sweep ran the old, new, new and old binaries in
+that order at each width, with 11 timed runs per pack per pass. Each
+entry sums the ten per-pack medians, averaged over the two passes per
+binary. The Jetson check used one pass per binary with seven timed runs
+and four workers at P=8. The v2 column averages the control runs across
+both binaries. Compare within this sweep because host and workload
+conditions differ from the original five-mode measurements.
+
+| Host | P | v2 ms | Rich-local before ms | After ms | Time saved |
+|:-----|--:|------:|---------------------:|---------:|-----------:|
+| Ryzen | 1 | 108.56 | 285.15 | 233.71 | 18.0% |
+| Ryzen | 8 | 39.30 | 79.45 | 68.60 | 13.7% |
+| Ryzen | 16 | 29.85 | 58.97 | 46.66 | 20.9% |
+| Jetson | 8 | 180.29 | 503.10 | 400.32 | 20.4% |
+
+All 40 measured rich-local cases were faster. A separate sweep of the
+full five-mode executable reproduced the sizes, hashes and fallback
+counts for all 150 original cases. The next profiling target is the
+residual model's tracker work while observing copied instructions.

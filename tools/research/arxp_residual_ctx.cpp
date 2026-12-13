@@ -313,6 +313,9 @@ struct BaseIndex {
   std::unordered_map<uint32_t, uint32_t> defs;  // result ID -> first def
 };
 
+// Windows only need instruction boundaries. Gap prediction only needs
+// definitions. Keep each cache homogeneous across all its base lookups.
+template <bool Definitions>
 class BaseIndexCache {
  public:
   void Clear() { map_.clear(); }
@@ -322,7 +325,10 @@ class BaseIndexCache {
     BaseIndex& x = map_[b.key];
     out.Walked(Walk(b.body, b.body_words,
                     [&](const uint32_t* w, uint32_t n, uint32_t off) {
-                      x.starts.push_back(off);
+                      if constexpr (!Definitions) {
+                        x.starts.push_back(off);
+                        return;
+                      }
                       const arixv::InstructionDesc* d =
                           arixv::FindInstruction(w[0] & 0xffffu);
                       if (!d || !d->has_result) return;
@@ -370,7 +376,7 @@ class BaseWindowPolicy : public ContextPolicy {
 
  private:
   uint32_t k_;
-  BaseIndexCache cache_;
+  BaseIndexCache<false> cache_;
   std::vector<uint32_t> picked_;
 };
 
@@ -400,7 +406,7 @@ class GapDefsPolicy : public ContextPolicy {
   }
 
  private:
-  BaseIndexCache cache_;
+  BaseIndexCache<true> cache_;
   std::unordered_set<uint64_t> done_;
   std::vector<uint32_t> tmp_;
 };

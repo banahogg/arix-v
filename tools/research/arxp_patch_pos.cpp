@@ -343,10 +343,12 @@ class PosCoder {
         h.assign(size_t{in.base_max_id} + 1, 0);
         member_state_bytes_ += h.size();
       }
+    }
+    if (s_.ctx & kHistBlock) {
       std::vector<uint8_t>& hb = hb_[in.base_member];
       if (hb.empty()) {
         hb.assign(size_t{in.base_max_id} + 1, 0);
-        if (s_.ctx & kHistBlock) block_state_bytes += hb.size();
+        block_state_bytes += hb.size();
       }
       hb_cur_ = &hb;
     }
@@ -367,12 +369,13 @@ class PosCoder {
   uint32_t member_ = kNone, slot_ = 0;
   std::vector<std::vector<uint8_t>> hm_;
   std::unordered_map<uint32_t, std::vector<uint8_t>> hb_;
-  const std::vector<uint8_t>* hb_cur_ = nullptr;
+  std::vector<uint8_t>* hb_cur_ = nullptr;
   std::vector<uint64_t> tgt_;
   uint64_t member_state_bytes_ = 0;
   // Scratch.
   std::vector<uint8_t> patched_;
-  std::vector<uint32_t> idx_;
+  // Retain capacity between spans, never the logical contents.
+  std::vector<uint32_t> ids_, non_idx_, cold_sites_[4], cold_idx_[4];
 };
 
 // Codes ascending indices as γ0 skips (the index itself first, then the
@@ -396,7 +399,9 @@ void PosCoder::Span(C& c, const SpanInput& in, std::vector<uint32_t>* offs) {
   const uint32_t non_words = in.len - static_cast<uint32_t>(ns);
   // Encoder side: which sites are patched, and the other patches as
   // indices over the span's non-site words.
-  std::vector<uint32_t> id_idx, non_idx;
+  std::vector<uint32_t> id_idx;
+  auto& non_idx = non_idx_;
+  non_idx.clear();
   if (C::kEncoding) {
     size_t k = 0;
     for (uint32_t off : *offs) {
@@ -447,7 +452,8 @@ void PosCoder::Span(C& c, const SpanInput& in, std::vector<uint32_t>* offs) {
   }
 
   double& acc = field_bits[1];
-  std::vector<uint32_t> ids;  // patched site indices (decoded or given)
+  auto& ids = ids_;  // patched site indices (decoded or given)
+  ids.clear();
   // ID-site patches.
   if (s_.kind == Scheme::kOracleId) {
     ids = id_idx;  // free: not decodable, an optimistic bound
@@ -512,7 +518,10 @@ void PosCoder::Span(C& c, const SpanInput& in, std::vector<uint32_t>* offs) {
     }
     patched_.assign(ns, 0);
     if (C::kEncoding) for (uint32_t k : id_idx) patched_[k] = 1;
-    std::vector<uint32_t> cold_sites[4], cold_idx[4];
+    auto& cold_sites = cold_sites_;
+    auto& cold_idx = cold_idx_;
+    for (auto& list : cold_sites) list.clear();
+    for (auto& list : cold_idx) list.clear();
     int prev = -1;
     for (size_t i = 0; i < ns; ++i) {
       const uint8_t h = HistState(in.sites[i]);
@@ -539,7 +548,6 @@ void PosCoder::Span(C& c, const SpanInput& in, std::vector<uint32_t>* offs) {
       const uint32_t ncold = cold_sites[cls].empty() ? 0 : Sym(c, &acc, [&] {
         return U32(c, cold_[cls], static_cast<uint32_t>(cold_idx[cls].size()));
       });
-      if (!C::kEncoding) cold_idx[cls].clear();
       Sym(c, &acc, [&] {
         SkipList(c, cold_skip_[cls], &cold_idx[cls], ncold);
         return 0u;
@@ -561,7 +569,6 @@ void PosCoder::Span(C& c, const SpanInput& in, std::vector<uint32_t>* offs) {
                    return U32(c, nnon_, static_cast<uint32_t>(non_idx.size()));
                  });
   }
-  if (!C::kEncoding) non_idx.clear();
   Sym(c, &acc, [&] { SkipList(c, nonskip_, &non_idx, nnon); return 0u; });
   total_bits = field_bits[0] + field_bits[1] + field_bits[2];
 
@@ -594,13 +601,12 @@ void PosCoder::EndSpan(const SpanInput& in, const std::vector<uint32_t>& offs,
   }
   if (!History()) return;
   std::vector<uint8_t>& h = hm_[in.slot];
-  std::vector<uint8_t>& hb = hb_[in.base_member];
   size_t k = 0;
   for (const Site& st : in.sites) {
     while (k < offs.size() && offs[k] < st.rel) ++k;
     const uint8_t v = k < offs.size() && offs[k] == st.rel ? 2 : 1;
     if (st.base_value < h.size()) h[st.base_value] = v;
-    if (st.base_value < hb.size()) hb[st.base_value] = v;
+    if (hb_cur_ && st.base_value < hb_cur_->size()) (*hb_cur_)[st.base_value] = v;
   }
   history_updates += in.sites.size();
 }
