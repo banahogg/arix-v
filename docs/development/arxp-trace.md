@@ -369,3 +369,258 @@ coding.
   `setenv`, so it targets POSIX. Oracle costs are doubles from `log2`. They
   were deterministic across the builds tested, but cross-host equality is
   not guaranteed.
+
+## Repricing ID overrides after span selection
+
+The opt-in `remap-trade` experiment asks whether a base ID should have a
+point override or be patched at its uses. The production planner constructs
+remaps before refining copy spans. Replay holds the final spans, base slots,
+runs, layout, roots and literal streams fixed. It rebuilds three complete
+ARXP v2 packs. For each, the trace reader and the production decoder must
+reproduce the original modules byte for byte. The command streams, length
+varints and container header are re-encoded, so savings include framing.
+
+- **Runs only** removes every point override, adding patches as needed.
+- **Modal** sets each ID to its most frequent target word among inherited
+  sites in that member and base slot. Ties favor the run prediction, then
+  the lowest target word. This minimizes ID patch count for those spans
+  under a single mapping per slot. It can spend more bytes on overrides.
+- **Selected** prices the original member, runs only, and modal overrides
+  that remove at least 1, 2 or 3 patches relative to the run prediction.
+  Each candidate uses a copy of the current adaptive command models. The
+  cheapest member advances them. Later costs can change, so for each block
+  the replay keeps the shortest actual payload among this greedy result,
+  runs only, modal and the original. Ties favor the original. The choices
+  are already expressible in v2 and require no new signalling.
+
+Run from the repository root after building the research CLI. These are
+public bulk-only encodes with the default latency budget. The instruction
+oracle is for the separate residual-context comparison only.
+
+```bash
+set -e
+T=build/research/arixv_arxp_trace
+D=build/budget-71039d5
+mkdir -p "$D"
+for p in 1 8 16; do
+  for list in corpus/packs/*.list; do
+    f="$D/$(basename "$list" .list)-p$p"
+    "$T" capture --parallelism "$p" --oracle=inst -o "$f.arxt" -- "@$list"
+    "$T" replay "$f.arxt" --json \
+      --exp accounting,patch-learned,residual-context,remap-trade > "$f.jsonl"
+  done
+done
+python3 scripts/bench/arxp_budget.py "$D"/*.jsonl > "$D/budget.csv"
+```
+
+### Ten-pack results on 71039d5
+
+Totals weight packs by bytes. Positive numbers in the last three columns
+are actual bytes saved against the same frozen baseline.
+
+| P | Baseline bytes | Runs only | Modal | Selected |
+|---:|---:|---:|---:|---:|
+| 1 | 931,488 | −92,326 | 8,590 | 10,807 (1.16%) |
+| 8 | 1,082,995 | −93,307 | 10,775 | 13,664 (1.26%) |
+| 16 | 1,161,844 | −89,229 | 9,108 | 11,144 (0.96%) |
+
+At P=8, roots and residuals account for 28.47% and 32.08% of actual bytes.
+The adaptive command model assigns 12.15% to remaps, 7.64% to span commands,
+8.63% to patch positions (including presence and counts) and 9.31% to patch
+values. The remaining 1.71% includes base selection, headers, member kinds,
+block metadata, length fields and range-coder flush/rounding. The CSV groups
+these under `other`. Stored bytes are counted separately.
+
+Only 306 of 34,095 overrides had no final uses. The larger opportunity is
+changing which IDs receive overrides. At P=8, Xenia grows from 1,210 to
+3,519 overrides and saves 3,073 bytes. Wicked drops from 19,453 to 17,848
+and saves 8,440 bytes. Replaying `patch-learned` after selection reduces
+its estimated incremental saving from 7,000 to 3,354 bytes across the corpus.
+Score combined predictors on the rebuilt commands before adding savings.
+
+### Mapping scope and limits
+
+At P=8, 166,831 of 182,484 inherited-site patches are unavoidable given
+one target per base ID per slot, even with free mappings. Giving each copy
+span a free independent mapping reduces that count to 13,330. This is an
+oracle bound on counts, with no charge for signalling the new maps.
+A causal check starts from the transmitted table and predicts each ID
+using its last decoded occurrence in an earlier span of the same slot.
+It fixes 3,147 misses but breaks 76,411 previously correct predictions.
+Many departures from the usual mapping are temporary. A local predictor
+needs a way to recognize an exception before replacing a stable mapping.
+
+This is an offline search over frozen decisions. It repeats sorting and
+command coding, and does not measure production bake time, decode latency
+or changes to layout choice. The next encoder experiment should compare a
+single modal refit with the bounded search and remeasure layout decisions.
+
+### Combining a refit with another experiment
+
+`refit` exports the verified selected pack as a new trace with the original
+metadata nested under `parent`. It drops oracle records. Keep the original
+and refitted sets in separate directories with matching filenames.
+
+```bash
+R=build/refit-71039d5
+mkdir -p "$R"
+for f in "$D"/*.arxt; do
+  "$T" refit "$f" "$R/${f##*/}"
+done
+# POS is the patch-position research executable from 9cd1071.
+"$POS" --roundtrip "$D"/*.arxt > "$R/before.jsonl"
+"$POS" --roundtrip "$R"/*.arxt > "$R/after.jsonl"
+```
+
+Summing the same 30 cases across widths, the refit reduces actual bytes
+from 3,176,327 to 3,140,712. For each position scheme, sum the replay's
+`always_net_bytes` on the refitted traces, add the 35,615 actual bytes saved
+by refitting and divide by the original total. These are estimates for a
+hypothetical position coding. All decodable position schemes round-trip
+in isolation and the baseline reproduces the position fields on both sets.
+
+| Position coding | Estimated saving before refit (B) | After refit (B) | Combined vs original | Position binary decisions vs refitted v2 |
+|---|---:|---:|---:|---:|
+| `idskip` | 30,890 | 31,055 | 2.10% | 0.85× |
+| `hybrid/3+has:hm,prev,remap` | 60,486 | 59,804 | 3.00% | 0.84× |
+| `flags+has:hm,prev,remap,tgt` | 68,271 | 67,726 | 3.25% | 3.37× |
+
+The hybrid's incremental estimate stays positive on every refitted trace.
+Combined savings are 1.30% on Skia and Sascha HLSL (held out by the position
+study) and 1.00% across all eight packs other than Wicked and Xenia.
+The hybrid requires history updates and site classification. Counts of
+binary decisions alone cannot predict runtime.
+
+### Combining position and value estimates
+
+Use the position files above and the value study executable from `b863c58`.
+The paired summary requires Python 3.9+ and checks that the programs agree
+on pack sizes, patch counts and ID patch counts, as well as checking their
+round-trip results and the position baseline.
+
+```bash
+"$VAL" --json --verify-roundtrip "$D"/*.arxt > "$R/value-before.jsonl"
+"$VAL" --json --verify-roundtrip "$R"/*.arxt > "$R/value-after.jsonl"
+python3 scripts/bench/arxp_patch_joint.py "$R" > "$R/joint.csv"
+```
+
+For a combined design, decode positions first and merge ID and non-ID
+positions into word order. Decode values at those offsets, processing
+intervening unpatched ID sites in order. Publish position history for the
+next span only after the current span is complete. The two studies price
+distinct symbols, use separate probability models and see the same final
+words. Both alternatives charge their own mode bits. The following sums
+use independent estimates of command-length varint changes. A combined
+range stream could round differently or cross a different length boundary.
+
+| Value predictor | Value savings before refit (B) | After refit (B) | Refit + hybrid positions + values | Skia and Sascha HLSL |
+|---|---:|---:|---:|---:|
+| No cache | 74,123 | 66,639 | 5.10% | 1.65% |
+| Patch-only cache | 103,807 | 88,595 | 5.79% | 2.12% |
+| Tier 1 | 111,413 | 93,427 | 5.95% | 2.45% |
+| Tier 2 | 113,263 | 95,014 | 6.00% | 2.31% |
+
+Percentages divide total savings by original bytes. The Tier 1 combination
+estimates 5.71%, 6.98% and 5.17% at P=1, 8 and 16. Across the eight packs
+excluding Wicked and Xenia it estimates 1.80%. Tier 1 avoids Tier 2's
+literal history but writes the value cache for copied ID sites. The
+patch-only variant avoids those cache writes while still tracking literal
+IDs and visiting copied sites. Compare actual decoder costs before choosing.
+Only the refit was measured as a complete pack. The two experimental
+coders round-tripped separately and the planner did not see their prices.
+
+### Adding residual context
+
+Use the residual study executable from `6ffe105` as `CTX`. Recompute
+instruction costs on the refitted packs because the export omits oracle
+data. The following commands use the trace CLI in `T` and the paired
+results in `R` from the sections above.
+
+```bash
+mkdir -p "$R/inst"
+for f in "$R"/*.arxt; do
+  out="$R/inst/${f##*/}"
+  "$T" extract "$f" "$out.pack"
+  "$T" capture -o "$out" --oracle=inst --pack "$out.pack"
+done
+"$CTX" --policies bwindow1,bwindow4,decl-dedup+bwindow8 \
+  --orders member --no-oracle "$R"/inst/*.arxt > "$R/residual.jsonl"
+python3 scripts/bench/arxp_joint_context.py "$R" > "$R/context.csv"
+```
+
+Member order requires the decoder to finish the member's copies before
+resuming its literals. Hybrid position history uses earlier copies. Tier 1
+uses copied sites and patches in word order, with no literal history.
+The no-cache, patch-only and Tier 2 value experiments use earlier literal
+IDs, which may still be unavailable. Exclude those combinations until a
+different schedule or an ablation is tested.
+
+| Context before a literal | Additional estimated bytes saved | Combined | Skia and Sascha HLSL | Excluding Wicked and Xenia | Observed / baseline ARX2 instructions |
+|---|---:|---:|---:|---:|---:|
+| Last copied instruction | 73,620 | 8.26% | 5.65% | 4.02% | 4.6% |
+| Last four | 131,394 | 10.08% | 8.23% | 5.89% | 17.0% |
+| Deduplicated declarations and last eight | 225,018 | 13.03% | 11.85% | 8.02% | 60.3% |
+
+The combined column sums the exact refit saving and the net estimates for
+hybrid positions, Tier 1 values and residual context on the same refitted
+trace, divided by original bytes across all 30 cases. All 90 context
+replays reproduced the baseline costs without dropped or rejected context
+or parse mismatches. Only the refit is a complete pack. Separate framing
+estimates can disagree at length boundaries. The instruction ratio excludes
+header walks, history updates and other scheduling costs. It does not
+measure latency. A real decoder must support suspending the residual stream
+and keeping its model state alive across members.
+
+### Remap coding and non-ID patch lookups
+
+The sparse remap schemes in `0f7dfae` preserve inherited ID lookups. Tier 1
+also probes the table for a patched non-ID word whose base value fits the
+table. An unused entry can change a candidate or its escape anchor.
+For the joint estimate, add each such base word to the slot's active set
+in `CollectMemberSpans` before sorting. Use this set only in the encoder and
+for post-decode verification. Keeping the original ID-only rank alphabet
+with this stronger contract failed a real range-coder round trip on 23 of
+30 refitted traces. This failure concerns the new contract.
+
+Two alternatives passed all 30 cases for both sparse schemes. Disabling
+base ranks costs about 0.19 percentage points for the one-candidate prior.
+Instead, in `ComputeBaseDistinct`, scan every word of the already decoded
+base body, keeping distinct values below `max_id + 1`. This covers every
+possible probe without revealing future patch positions. It increases
+words scanned from 10.27M to 18.86M. The two full-table schemes require
+neither change.
+
+With `RM` built from the original study and `WIDE` built with both changes,
+use the refitted traces and the paired files generated above.
+
+```bash
+for dir in remap wide; do
+  mkdir -p "$R/$dir"
+  tool=$RM
+  modes=remap-local-exact,remap-prior-exact-block
+  if [ "$dir" = wide ]; then
+    tool=$WIDE
+    modes=remap-prior-s1s2-rmonly,remap-prior-s1s2-1cand
+  fi
+  for f in "$R"/*.arxt; do
+    dest="$R/$dir/${f##*/}"
+    "$tool" replay "$f" --exp "$modes" --json > "$dest.jsonl"
+    "$tool" roundtrip "$f" --exp "$modes" > "$dest.log" 2>&1
+  done
+done
+python3 scripts/bench/arxp_joint_remap.py "$R" > "$R/combined.csv"
+```
+
+| Remap option | Additional estimated bytes saved | Combined, four instructions | Combined, declarations + eight |
+|---|---:|---:|---:|
+| Local exact | 10,503 | 10.41% | 13.36% |
+| Block prior exact | 17,472 | 10.63% | 13.58% |
+| Wide ranks, remap history | 34,742 | 11.18% | 14.12% |
+| Wide ranks, one candidate | 38,654 | 11.30% | 14.25% |
+
+The last row estimates 8.85% and 12.46% respectively on Skia and Sascha
+HLSL. Excluding Wicked and Xenia gives 6.78% and 8.90%. These are additive
+model estimates on identical frozen decisions with independent framing
+charges. They do not measure a joint bitstream or wall-clock performance.
+For a first prototype, local exact avoids graph history and stage-1
+publication. Compare its actual cost with the wide-rank prior separately.

@@ -7,6 +7,7 @@
 //   arixv_arxp_trace capture -o OUT.arxt [encode options] [--oracle=MODE]
 //                            -- FILE... | @LIST
 //   arixv_arxp_trace capture -o OUT.arxt --pack IN.arxp [--oracle=MODE]
+//   arixv_arxp_trace refit TRACE.arxt OUT.arxt
 //   arixv_arxp_trace report  TRACE.arxt
 //   arixv_arxp_trace replay  TRACE.arxt [--exp NAME[,NAME...]] [--json]
 //   arixv_arxp_trace jsonl   TRACE.arxt
@@ -63,11 +64,12 @@ int Usage() {
       "      [--span-plan auto|legacy|size|tw4|fast|fast-accept]\n"
       "      [--oracle=none|standalone|inst] -- FILE... | @LIST\n"
       "  arixv_arxp_trace capture -o OUT.arxt --pack IN.arxp [--oracle=...]\n"
+      "  arixv_arxp_trace refit TRACE.arxt OUT.arxt\n"
       "  arixv_arxp_trace report TRACE.arxt\n"
       "  arixv_arxp_trace replay TRACE.arxt [--exp NAME,...] [--json]\n"
       "  arixv_arxp_trace jsonl TRACE.arxt\n"
       "  arixv_arxp_trace extract TRACE.arxt OUT.arxp\n"
-      "experiments:");
+      "experiments: remap-trade (opt-in)");
   for (const std::string& n : arixv_trace::ExperimentNames()) {
     std::fprintf(stderr, " %s", n.c_str());
   }
@@ -284,6 +286,17 @@ int main(int argc, char** argv) {
   if (argc < 3) return Usage();
   Trace t;
   if (!Load(argv[2], &t)) return 1;
+  if (cmd == "refit") {
+    if (argc != 4 || std::strcmp(argv[2], argv[3]) == 0) return Usage();
+    Trace refitted;
+    if (!arixv_trace::RefitOverrides(t, &refitted) ||
+        !arixv_trace::Reconcile(refitted).ok ||
+        !WriteFile(argv[3], arixv_trace::Serialize(refitted))) {
+      std::fprintf(stderr, "failed to create refitted trace %s\n", argv[3]);
+      return 1;
+    }
+    return 0;
+  }
   if (cmd == "report" || cmd == "replay") {
     std::vector<std::string> exps;
     bool json = false;

@@ -412,7 +412,11 @@ struct Report {
   std::vector<std::string> notes;
 };
 // Registered experiments: accounting, fields, patch-null, patch-learned,
-// id-sites, residual-context. Unknown names return false.
+// id-sites, residual-context. The more expensive remap-trade experiment
+// is opt-in and omitted from ExperimentNames(). Unknown names return false.
+// Export the verified selected pack from remap-trade for downstream
+// experiments. The resulting trace has no oracle records.
+bool RefitOverrides(const Trace& t, Trace* refitted);
 bool RunExperiment(const Trace& t, const std::string& name, Report* out);
 std::vector<std::string> ExperimentNames();
 std::string ReportText(const Report& r, uint64_t pack_bytes);

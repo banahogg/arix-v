@@ -432,6 +432,25 @@ void CheckTrace(const tr::Trace& t, const char* what) {
       }
       return false;
     };
+    tr::Report trade;
+    CHECK(tr::RunExperiment(t, "remap-trade", &trade));
+    double minimum, local, modal, selected;
+    CHECK(value(trade, "min_id_patches", &minimum));
+    CHECK(value(trade, "min_span_id_patches", &local));
+    CHECK(value(trade, "modal.patches", &modal));
+    CHECK(value(trade, "selected.pack", &selected));
+    CHECK(local <= minimum && minimum <= ls.id_patches);
+    CHECK(modal == ls.patches - ls.id_patches + minimum);
+    CHECK(selected <= t.pack.size());
+    tr::Trace refitted;
+    CHECK(tr::RefitOverrides(t, &refitted));
+    CHECK(refitted.pack.size() == selected && refitted.modules == t.modules);
+    CHECK(!refitted.oracle.have_standalone && tr::Reconcile(refitted).ok);
+    double fixed, broken;
+    CHECK(value(trade, "last_fixed", &fixed));
+    CHECK(value(trade, "last_broken", &broken));
+    CHECK(fixed <= ls.id_patches);
+    CHECK(ls.id_patches - fixed + broken >= local);
     tr::Report rn, rl;
     CHECK(tr::RunExperiment(t, "patch-null", &rn));
     CHECK(tr::RunExperiment(t, "patch-learned", &rl));

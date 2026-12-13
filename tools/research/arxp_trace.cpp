@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "arixv/arixv.h"
+#include "pack.h"
 #include "pack_bulk.h"
 #include "range_coder.h"
 #ifdef ARIXV_RESEARCH_INST_COST
@@ -1378,6 +1379,8 @@ void Row(Report* r, const std::string& name, CostKind k, double v,
   r->rows.push_back({name, k, v, unit});
 }
 
+#include "arxp_remap_trade.inc"
+
 void Accounting(const Trace& t, Report* out) {
   const Reconciliation rc = Reconcile(t);
   Row(out, "pack", CostKind::kActualBytes, static_cast<double>(rc.pack_bytes), "bytes");
@@ -1607,6 +1610,11 @@ void ResidualContext(const Trace& t, Report* out) {
 
 }  // namespace
 
+bool RefitOverrides(const Trace& t, Trace* refitted) {
+  Report report;
+  return trade::Run(t, &report, refitted);
+}
+
 std::vector<std::string> ExperimentNames() {
   return {"accounting", "fields", "patch-null", "patch-learned", "id-sites",
           "residual-context"};
@@ -1627,6 +1635,8 @@ bool RunExperiment(const Trace& t, const std::string& name, Report* out) {
     PatchExperiment(t, *p, /*format_option=*/true, out);
   } else if (name == "id-sites") {
     IdSites(t, out);
+  } else if (name == "remap-trade") {
+    return trade::Run(t, out);
   } else if (name == "residual-context") {
     ResidualContext(t, out);
   } else {
