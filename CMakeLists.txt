@@ -583,6 +583,23 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
     target_link_libraries(arxp_trace_test PRIVATE arixv_internal)
     target_link_libraries(arxp_trace_oracle_test PRIVATE
       arixv_internal_research_cost)
+
+    # Patch-position experiment (docs/development/arxp-patch-positions.md).
+    add_executable(arixv_arxp_patch_pos tools/research/arxp_patch_pos_main.cpp
+      tools/research/arxp_patch_pos.cpp tools/research/arxp_trace.cpp)
+    add_executable(arxp_patch_pos_test tests/arxp_patch_pos_test.cpp
+      tools/research/arxp_patch_pos.cpp tools/research/arxp_trace.cpp)
+    foreach(_pp arixv_arxp_patch_pos arxp_patch_pos_test)
+      arixv_apply_compile_options(${_pp})
+      target_include_directories(${_pp} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/research
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      target_link_libraries(${_pp} PRIVATE arixv_internal)
+    endforeach()
+    if(ARIXV_BUILD_TESTS)
+      add_test(NAME arxp_patch_pos_test COMMAND arxp_patch_pos_test
+        --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+    endif()
   endif()
 
   if(ARIXV_BUILD_LIBFUZZER)
