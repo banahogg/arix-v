@@ -243,9 +243,11 @@ class DeclPolicy : public ContextPolicy {
       }
       if (!synced || next < sp.at) next = sp.at;
       synced = true;
-      const uint32_t* p = sp.words + (next - sp.at);
-      const uint32_t* const p_end = sp.words + sp.len;
-      while (p < p_end) {
+      // A header can skip over one or more adjacent spans. Keep that
+      // distance as a word offset, never a pointer outside this copy.
+      const uint32_t end = sp.at + sp.len;
+      while (next < end) {
+        const uint32_t* p = sp.words + (next - sp.at);
         const uint32_t w0 = *p;
         const uint32_t wc = w0 >> 16;
 #ifndef ARIXV_JOINT_BENCH
@@ -257,14 +259,13 @@ class DeclPolicy : public ContextPolicy {
             op < DeclOpcodeTable::kFastMax ? decl_tbl[op] : SlowDeclInfo(op);
         if ((info & check_mask) != 0) {
           if (op == kOpFunction) return;
-          if (wc <= static_cast<uint32_t>(p_end - p) &&
+          if (wc <= end - next &&
               Fresh(p, wc, info >> 2)) {
             out.Add(first_literal, p, wc);
           }
         }
-        p += wc;
+        next += wc;
       }
-      next = sp.at + static_cast<uint32_t>(p - sp.words);
     }
   }
 
