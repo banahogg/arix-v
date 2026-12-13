@@ -285,6 +285,30 @@ matched `build/live/confirm.csv` on both hosts.
 - On `wicked-p8` (~52% of P=8 wall time on Jetson), bit-exact observation of
   copied instructions (`decl-dedup+bwindow8`, ~87k observed instructions,
   ~245M Ir in Callgrind) plus Tier-1 patch decoding accounts for virtually all
-  remaining overhead over v2. Further reduction on ARM without changing the
-  compressed stream would require either reducing the observation policy's
-  instruction volume (a format/ratio change) or tighter LTO/PGO builds.
+  remaining overhead over v2.
+
+### Follow-up verification
+
+The P=8 repeat used the five-mode rotation, 11 timed runs on Ryzen with
+eight workers and seven on Jetson with four. All 150 x86 size, hash and
+fallback records across P=1, 8 and 16 matched the original sweep. The
+Jetson repeat checked all 50 P=8 cases. A separate comparison of the
+standalone encoder against c7d326e found matching status, size and output
+hash on 53,356 inputs, including deterministic byte mutations.
+
+Two trials with just v2 and rich-local in rotation did not justify changes.
+
+- Delaying ID derivation until a stage-2 member was used as a base took
+  50.46 vs 50.10 ms on Ryzen and 326.63 vs 303.07 ms on Jetson. Retaining
+  the span descriptions for deferred processing also costs memory.
+- On Jetson, GCC 9.4 with `-O3 -flto=3 -mcpu=native` took 324.60 and
+  299.98 ms against 284.24 and 263.45 ms with the standard build. The
+  two builds ran in reverse order on the second pass. These two-mode
+  runs had different timing from the five-mode sweep and are reported
+  separately. Neither experiment establishes a lower bound on latency.
+
+| Five-mode P=8 repeat | v2 ms | Rich-local ms | Ratio |
+|:--|--:|--:|--:|
+| Ryzen | 35.16 | 50.07 | 1.42× |
+| Jetson after build | 166.33 | 274.19 | 1.65× |
+| Jetson warmed | 160.56 | 259.91 | 1.62× |
