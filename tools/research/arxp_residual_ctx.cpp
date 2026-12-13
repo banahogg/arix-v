@@ -68,13 +68,65 @@ uint64_t Walk(const uint32_t* w, uint32_t n, F&& f) {
   return h;
 }
 
-bool IsDecl(uint16_t opcode, bool types_only) {
-  if (types_only && opcode == kOpVariable) return false;
+// Fast lookup table for core opcodes < 512:
+// bit 0: IsDecl(op, false), bit 1: IsDecl(op, true), bits 2..3: result_pos (0/1/2).
+struct DeclOpcodeTable {
+  static constexpr uint16_t kFastMax = 512;
+  uint8_t info[kFastMax]{};
+  DeclOpcodeTable() {
+    const uint16_t n = arixv::NumCoreInstructions();
+    for (uint16_t i = 0; i < n; ++i) {
+      const arixv::InstructionDesc& d = arixv::GetCoreInstruction(i);
+      if (d.opcode >= kFastMax) continue;
+      uint8_t v = 0;
+      const bool decl =
+          d.section ==
+              static_cast<uint8_t>(arixv::Section::kTypesConstantsVars) ||
+          d.section == static_cast<uint8_t>(arixv::Section::kExtInstImports);
+      if (decl) {
+        v |= 1u;
+        if (d.opcode != kOpVariable) v |= 2u;
+      }
+      if (d.has_result) {
+        v |= static_cast<uint8_t>((d.has_result_type ? 2u : 1u) << 2);
+      }
+      if (d.opcode == kOpFunction) v |= 0x80u;
+      info[d.opcode] = v;
+    }
+  }
+};
+
+const DeclOpcodeTable& GetDeclOpcodeTable() {
+  static const DeclOpcodeTable tbl;
+  return tbl;
+}
+
+ARIXV_NOINLINE uint8_t SlowDeclInfo(uint16_t opcode) {
   const arixv::InstructionDesc* d = arixv::FindInstruction(opcode);
-  if (!d) return false;
-  return d->section ==
-             static_cast<uint8_t>(arixv::Section::kTypesConstantsVars) ||
-         d->section == static_cast<uint8_t>(arixv::Section::kExtInstImports);
+  if (!d) return 0;
+  uint8_t v = 0;
+  const bool decl =
+      d->section ==
+          static_cast<uint8_t>(arixv::Section::kTypesConstantsVars) ||
+      d->section == static_cast<uint8_t>(arixv::Section::kExtInstImports);
+  if (decl) {
+    v |= 1u;
+    if (opcode != kOpVariable) v |= 2u;
+  }
+  if (d->has_result) {
+    v |= static_cast<uint8_t>((d->has_result_type ? 2u : 1u) << 2);
+  }
+  return v;
+}
+
+uint8_t FastDeclInfo(uint16_t opcode) {
+  const auto& tbl = GetDeclOpcodeTable();
+  if (opcode < DeclOpcodeTable::kFastMax) return tbl.info[opcode];
+  return SlowDeclInfo(opcode);
+}
+
+bool IsDecl(uint16_t opcode, bool types_only) {
+  return (FastDeclInfo(opcode) & (types_only ? 2u : 1u)) != 0;
 }
 
 // Copies instruction words and remaps the base ID positions among them.
@@ -155,62 +207,118 @@ class WindowPolicy : public ContextPolicy {
 class DeclPolicy : public ContextPolicy {
  public:
   DeclPolicy(bool types_only, bool dedup)
-      : types_only_(types_only), dedup_(dedup) {}
+      : types_only_(types_only), dedup_(dedup) {
+    if (dedup_) {
+      last_tag_.assign(1024, 0);
+      last_hash_.resize(1024);
+    }
+  }
   std::string Name() const override {
     return std::string(types_only_ ? "decl-types" : "decl") +
            (dedup_ ? "-dedup" : "");
   }
-  void BeginBlock(uint32_t) override { last_.clear(); }
+  void BeginBlock(uint32_t) override {
+    last_hi_.clear();
+    if (++gen_ == 0) {
+      std::fill(last_tag_.begin(), last_tag_.end(), 0u);
+      gen_ = 1;
+    }
+  }
   void Context(const MemberView& m, ContextSink& out) override {
     uint32_t first_literal = kNone;
     for (uint32_t s = 0; s < m.num_spans && first_literal == kNone; ++s) {
       if (!m.spans[s].copy) first_literal = s;
     }
     if (first_literal == kNone) return;
+    const uint8_t* const decl_tbl = GetDeclOpcodeTable().info;
+    const uint8_t decl_mask = types_only_ ? 2u : 1u;
+    const uint8_t check_mask = static_cast<uint8_t>(decl_mask | 0x80u);
     uint32_t next = 0;  // next instruction start (body word)
     bool synced = true;
     for (uint32_t s = 0; s < m.num_spans; ++s) {
       const SpanView& sp = m.spans[s];
-      const uint32_t end = sp.at + sp.len;
       if (!sp.copy || !sp.available) {
         synced = false;
         continue;
       }
       if (!synced || next < sp.at) next = sp.at;
       synced = true;
-      while (next < end) {
-        const uint32_t* w = sp.words + (next - sp.at);
-        const uint32_t wc = w[0] >> 16;
+      const uint32_t* p = sp.words + (next - sp.at);
+      const uint32_t* const p_end = sp.words + sp.len;
+      while (p < p_end) {
+        const uint32_t w0 = *p;
+        const uint32_t wc = w0 >> 16;
+#ifndef ARIXV_JOINT_BENCH
         out.Walked(1);
+#endif
         if (wc == 0) return;
-        const uint16_t op = static_cast<uint16_t>(w[0] & 0xffffu);
-        if (op == kOpFunction) return;
-        if (wc <= end - next && IsDecl(op, types_only_) && Fresh(w, wc)) {
-          out.Add(first_literal, w, wc);
+        const uint16_t op = static_cast<uint16_t>(w0 & 0xffffu);
+        const uint8_t info =
+            op < DeclOpcodeTable::kFastMax ? decl_tbl[op] : SlowDeclInfo(op);
+        if ((info & check_mask) != 0) {
+          if (op == kOpFunction) return;
+          if (wc <= static_cast<uint32_t>(p_end - p) &&
+              Fresh(p, wc, info >> 2)) {
+            out.Add(first_literal, p, wc);
+          }
         }
-        next += wc;
+        p += wc;
       }
+      next = sp.at + static_cast<uint32_t>(p - sp.words);
     }
   }
 
  private:
+  static constexpr uint32_t kFastIdCap = 65536u;
   // dedup: skip a declaration whose words equal the last one this policy
   // injected for the same result ID in this block (the model has seen it;
   // the residual may have redefined the ID since, which only costs ratio).
-  bool Fresh(const uint32_t* w, uint32_t wc) {
+  ARIXV_FORCE_INLINE bool Fresh(const uint32_t* w, uint32_t wc, uint32_t rp) {
     if (!dedup_) return true;
-    const arixv::InstructionDesc* d = arixv::FindInstruction(w[0] & 0xffffu);
-    const uint32_t rp = d && d->has_result ? (d->has_result_type ? 2 : 1) : 0;
     if (rp == 0 || rp >= wc) return true;
     uint64_t h = 0xcbf29ce484222325ull;
-    for (uint32_t i = 0; i < wc; ++i) h = (h ^ w[i]) * 0x100000001b3ull;
-    auto it = last_.find(w[rp]);
-    if (it != last_.end() && it->second == h) return false;
-    last_[w[rp]] = h;
+    if (wc == 4) {
+      h = (h ^ w[0]) * 0x100000001b3ull;
+      h = (h ^ w[1]) * 0x100000001b3ull;
+      h = (h ^ w[2]) * 0x100000001b3ull;
+      h = (h ^ w[3]) * 0x100000001b3ull;
+    } else if (wc == 3) {
+      h = (h ^ w[0]) * 0x100000001b3ull;
+      h = (h ^ w[1]) * 0x100000001b3ull;
+      h = (h ^ w[2]) * 0x100000001b3ull;
+    } else {
+      for (uint32_t i = 0; i < wc; ++i) h = (h ^ w[i]) * 0x100000001b3ull;
+    }
+    const uint32_t id = w[rp];
+    if (id < kFastIdCap) {
+      if (id >= last_tag_.size()) {
+        GrowFast(id);
+      }
+      if (last_tag_[id] == gen_ && last_hash_[id] == h) return false;
+      last_tag_[id] = gen_;
+      last_hash_[id] = h;
+      return true;
+    }
+    return FreshHi(id, h);
+  }
+  ARIXV_NOINLINE void GrowFast(uint32_t id) {
+    size_t n = std::max<size_t>(256, last_tag_.size());
+    while (n <= id) n *= 2;
+    if (n > kFastIdCap) n = kFastIdCap;
+    last_tag_.resize(n, 0);
+    last_hash_.resize(n);
+  }
+  ARIXV_NOINLINE bool FreshHi(uint32_t id, uint64_t h) {
+    auto it = last_hi_.find(id);
+    if (it != last_hi_.end() && it->second == h) return false;
+    last_hi_[id] = h;
     return true;
   }
   bool types_only_, dedup_;
-  std::unordered_map<uint32_t, uint64_t> last_;
+  uint32_t gen_ = 1;
+  std::vector<uint32_t> last_tag_;
+  std::vector<uint64_t> last_hash_;
+  std::unordered_map<uint32_t, uint64_t> last_hi_;
 };
 
 class BaseDeclPolicy : public ContextPolicy {
@@ -311,6 +419,8 @@ class BaseGapPolicy : public ContextPolicy {
 struct BaseIndex {
   std::vector<uint32_t> starts;
   std::unordered_map<uint32_t, uint32_t> defs;  // result ID -> first def
+  uint32_t walked_pos = 0;
+  bool done = false;
 };
 
 // Windows only need instruction boundaries. Gap prediction only needs
@@ -318,11 +428,23 @@ struct BaseIndex {
 template <bool Definitions>
 class BaseIndexCache {
  public:
-  void Clear() { map_.clear(); }
+  void Clear() {
+    map_.clear();
+    last_key_ = kNone;
+    last_val_ = nullptr;
+  }
   const BaseIndex& Get(const BaseView& b, ContextSink& out) {
+    if (b.key == last_key_ && last_val_ != nullptr) return *last_val_;
     auto it = map_.find(b.key);
-    if (it != map_.end()) return it->second;
+    if (it != map_.end()) {
+      last_key_ = b.key;
+      last_val_ = &it->second;
+      return it->second;
+    }
     BaseIndex& x = map_[b.key];
+    if constexpr (!Definitions) {
+      x.starts.reserve(b.body_words / 4 + 16);
+    }
     out.Walked(Walk(b.body, b.body_words,
                     [&](const uint32_t* w, uint32_t n, uint32_t off) {
                       if constexpr (!Definitions) {
@@ -335,11 +457,52 @@ class BaseIndexCache {
                       const uint32_t rp = d->has_result_type ? 2 : 1;
                       if (rp < n) x.defs.emplace(w[rp], off);
                     }));
+    x.done = true;
+    last_key_ = b.key;
+    last_val_ = &x;
     return x;
   }
+#ifdef ARIXV_JOINT_BENCH
+  const BaseIndex& GetUntil(const BaseView& b, uint32_t limit) {
+    static_assert(!Definitions, "GetUntil is only for instruction starts");
+    BaseIndex* xp = nullptr;
+    if (b.key == last_key_ && last_val_ != nullptr) {
+      xp = last_val_;
+    } else {
+      auto r = map_.try_emplace(b.key);
+      xp = &r.first->second;
+      if (r.second) {
+        xp->starts.reserve(std::min<uint32_t>(b.body_words, limit) / 4 + 16);
+      }
+      last_key_ = b.key;
+      last_val_ = xp;
+    }
+    BaseIndex& x = *xp;
+    if (!x.done && x.walked_pos < limit) {
+      const uint32_t* const w = b.body;
+      const uint32_t n = b.body_words;
+      const uint32_t stop = limit < n ? limit : n;
+      uint32_t p = x.walked_pos;
+      while (p < stop) {
+        const uint32_t wc = w[p] >> 16;
+        if (wc - 1u >= n - p) {
+          x.done = true;
+          break;
+        }
+        x.starts.push_back(p);
+        p += wc;
+      }
+      x.walked_pos = p;
+      if (p >= n) x.done = true;
+    }
+    return x;
+  }
+#endif
 
  private:
   std::unordered_map<uint32_t, BaseIndex> map_;
+  uint32_t last_key_ = kNone;
+  BaseIndex* last_val_ = nullptr;
 };
 
 // The last k instructions of the copy span right before each literal span,
@@ -356,20 +519,52 @@ class BaseWindowPolicy : public ContextPolicy {
       if (m.spans[s].copy || !p.copy || !p.available) continue;
       const BaseView& b = m.bases[p.slot];
       if (!b.available) continue;
-      const BaseIndex& x = cache_.Get(b, out);
       const uint32_t end = p.src + p.len;
-      auto it = std::lower_bound(x.starts.begin(), x.starts.end(), end);
-      picked_.clear();
-      while (it != x.starts.begin() && picked_.size() < k_) {
-        --it;
-        if (*it < p.src) break;
-        const uint32_t rel = *it - p.src;
-        const uint32_t wc = p.words[rel] >> 16;
-        if (wc == 0 || wc > p.len - rel) continue;
-        picked_.push_back(rel);
+      const uint32_t* sbeg = nullptr;
+      const uint32_t* send = nullptr;
+#ifdef ARIXV_JOINT_BENCH
+      if (b.inst_starts != nullptr) {
+        sbeg = b.inst_starts;
+        send = b.inst_starts + b.num_inst_starts;
+      } else {
+        const BaseIndex& x = cache_.GetUntil(b, end);
+        sbeg = x.starts.data();
+        send = sbeg + x.starts.size();
       }
-      for (auto r = picked_.rbegin(); r != picked_.rend(); ++r) {
-        out.Add(s, p.words + *r, p.words[*r] >> 16);
+#else
+      const BaseIndex& x = cache_.Get(b, out);
+      sbeg = x.starts.data();
+      send = sbeg + x.starts.size();
+#endif
+      const uint32_t* it = std::lower_bound(sbeg, send, end);
+      if (k_ <= 16) {
+        uint32_t picked_buf[16];
+        uint32_t npicked = 0;
+        while (it != sbeg && npicked < k_) {
+          --it;
+          if (*it < p.src) break;
+          const uint32_t rel = *it - p.src;
+          const uint32_t wc = p.words[rel] >> 16;
+          if (wc == 0 || wc > p.len - rel) continue;
+          picked_buf[npicked++] = rel;
+        }
+        while (npicked > 0) {
+          const uint32_t rel = picked_buf[--npicked];
+          out.Add(s, p.words + rel, p.words[rel] >> 16);
+        }
+      } else {
+        picked_.clear();
+        while (it != sbeg && picked_.size() < k_) {
+          --it;
+          if (*it < p.src) break;
+          const uint32_t rel = *it - p.src;
+          const uint32_t wc = p.words[rel] >> 16;
+          if (wc == 0 || wc > p.len - rel) continue;
+          picked_.push_back(rel);
+        }
+        for (auto r = picked_.rbegin(); r != picked_.rend(); ++r) {
+          out.Add(s, p.words + *r, p.words[*r] >> 16);
+        }
       }
     }
   }

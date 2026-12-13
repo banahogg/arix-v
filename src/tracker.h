@@ -75,18 +75,46 @@ class RecencyList {
  public:
   explicit RecencyList(int cap = kRankListCap) : cap_(cap) {}
   // Rank of id (0 = most recent), or -1 if absent.
-  int Find(uint32_t id) const;
+  ARIXV_FORCE_INLINE int Find(uint32_t id) const {
+    if (size_ == 0) {
+      return -1;
+    }
+    if (items_[0] == id) {
+      return 0;
+    }
+    return FindSlow(id);
+  }
   // Move-to-front (inserting if absent, evicting the oldest past cap).
-  void Touch(uint32_t id);
+  ARIXV_FORCE_INLINE void Touch(uint32_t id) {
+    if (size_ > 0 && items_[0] == id) {
+      return;
+    }
+    TouchSlow(id);
+  }
   // Moves old_id's entry to the front holding `id`; if old_id is absent,
   // inserts id at the front without checking whether it is already listed.
-  void Replace(uint32_t old_id, uint32_t id);
+  ARIXV_FORCE_INLINE void Replace(uint32_t old_id, uint32_t id) {
+    if (size_ > 0 && items_[0] == old_id) {
+      items_[0] = id;
+      return;
+    }
+    ReplaceSlow(old_id, id);
+  }
+  // Moves known slot `rank` (0 <= rank < size_) to front without searching.
+  void MoveToFront(int rank);
+  // Inserts `id` (known absent from the list) at front without searching.
+  void InsertFront(uint32_t id);
+  // Replaces known slot `rank` (0 <= rank < size_) with `id` and moves to front.
+  void ReplaceAt(int rank, uint32_t id);
   void Remove(uint32_t id);
   int size() const { return size_; }
   uint32_t at(int rank) const { return items_[static_cast<size_t>(rank)]; }
   void Clear() { size_ = 0; }
 
  private:
+  int FindSlow(uint32_t id) const;
+  void TouchSlow(uint32_t id);
+  void ReplaceSlow(uint32_t old_id, uint32_t id);
   // Bit i set iff live entry i equals id.
   uint32_t MatchMask(uint32_t id) const;
   // Writes id at slot 0 after moving slots [0, last) up by one.
@@ -113,12 +141,17 @@ class Tracker {
     kCount,
   };
 
+  // Bit flags in IdInfo::flags.
+  static constexpr uint8_t kFlagDefined = 1u;        // result ID has been seen
+  static constexpr uint8_t kFlagTrackedStruct = 2u;  // ID is in struct_types_
+  static constexpr uint8_t kFlagForwardRef = 4u;     // ID was added to forward_refs_
+
   // A plain aggregate: IdInfo{} (all zero) is the default — kUnknown, not
   // defined, kOther, width 0, no ext set — which lets the ID map allocate its
   // value array uninitialized. Always create one with IdInfo{}.
   struct IdInfo {
     IdKind kind;
-    bool defined;   // result ID has been seen
+    uint8_t flags;  // kFlagDefined | kFlagTrackedStruct
     // For kind==kType: what type this ID declares.
     TypeClass type_class;
     // Discriminated by kind and type_class:
@@ -176,7 +209,24 @@ class Tracker {
   uint32_t instruction_index() const { return instruction_index_; }
 
   // Null if the ID was never seen (neither defined nor referenced).
-  const IdInfo* Find(uint32_t id) const;
+  ARIXV_FORCE_INLINE const IdInfo* Find(uint32_t id) const {
+    return ids_.Find(id);
+  }
+
+  // Smallest never-seen ID in [prev_result_id + 1, prev_result_id + kResultScanCap],
+  // stopping before 0 on wrap, or prev_result_id + 1 if all are seen.
+  ARIXV_FORCE_INLINE uint32_t PredictNextResultId(uint32_t prev_result_id) const {
+    const uint32_t start = prev_result_id + 1;
+    if (start == 0 || start > max_seen_id_) {
+      return start;
+    }
+    if constexpr (kResultScanCap <= 64) {
+      if (start <= IdMap::kSeenBitsetCap - static_cast<uint32_t>(kResultScanCap)) {
+        return ids_.FindFirstUnseenInWindow(start, kResultScanCap);
+      }
+    }
+    return PredictNextResultIdSlow(start);
+  }
 
   // Extended instruction set imported by `id`, or nullptr if not an import.
   const ExtInstSetDesc* ExtInstSetOf(uint32_t id) const {
@@ -253,10 +303,23 @@ class Tracker {
   }
   // Reverse lookups for OpTypePointer, OpTypeVector, OpTypeMatrix, OpTypeArray,
   // OpTypeStruct (0 if absent or beyond per-module caps).
-  uint32_t PointerTypeOf(uint32_t storage_class, uint32_t pointee_type) const;
-  uint32_t VectorTypeOf(uint32_t elem_type, uint32_t count) const;
-  uint32_t MatrixTypeOf(uint32_t col_type, uint32_t count) const;
-  uint32_t ArrayTypeOf(uint32_t elem_type, uint32_t length) const;
+  ARIXV_FORCE_INLINE uint32_t PointerTypeOf(uint32_t storage_class,
+                                            uint32_t pointee_type) const {
+    return pointee_type != 0 ? ptr_types_.Lookup(storage_class, pointee_type)
+                             : 0;
+  }
+  ARIXV_FORCE_INLINE uint32_t VectorTypeOf(uint32_t elem_type,
+                                           uint32_t count) const {
+    return elem_type != 0 ? vec_types_.Lookup(elem_type, count) : 0;
+  }
+  ARIXV_FORCE_INLINE uint32_t MatrixTypeOf(uint32_t col_type,
+                                           uint32_t count) const {
+    return col_type != 0 ? mat_types_.Lookup(col_type, count) : 0;
+  }
+  ARIXV_FORCE_INLINE uint32_t ArrayTypeOf(uint32_t elem_type,
+                                          uint32_t length) const {
+    return elem_type != 0 ? arr_types_.Lookup(elem_type, length) : 0;
+  }
   uint32_t StructTypeOf(const uint32_t* member_types, uint32_t count) const;
   // Walks a composite type through ID index operands (OpAccessChain) or
   // literal integer index operands (OpCompositeExtract). Returns 0 if any step
@@ -305,20 +368,27 @@ class Tracker {
   // performs the semantic update: section advance, ID table (types,
   // constants, functions, labels, ext-inst sets), function/block state,
   // recency-list definition touches, prev-opcode context.
-  void OnInstructionStart(uint32_t opcode, const InstructionDesc* desc,
-                          uint32_t word_count);
+  ARIXV_FORCE_INLINE void OnInstructionStart(uint32_t opcode,
+                                             const InstructionDesc* desc,
+                                             uint32_t /*word_count*/) {
+    cur_opcode_ = opcode;
+    cur_desc_ = desc;
+  }
   // Use of an ID operand (coded from recent_ids()).
   // What OnIdUse read from the ID's entry: its Result Type and its type's
   // recency list (0 if none).
+  static constexpr int kUnknownRank = -2;
   struct IdUse {
     uint32_t result_type;
     uint32_t type_list;
   };
-  IdUse OnIdUse(uint32_t id, bool touch_recent_ids = true);
+  IdUse OnIdUse(uint32_t id, bool touch_recent_ids = true,
+                uint32_t known_list = 0, int known_typed_rank = kUnknownRank,
+                int known_recent_rank = kUnknownRank);
   // Use of an ID in a result-type slot (coded from recent_types()); unlike
   // OnIdUse it leaves recent_ids() alone.
-  void OnResultTypeUse(uint32_t id);
-  void OnResultId(uint32_t id);
+  void OnResultTypeUse(uint32_t id, int known_type_rank = kUnknownRank);
+  void OnResultId(uint32_t id, int known_run_rank = kUnknownRank);
   // Distinct from 0 (none), 1..N (typed lists), and kRecentTypesList (~0u);
   // returned by OnInstructionEnd when the instruction did not define a result.
   static constexpr uint32_t kUnresolvedList = ~uint32_t{1};
@@ -345,13 +415,52 @@ class Tracker {
   // slot is claimed.
   class IdMap {
    public:
-    const IdInfo* Find(uint32_t id) const;
+    static constexpr uint32_t kSeenBitsetCap = 65536u;
+
+    ARIXV_FORCE_INLINE const IdInfo* Find(uint32_t id) const {
+      if (id == 0) {
+        return has_zero_ ? &zero_info_ : nullptr;
+      }
+      if (capacity_ == 0) {
+        return nullptr;
+      }
+      size_t i = HashSlot(id);
+      for (;;) {
+        const uint32_t k = keys_[i];
+        if (k == id) {
+          return &values_[i];
+        }
+        if (k == 0) {
+          return nullptr;
+        }
+        i = (i + 1) & mask_;
+      }
+    }
     IdInfo* FindMutable(uint32_t id) {
       return const_cast<IdInfo*>(static_cast<const IdMap*>(this)->Find(id));
     }
-    IdInfo& Ensure(uint32_t id);
+    IdInfo& Ensure(uint32_t id, bool* is_new = nullptr);
+    ARIXV_FORCE_INLINE uint32_t FindFirstUnseenInWindow(uint32_t start,
+                                                        int cap) const {
+      const size_t w = start >> 6;
+      const unsigned bit = start & 63u;
+      const size_t nw = seen_bits_.size();
+      uint64_t mask = w < nw ? (seen_bits_[w] >> bit) : 0ull;
+      if (bit != 0 && w + 1 < nw) {
+        mask |= seen_bits_[w + 1] << (64u - bit);
+      }
+      const uint64_t free_bits = ~mask;
+      if (free_bits != 0) {
+        const int step = Ctz64(free_bits);
+        if (step < cap) {
+          return start + static_cast<uint32_t>(step);
+        }
+      }
+      return start;
+    }
     size_t Bytes() const {
-      return capacity_ * (sizeof(uint32_t) + sizeof(IdInfo));
+      return capacity_ * (sizeof(uint32_t) + sizeof(IdInfo)) +
+             seen_bits_.capacity() * sizeof(uint64_t);
     }
     void Clear();
     // Prepare for roughly `expected_ids` distinct IDs. The count derives from
@@ -362,6 +471,7 @@ class Tracker {
 
    private:
     void Rehash(size_t slot_count);
+    ARIXV_NOINLINE void MarkSeenSlow(uint32_t id);
 
     size_t HashSlot(uint32_t id) const {
       return static_cast<size_t>((id * kIdHashMul) >> shift_);
@@ -374,6 +484,7 @@ class Tracker {
     // when a slot is claimed.
     std::unique_ptr<uint32_t[]> keys_;
     std::unique_ptr<IdInfo[]> values_;
+    std::vector<uint64_t> seen_bits_;
     size_t capacity_ = 0;
     size_t size_ = 0;                 // occupied non-zero slots
     size_t mask_ = 0;                 // capacity_ - 1 once allocated
@@ -382,7 +493,8 @@ class Tracker {
     IdInfo zero_info_{};
   };
 
-  IdInfo& Ensure(uint32_t id);
+  IdInfo& Ensure(uint32_t id, bool* is_new = nullptr);
+  ARIXV_NOINLINE uint32_t PredictNextResultIdSlow(uint32_t start) const;
 
   Section section_ = Section::kCapabilities;
   uint16_t prev_opcode_ = 0xFFFF;
@@ -420,22 +532,73 @@ class Tracker {
     uint32_t key_b;
     uint32_t type_id;
   };
-  static void RecordDerivedType(std::vector<DerivedTypeEntry>& table,
-                                uint32_t key_a, uint32_t key_b,
-                                uint32_t type_id);
-  static uint32_t LookupDerivedType(const std::vector<DerivedTypeEntry>& table,
-                                    uint32_t key_a, uint32_t key_b);
+  struct DerivedTypeTable {
+    static constexpr size_t kBuckets = 64;
+    std::vector<DerivedTypeEntry> entries;
+    std::array<int16_t, kBuckets> head{};
+    std::array<int16_t, kMaxDerivedTypeEntries> next{};
+
+    static size_t Bucket(uint32_t key_a, uint32_t key_b) {
+      return ((key_a * 2654435761u) ^ (key_b * 2246822519u)) & (kBuckets - 1);
+    }
+    void Clear() { entries.clear(); }
+    void Record(uint32_t key_a, uint32_t key_b, uint32_t type_id) {
+      if (entries.size() >= kMaxDerivedTypeEntries) {
+        return;
+      }
+      if (entries.empty()) {
+        head.fill(-1);
+      }
+      const size_t b = Bucket(key_a, key_b);
+      for (int16_t i = head[b]; i >= 0; i = next[static_cast<size_t>(i)]) {
+        DerivedTypeEntry& e = entries[static_cast<size_t>(i)];
+        if (e.key_a == key_a && e.key_b == key_b) {
+          e.type_id = type_id;
+          return;
+        }
+      }
+      const size_t idx = entries.size();
+      entries.push_back(DerivedTypeEntry{key_a, key_b, type_id});
+      next[idx] = head[b];
+      head[b] = static_cast<int16_t>(idx);
+    }
+    ARIXV_FORCE_INLINE uint32_t Lookup(uint32_t key_a, uint32_t key_b) const {
+      if (entries.empty()) {
+        return 0;
+      }
+      const size_t b = Bucket(key_a, key_b);
+      for (int16_t i = head[b]; i >= 0; i = next[static_cast<size_t>(i)]) {
+        const DerivedTypeEntry& e = entries[static_cast<size_t>(i)];
+        if (e.key_a == key_a && e.key_b == key_b) {
+          return e.type_id;
+        }
+      }
+      return 0;
+    }
+  };
+
+  struct StructTypeEntry {
+    uint32_t id;
+    uint32_t hash;
+    uint32_t offset;
+    uint32_t count;
+  };
+  static constexpr size_t kStructBuckets = 128;
+  ARIXV_NOINLINE void RebuildStructIndex() const;
 
   uint32_t bool_type_id_ = 0;
   uint32_t scalar_types_[3][4]{};
   uint32_t current_fn_type_ = 0;
   uint32_t current_fn_param_index_ = 0;
   std::vector<uint32_t> member_types_;
-  std::vector<uint32_t> struct_types_;
-  std::vector<DerivedTypeEntry> ptr_types_;
-  std::vector<DerivedTypeEntry> vec_types_;
-  std::vector<DerivedTypeEntry> mat_types_;
-  std::vector<DerivedTypeEntry> arr_types_;
+  mutable std::vector<StructTypeEntry> struct_types_;
+  mutable bool struct_index_dirty_ = false;
+  mutable std::array<int16_t, kStructBuckets> struct_head_{};
+  mutable std::array<int16_t, kMaxDerivedTypeEntries> struct_next_{};
+  DerivedTypeTable ptr_types_;
+  DerivedTypeTable vec_types_;
+  DerivedTypeTable mat_types_;
+  DerivedTypeTable arr_types_;
 
   uint32_t last_rtype_id_ = 0;
   uint32_t last_rtype_values_list_ = 0;
