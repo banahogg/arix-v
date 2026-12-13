@@ -23,6 +23,9 @@
 #include <string>
 
 #include "pack.h"
+#ifdef ARIXV_REPLAN_WARM
+#include "arxp_warm_root.h"
+#endif
 
 namespace arixv_trace::joint {
 namespace {
@@ -304,12 +307,18 @@ bool LoadModules(int argc, char** argv, std::vector<Bytes>* mods) {
 int Run(int argc, char** argv) {
   std::string out_dir, label = "pack";
   std::vector<Variant> variants;
+  std::vector<std::string> warm;  // warm-root policies (ARIXV_REPLAN_WARM)
   int i = 0;
   for (; i < argc && argv[i][0] == '-'; i += 2) {
     const std::string a = argv[i];
     if (i + 1 >= argc) return 2;
     if (a == "--out") out_dir = argv[i + 1];
     else if (a == "--label") label = argv[i + 1];
+    else if (a == "--warm") {
+      std::stringstream ss(argv[i + 1]);
+      std::string w;
+      while (std::getline(ss, w, ',')) warm.push_back(w);
+    }
     else if (a == "--variant") {
       Variant v;
       if (!ParseVariant(argv[i + 1], &v)) return 2;
@@ -380,11 +389,77 @@ int Run(int argc, char** argv) {
       std::fprintf(stderr, "%s: decode mismatch\n", v.name.c_str());
       return 1;
     }
-    std::printf("%s,%u,%s,%zu,%zu,%zu,%zu,%016llx,%.1f,%.1f,%u,%.1f\n",
+    // Remaining standalone ARX2 roots of the plan.
+    unsigned roots = 0;
+    uint64_t root_bytes = 0;
+    for (const Member& m : refit.members)
+      if (m.kind == Kind::kArx2) {
+        ++roots;
+        root_bytes += m.arx2_bytes;
+      }
+    std::printf("%s,%u,%s,%zu,%zu,%zu,%zu,%016llx,%.1f,%.1f,%u,%.1f,%u,%llu\n",
                 label.c_str(), par, v.name.c_str(), raw, v2.size(),
                 refit.pack.size(), rich.size(), (unsigned long long)Fnv(rich),
-                enc_ms, bake_ms, first_scored, first_score_ms);
+                enc_ms, bake_ms, first_scored, first_score_ms, roots,
+                (unsigned long long)root_bytes);
     std::fflush(stdout);
+#ifdef ARIXV_REPLAN_WARM
+    // Warm roots on this plan: the same refitted decisions, baked by the
+    // warm-root prototype (arxp-warm-root.md). Twice for determinism, then
+    // decoded with two workers and compared with the input modules.
+    for (const auto& wname : warm) {
+      namespace wrt = ::arixv_trace::warm_root;
+      wrt::Policy pol;
+      if (!wrt::FindPolicy(wname, &pol)) {
+        std::fprintf(stderr, "unknown warm policy %s\n", wname.c_str());
+        return 2;
+      }
+      // Bake time counts the parse and refit like the rich-local bake.
+      const auto w0 = Clock::now();
+      Trace wt, wrefit;
+      std::string err;
+      wrt::BakeReport rep;
+      Bytes wbytes, wagain;
+      if (!ParsePack(v2.data(), v2.size(), &wt, &err) ||
+          !RefitOverrides(wt, &wrefit) ||
+          !wrt::BakeWarmPack(wrefit, pol, &wbytes, &rep))
+        return 1;
+      const double wms = Ms(w0);
+      std::vector<Bytes> wout;
+      for (auto& m : mods) wout.emplace_back(m.size());
+      if (!wrt::BakeWarmPack(wrefit, pol, &wagain, nullptr) ||
+          wagain != wbytes) {
+        std::fprintf(stderr, "%s+%s: nondeterministic\n", v.name.c_str(),
+                     wname.c_str());
+        return 1;
+      }
+      if (!wrt::DecodeWarmPack(wbytes, 2, wout) || wout != expected) {
+        std::fprintf(stderr, "%s+%s: decode mismatch\n", v.name.c_str(),
+                     wname.c_str());
+        return 1;
+      }
+      const std::string name = v.name + "+" + wname;
+      std::printf("%s,%u,%s,%zu,%zu,%zu,%zu,%016llx,%.1f,%.1f,%u,%.1f,%u,%llu,"
+                  "%u,%u,%zu\n",
+                  label.c_str(), par, name.c_str(), raw, v2.size(),
+                  refit.pack.size(), wbytes.size(),
+                  (unsigned long long)Fnv(wbytes), enc_ms, wms, first_scored,
+                  first_score_ms, roots, (unsigned long long)root_bytes,
+                  rep.warm_root_blocks, rep.warm_res_blocks,
+                  rep.s1_model_mem_bytes);
+      std::fflush(stdout);
+      if (!out_dir.empty() &&
+          !WriteAll(out_dir + "/" + label + "-p" + std::to_string(par) + "." +
+                        name + ".arxw",
+                    wbytes))
+        return 1;
+    }
+#else
+    if (!warm.empty()) {
+      std::fprintf(stderr, "--warm needs arixv_arxp_replan_warm\n");
+      return 2;
+    }
+#endif
     if (!out_dir.empty() &&
         !WriteAll(out_dir + "/" + label + "-p" + std::to_string(par) + "." +
                       v.name + ".arxk",
@@ -441,6 +516,65 @@ int Time(int argc, char** argv) {
   }
   return 0;
 }
+#ifdef ARIXV_REPLAN_WARM
+// Decode timing with the warm-root decoder, which also decodes ARXP, ARXK
+// and ARXW: each argument line of GROUPS lists packs of the same modules.
+// One warm-up, then RUNS timed runs rotating which pack goes first. The
+// first decode of every pack is compared with the first pack's output.
+int WarmTime(int argc, char** argv) {
+  if (argc < 3) return 2;
+  namespace wrt = ::arixv_trace::warm_root;
+  const unsigned workers = std::atoi(argv[0]);
+  const int runs = std::atoi(argv[1]);
+  std::ifstream groups(argv[2]);
+  auto pool = wrt::CreateWorkerPool(workers);
+  std::puts("file,workers,bytes,median_ms,q1_ms,q3_ms,s1_ms,s2_ms");
+  std::string line;
+  while (std::getline(groups, line)) {
+    std::stringstream ss(line);
+    std::vector<std::string> files;
+    std::string f;
+    while (ss >> f) files.push_back(f);
+    if (files.empty()) continue;
+    std::vector<Bytes> packs(files.size());
+    for (size_t k = 0; k < files.size(); ++k)
+      if (!ReadAll(files[k], &packs[k])) return 1;
+    Directory d;
+    Bytes probe = packs[0];
+    if (probe[3] == 'W') probe[3] = 'K';
+    if (!Inspect(probe, d)) return 1;
+    std::vector<Bytes> out, ref;
+    for (auto s : d.sizes) out.emplace_back(s);
+    std::vector<std::vector<double>> tot(files.size()), s1(files.size()),
+        s2(files.size());
+    for (int r = 0; r <= runs; ++r)
+      for (size_t k = 0; k < files.size(); ++k) {
+        const size_t j = (r + k) % files.size();
+        if (r == 0)
+          for (auto& m : out) std::fill(m.begin(), m.end(), 0xa5);
+        wrt::DecodeTimings dt{};
+        if (!wrt::DecodeWarmPackWithPool(packs[j], *pool, out, nullptr, &dt))
+          return 1;
+        if (r == 0) {
+          if (ref.empty()) ref = out;
+          else if (out != ref) return 1;
+        } else {
+          tot[j].push_back(dt.total_ms);
+          s1[j].push_back(dt.stage1_ms);
+          s2[j].push_back(dt.stage2_ms);
+        }
+      }
+    for (size_t k = 0; k < files.size(); ++k) {
+      for (auto* v : {&tot[k], &s1[k], &s2[k]}) std::sort(v->begin(), v->end());
+      std::printf("%s,%u,%zu,%.6f,%.6f,%.6f,%.6f,%.6f\n", files[k].c_str(),
+                  workers, packs[k].size(), tot[k][runs / 2], tot[k][runs / 4],
+                  tot[k][runs * 3 / 4], s1[k][runs / 2], s2[k][runs / 2]);
+    }
+    std::fflush(stdout);
+  }
+  return 0;
+}
+#endif
 }  // namespace
 }  // namespace arixv_trace::joint
 
@@ -455,5 +589,8 @@ int main(int argc, char** argv) {
   if (cmd == "calibrate") return Calibrate(argc - 2, argv + 2);
   if (cmd == "run") return Run(argc - 2, argv + 2);
   if (cmd == "time") return Time(argc - 2, argv + 2);
+#ifdef ARIXV_REPLAN_WARM
+  if (cmd == "wtime") return WarmTime(argc - 2, argv + 2);
+#endif
   return 2;
 }

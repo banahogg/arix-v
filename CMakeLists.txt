@@ -655,7 +655,24 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       target_link_libraries(${_wr} PRIVATE arixv_internal Threads::Threads)
     endforeach()
+    # Replanned decisions with warm roots (arxp-replan.md).
+    add_executable(arixv_arxp_replan_warm tools/research/arxp_replan.cpp
+      ${_warm_root_common})
+    arixv_apply_compile_options(arixv_arxp_replan_warm)
+    target_compile_definitions(arixv_arxp_replan_warm PRIVATE
+      ARIXV_JOINT_BENCH=1 ARIXV_REPLAN_WARM=1)
+    target_include_directories(arixv_arxp_replan_warm PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools/research)
+    target_link_libraries(arixv_arxp_replan_warm PRIVATE arixv_internal
+                          Threads::Threads)
     if(ARIXV_BUILD_TESTS)
+      foreach(_p 1 8)
+        add_test(NAME arxp_replan_warm_test_p${_p}
+          COMMAND arixv_arxp_replan_warm run --variant v2
+            --variant fixed:lit=600,pat=500,cmd=700
+            --warm s1s2-warm-ext-first-wres,s1s2-warm-ext-first,pb-warm-ext
+            ${_p} ${_joint_cases})
+      endforeach()
       add_test(NAME arxp_warm_root_test
         COMMAND arxp_warm_root_test
           --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
