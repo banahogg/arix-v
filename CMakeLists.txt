@@ -630,6 +630,37 @@ if(ARIXV_BUILD_RESEARCH_PACK AND ARIXV_BUILD_ENCODER)
       endforeach()
     endif()
 
+    # Warm-root research prototype (docs/development/arxp-warm-root.md).
+    # Compiles model.cpp in arxp_warm_root_stream.cpp (same pattern as
+    # arxp_stream.cpp) to access ModelState transfer and v1 block hooks without
+    # altering production targets.
+    set(_warm_root_common
+      tools/research/arxp_warm_root.cpp
+      tools/research/arxp_warm_root_stream.cpp
+      tools/research/arxp_joint_main.cpp
+      tools/research/arxp_trace.cpp
+      tools/research/arxp_patch_pos.cpp
+      tools/research/arxp_patch_value_exp.cpp
+      tools/research/arxp_remap_exp.cpp
+      tools/research/arxp_residual_ctx.cpp)
+    add_executable(arixv_arxp_warm_root
+      tools/research/arxp_warm_root_main.cpp ${_warm_root_common})
+    add_executable(arxp_warm_root_test
+      tests/arxp_warm_root_test.cpp ${_warm_root_common})
+    foreach(_wr arixv_arxp_warm_root arxp_warm_root_test)
+      arixv_apply_compile_options(${_wr})
+      target_compile_definitions(${_wr} PRIVATE ARIXV_JOINT_BENCH=1)
+      target_include_directories(${_wr} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/research
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      target_link_libraries(${_wr} PRIVATE arixv_internal Threads::Threads)
+    endforeach()
+    if(ARIXV_BUILD_TESTS)
+      add_test(NAME arxp_warm_root_test
+        COMMAND arxp_warm_root_test
+          --golden-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+    endif()
+
     # Patch-position experiment (docs/development/arxp-patch-positions.md).
     add_executable(arixv_arxp_patch_pos tools/research/arxp_patch_pos_main.cpp
       tools/research/arxp_patch_pos.cpp tools/research/arxp_trace.cpp)
