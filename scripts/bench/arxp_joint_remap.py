@@ -34,8 +34,8 @@ def main(directory):
                      "combined_estimate", "combined_pct"])
     for folder, scheme in [("remap", "remap-local-exact"),
                            ("remap", "remap-prior-exact-block"),
-                           ("wide", "remap-prior-s1s2-rmonly"),
-                           ("wide", "remap-prior-s1s2-1cand")]:
+                           ("wide", "remap-prior-s1s2-rmonly-wide"),
+                           ("wide", "remap-prior-s1s2-1cand-wide")]:
         for row in context:
             name = row["trace"]
             gain = read(directory / folder, name, scheme, sizes[name])

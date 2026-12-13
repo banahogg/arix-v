@@ -590,17 +590,17 @@ possible probe without revealing future patch positions. It increases
 words scanned from 10.27M to 18.86M. The two full-table schemes require
 neither change.
 
-With `RM` built from the original study and `WIDE` built with both changes,
-use the refitted traces and the paired files generated above.
+The integrated research executable provides both variants. Use the
+refitted traces and the paired files generated above.
 
 ```bash
+RM=build/research/arixv_arxp_remap_exp
 for dir in remap wide; do
   mkdir -p "$R/$dir"
   tool=$RM
   modes=remap-local-exact,remap-prior-exact-block
   if [ "$dir" = wide ]; then
-    tool=$WIDE
-    modes=remap-prior-s1s2-rmonly,remap-prior-s1s2-1cand
+    modes=remap-prior-s1s2-rmonly-wide,remap-prior-s1s2-1cand-wide
   fi
   for f in "$R"/*.arxt; do
     dest="$R/$dir/${f##*/}"

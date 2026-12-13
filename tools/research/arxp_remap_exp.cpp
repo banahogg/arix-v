@@ -1073,20 +1073,21 @@ bool CodeSegmentedBody(C& c, RemapModels& md, const RemapScoreOptions& opts,
 }
 
 // Computes sorted distinct IDs occurring in a base member using a bitset scan.
-void ComputeBaseDistinct(const Trace& t, uint32_t mi,
+void ComputeBaseDistinct(const Trace& t, uint32_t mi, bool wide,
                          std::vector<uint32_t>* out,
                          uint64_t* scans, uint64_t* words) {
   const Member& m = t.members[mi];
   out->clear();
   if (!m.indexed) return;
   ++(*scans);
-  *words += m.ids.size();
+  const size_t count = wide ? m.size / 4 - 5 : m.ids.size();
+  *words += count;
   const uint32_t ms = m.max_id + 1;
   std::vector<uint64_t> bits((ms + 63u) / 64u, 0);
   const uint32_t* body =
       reinterpret_cast<const uint32_t*>(t.modules[m.module].data()) + 5;
-  for (uint32_t pos : m.ids) {
-    const uint32_t v = body[pos];
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t v = body[wide ? i : m.ids[i]];
     if (v < ms) bits[v >> 6] |= uint64_t{1} << (v & 63u);
   }
   for (size_t w = 0; w < bits.size(); ++w) {
@@ -1102,7 +1103,7 @@ void ComputeBaseDistinct(const Trace& t, uint32_t mi,
 // Collects unique sorted active base IDs actually looked up by copy spans of
 // member `mi` per slot, AND the exact observed (base_id, final_id) pairs per
 // slot (revealed only AFTER member `mi` is finished!).
-void CollectMemberSpans(const Trace& t, uint32_t mi,
+void CollectMemberSpans(const Trace& t, uint32_t mi, bool wide,
                         std::vector<std::vector<uint32_t>>* active_per_slot,
                         std::vector<std::vector<IdPair>>* span_pairs_per_slot) {
   const Member& m = t.members[mi];
@@ -1118,6 +1119,13 @@ void CollectMemberSpans(const Trace& t, uint32_t mi,
     const uint32_t* bbody =
         reinterpret_cast<const uint32_t*>(t.modules[bm.module].data()) + 5;
     auto& act = (*active_per_slot)[sp.slot];
+    // Tier 1 probes mapped non-ID base words at patch sites.
+    // Encoder constraint and post-decode check only. Never a prior input.
+    for (uint32_t j = 0; wide && j < sp.num_patches; ++j) {
+      const auto& patch = t.patches[sp.first_patch + j];
+      if (!patch.at_id && patch.base_word < base.map_size)
+        act.push_back(patch.base_word);
+    }
     auto& prs = (*span_pairs_per_slot)[sp.slot];
     const uint32_t ms = bm.max_id + 1;
     for (uint32_t i = sp.ib; i < sp.ie; ++i) {
@@ -1277,7 +1285,7 @@ RemapScore ScoreRemap(const Trace& t, const RemapScoreOptions& opts,
     static const std::vector<uint32_t> kEmpty;
     if (!need_distinct) return kEmpty;
     if (!distinct_ready[base_mi]) {
-      ComputeBaseDistinct(t, base_mi, &distinct_cache[base_mi], &distinct_scans,
+      ComputeBaseDistinct(t, base_mi, opts.tier1_lookups, &distinct_cache[base_mi], &distinct_scans,
                           &distinct_words);
       distinct_ready[base_mi] = 1;
     }
@@ -1347,7 +1355,7 @@ RemapScore ScoreRemap(const Trace& t, const RemapScoreOptions& opts,
 
       std::vector<std::vector<uint32_t>> active_per_slot;
       std::vector<std::vector<IdPair>> span_pairs_per_slot;
-      CollectMemberSpans(t, mi, &active_per_slot, &span_pairs_per_slot);
+      CollectMemberSpans(t, mi, opts.tier1_lookups, &active_per_slot, &span_pairs_per_slot);
 
       for (uint32_t sl = 0; sl < m.num_bases; ++sl) {
         const uint32_t bidx = m.first_base + sl;
@@ -1551,7 +1559,7 @@ RoundTripResult RoundTripRemapCodec(const Trace& t,
     static const std::vector<uint32_t> kEmpty;
     if (!need_dist) return kEmpty;
     if (!distinct_ready[base_mi]) {
-      ComputeBaseDistinct(t, base_mi, &distinct_cache[base_mi], &d_scans, &d_words);
+      ComputeBaseDistinct(t, base_mi, opts.tier1_lookups, &distinct_cache[base_mi], &d_scans, &d_words);
       distinct_ready[base_mi] = 1;
     }
     return distinct_cache[base_mi];
@@ -1594,7 +1602,7 @@ RoundTripResult RoundTripRemapCodec(const Trace& t,
         enc_pred->BeginMember(mi, m.num_bases);
         std::vector<std::vector<uint32_t>> active_per_slot;
         std::vector<std::vector<IdPair>> span_pairs_per_slot;
-        CollectMemberSpans(t, mi, &active_per_slot, &span_pairs_per_slot);
+        CollectMemberSpans(t, mi, opts.tier1_lookups, &active_per_slot, &span_pairs_per_slot);
 
         for (uint32_t sl = 0; sl < m.num_bases; ++sl) {
           const uint32_t bidx = m.first_base + sl;
@@ -1683,7 +1691,7 @@ RoundTripResult RoundTripRemapCodec(const Trace& t,
         dec_pred->BeginMember(mi, m.num_bases);
         std::vector<std::vector<uint32_t>> active_per_slot;
         std::vector<std::vector<IdPair>> span_pairs_per_slot;
-        CollectMemberSpans(t, mi, &active_per_slot, &span_pairs_per_slot);
+        CollectMemberSpans(t, mi, opts.tier1_lookups, &active_per_slot, &span_pairs_per_slot);
 
         for (uint32_t sl = 0; sl < m.num_bases; ++sl) {
           const uint32_t bidx = m.first_base + sl;
@@ -1832,7 +1840,8 @@ bool GetRemapScoreOptions(const std::string& name, RemapScoreOptions* out) {
     o.edge_source = EdgeSource::kRemapAndSpans;
     o.max_run_gap = 64;
     o.use_local_coder = true;
-  } else if (name == "remap-prior-s1s2-rmonly") {
+  } else if (name == "remap-prior-s1s2-rmonly" || name == "remap-prior-s1s2-rmonly-wide") {
+    o.tier1_lookups = name == "remap-prior-s1s2-rmonly-wide";
     o.scope = Scope::kStage1PlusBlock;
     o.fidelity = Fidelity::kActiveEquiv;
     o.edge_source = EdgeSource::kRemapOnly;
@@ -1851,7 +1860,8 @@ bool GetRemapScoreOptions(const std::string& name, RemapScoreOptions* out) {
     o.max_run_gap = 64;
     o.use_local_coder = true;
     o.use_base_rank = false;
-  } else if (name == "remap-prior-s1s2-1cand") {
+  } else if (name == "remap-prior-s1s2-1cand" || name == "remap-prior-s1s2-1cand-wide") {
+    o.tier1_lookups = name == "remap-prior-s1s2-1cand-wide";
     o.scope = Scope::kStage1PlusBlock;
     o.fidelity = Fidelity::kActiveEquiv;
     o.edge_source = EdgeSource::kRemapAndSpans;
@@ -1898,9 +1908,11 @@ std::vector<std::string> RemapExperimentNames() {
       "remap-prior-block-rmonly",
       "remap-prior-block-full",
       "remap-prior-s1s2-rmonly",
+      "remap-prior-s1s2-rmonly-wide",
       "remap-prior-s1s2-full",
       "remap-prior-s1s2-norank",
       "remap-prior-s1s2-1cand",
+      "remap-prior-s1s2-1cand-wide",
       "remap-control-idinf",
       "remap-prior-s1s2-gapinf",
   };

@@ -192,6 +192,8 @@ struct RemapScoreOptions {
   // Local run/override coding options (when all false and no prior -> baseline).
   bool use_local_coder = true;
   bool use_base_rank = true;
+  // Preserve Tier 1 lookups at non-ID patches, including in the rank alphabet.
+  bool tier1_lookups = false;
   bool use_split_first = true;
   bool use_target_contig = true;
   bool use_signed_delta = true;
