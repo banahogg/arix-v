@@ -50,8 +50,10 @@ Each column is (numerator / denominator − 1) on pooled bytes.
 - **Cost-aware replanning pays once the planner knows the new costs.**
   Without the cost model, every global planner scale tried is neutral or
   worse (no Wicked). With it, plans gain another 1.4 points. Replanning is
-  also *cheaper*: R2 bakes in 0.64–0.69× QF2's time (the cause was not
-  profiled).
+  also *cheaper* on some packs: Wicked, vk, sascha_slang and 0ad bake in
+  0.55–0.69× QF2's time, because the planner stops re-scanning long
+  matches it used to reject. Lumos is 1.21× slower, and the rest are
+  within ±5% ([Final experiments](#final-experiments)).
 - **No regressions.** All 39 cases are smaller than QF2 (R2's smallest gain
   is −2.01%, xenia P16). R2 is smaller than V2 in 38 of 39 cases (lumos P8:
   +1.45%).
@@ -346,11 +348,297 @@ The ID modes add a few bytes per (target, base) pair (`RoleDeltas`). The
 differences track plan changes (copy count and member sizes), not the
 mechanism.
 
+## Final experiments
+
+Three follow-ups on R2, in `build/v15d` (`scripts/bench/arxp_v15c_final.sh`,
+report `build/v15d/report.md`). Same 13 packs at P = 1, 8 and 16, complete
+container bytes, `--det` rebakes, and serial and 16-thread byte-exact
+decodes of every pack. The four policies all use R2's ID mode 184,
+replanning (`pids=1, lit=900`), full within-block transfer (`bf=255`) and
+the smaller of the C1 and C1h0 plans:
+
+| Policy | Stage-1 snapshot (`sf`) | String history |
+|:--|:--|:--|
+| **R2** | 255 (first snapshot, as V1.5b's QF2) | uncapped (reference) |
+| **N2** | 0 (no snapshot, no selectors) | uncapped |
+| **K2** | 255 | 64 KiB cap |
+| **KN2** | 0 | 64 KiB cap |
+
+R2 reproduces V1.5c's R2 packs byte for byte.
+
+### 1. Stage-1 snapshots on R2
+
+What dropping the snapshot costs (N2 / R2 − 1, pooled bytes; selector
+bytes included in R2):
+
+| Cohort | P=1 | P=8 | P=16 | All P | Cases N2 > R2 | Largest |
+|:--|--:|--:|--:|--:|--:|:--|
+| no Wicked (27) | 0 | +2.13% | +2.57% | +1.72% | 18 | quake3e P8 +6.43% |
+| all ten (30) | 0 | +1.25% | +1.46% | +1.00% | 20 | |
+| held-out (9) | 0 | +1.74% | +0.99% | +0.95% | 5 (one case −0.32%) | bw P8 +8.19% |
+| 0ad | 0 | 0 | +3.10% | +1.29% | | |
+| angle | 0 | +2.14% | +1.70% | +1.38% | | |
+| Wicked | 0 | +0.32% | +0.37% | +0.25% | | |
+
+- **P = 1 is the control.** There is no stage-1 block, so R2 and N2 are
+  byte-identical.
+- **Signalling.** The snapshot costs one header byte (byte 8) and one
+  selector byte per coded stage-2 block: 213 bytes at P = 8 and 352 at
+  P = 16, summed over the 13 packs. With `sel = 3` every coded stage-2
+  block uses the first snapshot.
+- **Snapshot space.** The decoder builds one snapshot per pack. Its
+  estimated size (`EstimateModelBytes`, ModelState form) is at most 227 KB
+  (Wicked P16). Summed over the 13 packs it is 1.78–1.83 MB. No snapshot
+  reached the string cap, so K2's snapshots are the same size.
+- **Decode cost.** N2/R2 latency at 16 threads is 0.960 (P8) and 0.990
+  (P16) without Wicked, 0.953 / 0.942 held-out, and 1.003 / 1.042 on
+  Wicked. Serial: 0.980 / 0.987 without Wicked. Peak heap N2/R2: 0.962 /
+  0.953 without Wicked, 0.948 / 0.953 held-out, 0.983 / 0.990 on Wicked.
+  So the snapshot costs about 4–5% decode latency and peak heap at
+  P = 8 and 16.
+
+**Assessment.** The snapshot is worth 1.7% without Wicked: 2.1–2.6% at
+P = 8 and 16, up to 6–8% on small packs. That is a sixth of R2's 10.3%
+gain over QF2, and it costs 4–5% decode time and memory.
+
+A production version needs a bounded, pointer-free caller scratch copy of
+every transferred family. The opcode trees, lazily created contexts, ID
+slot models and string models currently live in an arena behind
+pointers, so this means a flat serialized model. It also needs a scratch
+bound: 227 KB in ModelState form here, unmeasured in flat form.
+
+That is a substantial new piece of format and API surface for under 2%. I
+would not put it in the first production port. Carry it as an optional
+later extension, and revisit if a flat model serialization exists for
+another reason.
+
+### 2. Bounded string history
+
+**What is capped** (`kCodecStrCap`, codec byte 6 bit 3; `kStrCap` =
+64 KiB). It applies whenever the string-history family (128) is
+transferred into a member or a stage-1 snapshot:
+
+- **Match history** (`StringModel::history`): only the newest 64 KiB of
+  the source's bytes are carried. Match-table positions (1024 entries of
+  `uint32_t`, `kStringMatchBits` = 10) are remapped:
+  - positions in the primer are kept;
+  - positions after the dropped bytes move down by the dropped count;
+  - positions into the dropped bytes become 0 (none).
+
+  `Lookup` verifies its two context bytes, so a position is only ever a
+  prediction.
+- **Recent-string pool** (`recent_string_pool`, `_order`, `_count`): the
+  most recent strings, in rank order, while their total size stays at or
+  below 64 KiB. They are renumbered so that slot i has rank i. Every order
+  index is therefore below the count, and the count still never exceeds
+  64 entries.
+- **Determinism.** Trimming depends only on decoded data, at a fixed point
+  (member start, snapshot publication). It is the same in the encoder and
+  decoder, serial or threaded.
+- **Below both caps, the stream is unchanged.** It codes exactly as the
+  uncapped family. On every golden set, the capped and uncapped packs
+  differ only in byte 6 and the header checksum.
+
+**What is not capped** (residual memory growth):
+
+- **A member's own strings.** While a member is coded, its string bytes
+  are appended, so history peaks at 64 KiB plus that member's string bytes,
+  which are bounded by the member's size.
+- **Moved buffers.** Within a block the previous member's model is dead
+  after the transfer, so with the cap its history and pool buffers are
+  moved, not copied. A trim is one `memmove` of 64 KiB. A moved buffer
+  keeps its capacity: at most the largest history it held, times the
+  vector growth factor.
+- **Snapshots.** A snapshot is immutable once published. Stage-2 blocks
+  copy at most 64 KiB plus the pool from it, concurrently and read-only.
+
+The uncapped reference path is unchanged: deep copies, as in V1.5b and
+V1.5c.
+
+**Bytes.** The cap only bites where history passes 64 KiB within a block:
+lumos P1, vk P1 and Wicked at every P. Over the 39 cases the pool never
+passed 2,080 bytes, so the pool cap is exercised only by the stress test.
+
+| Case | Trims | Uncapped max history | K2 vs R2 | KN2 vs N2 |
+|:--|--:|--:|--:|--:|
+| lumos P1 | 56 | 95,925 | +0.00% | +0.00% |
+| vk P1 | 234 | 117,926 | +0.02% | +0.02% |
+| Wicked P1 | 384 | 2,038,094 | +0.08% | +0.08% |
+| Wicked P8 | 224 | 282,229 | +0.03% | +0.01% |
+| Wicked P16 | 134 | 157,355 | +0.01% | +0.00% |
+
+Pooled, K2 is +0.00% against R2 without Wicked, +0.02% over all ten,
++0.00% held-out and +0.03% on Wicked. The other 34 cases are
+byte-identical.
+
+**Copy work, decode and memory.** Copy work is the bytes deep-copied by
+the decoder, summed:
+
+| Cohort | Copied, R2 | Copied, K2 | Moved by trims, K2 |
+|:--|--:|--:|--:|
+| no Wicked | 51.1 MB | 0.29 MB | 3.7 MB |
+| Wicked | 577.6 MB | 0.65 MB | 48.6 MB |
+| held-out | 38.4 MB | 0.12 MB | 15.3 MB |
+
+- **Wicked P1 is the natural stress case.** One block of members carries
+  up to 2.04 MB of history, deep-copied at every member: 517 MB per decode.
+  - With the cap: latency falls 7.5% (both 16 threads and serial), and
+    peak heap falls from 54.0 MB to 44.0 MB (−18.5%).
+  - Without Wicked, P1 latency falls 1.5% and peak heap 6.3%; held-out
+    P1, 3% and 8.4%.
+  - At P = 8 and 16, latency changes by −2% to +2% (worst case lumos P16,
+    1.052× at 16 threads) and peak heap by −0.2% to −5%.
+  - Bake is unchanged (K2 7,082 ms vs R2 7,106 ms at P = 1).
+- **What the measurement can't separate.** The copy and memory savings
+  combine the cap with moving buffers inside a block. An uncapped variant
+  that moves buffers (same bytes as R2) was not measured.
+- **Synthetic stress test** (`TestStrCap`): 12 modules with about 40 KB
+  of 1–4 KB `OpString` literals each, with repeats.
+  - **What it asserts.** Uncapped history passes 4 × 64 KiB. The cap
+    trims at least five times, drops pool strings, and keeps carried
+    history and pool within 64 KiB in both encoder and decoder. It also
+    deep-copies less than a quarter of the uncapped bytes.
+  - **Configurations.** It round-trips serially and threaded at
+    P = 1, 2, 4, with snapshots on and off, in ID modes 0 and 184.
+  - **Rejection.** It checks rejection of a cleared or unknown flag, every
+    tested truncation, and bit flips.
+- **Readers that predate the flag reject it.**
+  - The 6f38573 ARXQ/ARXC reader fails on K2 packs.
+  - The current and fa9ae12 CLIs report "bad container" (unpack) and
+    "unsupported format" (d).
+
+### 3. Clean bake timings
+
+**Changes.**
+
+- **Accounting is off unless requested.** The driver now passes
+  `IdStats` only with `--idstats`, and `--det`'s repeat encode flips
+  accounting. That checks bytes are identical with and without it on every
+  final pack.
+- **The overlay clear is hoisted.** `Planner::Commit` cleared the
+  cost-model overlay on every map miss, even with `ids` = 0. Commit adds
+  nothing to the overlay, and only the `ids` cost model's `Near()` reads
+  it, so it is now cleared once per commit and only with `ids` set. The
+  bytes are identical.
+- **Coder timers.** The encoder now records the block coder's wall time
+  and its stage-1 decodes (`QStats::code_ms`, `s1_decode_ms`, in
+  `--stats`).
+
+**Method.** Every candidate encode runs in its own process, pinned to one
+core under the perf lock. Each case and variant runs in three
+configurations:
+
+- the new binary, accounting off;
+- the new binary, accounting on;
+- the 6f38573 binary (accounting always on, per-miss clear).
+
+There are two interleaved passes; the tables take the minimum. The report
+asserts that every timed encode's size equals the final bytes.
+
+| Policy | P=1 | P=8 | P=16 |
+|:--|--:|--:|--:|
+| V1 | 5,513 ms (1.00×) | 10,101 (1.00×) | 9,741 (1.00×) |
+| S2 | 11,288 (2.05×) | 26,208 (2.59×) | 24,733 (2.54×) |
+| QF2 | 11,375 (2.06×) | 26,308 (2.60×) | 24,815 (2.55×) |
+| R2 | 7,106 (1.29×) | 18,125 (1.79×) | 16,484 (1.69×) |
+| N2 / K2 / KN2 | ≈ R2 (within 0.3%) | | |
+
+| Matched ratio | V1 | S2 | QF2 | R2 |
+|:--|--:|--:|--:|--:|
+| accounting on / off | 0.997–1.000 | 0.998–0.999 | 1.020–1.022 (worst naga P1 1.109) | 1.014–1.020 (worst naga P1 1.075) |
+| 6f38573 / new (both on) | 1.034–1.035 | 1.022–1.036 | 1.020–1.037 | 1.031–1.060 (worst Wicked P1 1.077) |
+
+- **V1.5c's bake figures were inflated by 2–6%.** The earlier table above
+  (`build/v15c`) included accounting (about 2% for QF2 and R2) and the
+  per-miss clear (2–6%).
+- **The clear was also a production regression.** It cost production V1
+  encodes 3.4–3.5%, which the hoist removes.
+- **What "old / new" includes.** Besides the hoist, it includes this
+  round's string counters and coder timers. With accounting on in both,
+  that is the only difference between the binaries.
+
+**Why R2 bakes faster than QF2.** Per pack, summed over P, accounting off:
+
+| Pack | R2/QF2 bake |
+|:--|--:|
+| vk | 0.55 |
+| Wicked | 0.61 |
+| sascha_slang | 0.62 |
+| 0ad | 0.69 |
+| sascha_hlsl | 0.98 |
+| angle, quake3e, bw, naga | 1.01–1.02 |
+| skia, xenia, sascha_glsl | 1.04–1.05 |
+| lumos | 1.21 |
+
+The speedup is in four packs, and Wicked dominates the sum.
+
+Planner work counters come from a scratch build with counters in
+`Planner::Parse` and `Evaluate` (`scripts/bench/arxp_v15c_counts.py`; not
+in the tree). They cover the C1 plan, summed over P:
+
+| Cohort | Variant | Literal steps | Candidates | Instructions compared in `Evaluate` | vs QF2 knobs |
+|:--|:--|--:|--:|--:|--:|
+| no Wicked | QF2 knobs | 501,772 | 3,653,445 | 18,560,073 | 1.00 |
+| no Wicked | + `pids=1` | 451,115 | 3,119,373 | 14,488,732 | 0.78 |
+| no Wicked | + `lit=900` only | 531,371 | 3,885,893 | 22,617,877 | 1.22 |
+| no Wicked | R2 (both) | 472,048 | 3,230,457 | 15,136,856 | 0.82 |
+| Wicked | QF2 knobs | 571,295 | 8,784,673 | 140,146,985 | 1.00 |
+| Wicked | + `pids=1` | 422,177 | 5,540,338 | 62,892,661 | 0.45 |
+| Wicked | + `lit=900` only | 658,258 | 10,801,093 | 192,943,068 | 1.38 |
+| Wicked | R2 (both) | 453,097 | 6,120,483 | 70,155,901 | 0.50 |
+
+- **`Evaluate` always walks the full match.** At each literal position it
+  follows every candidate's match to its end, whether or not the copy is
+  then taken.
+- **v1's cost model rejects long matches with predictable IDs.** It
+  charges a full explicit ID (log2 of the bound) for every ID that misses
+  the map and delta. Long matches whose IDs mostly miss those two are
+  therefore rejected, even when the decoder could predict them, and the
+  planner walks the same run again from each following position.
+- **The ID cost model accepts those copies.** With it, the planner skips
+  past them. Compared instructions per literal step fall from 245 to 155
+  on Wicked and from 37 to 32 without Wicked. sascha_slang goes from 1.18M
+  to 0.36M at P1. `lit=900` on its own does the opposite.
+- **Callgrind agrees.** On sascha_slang P1, `ParsePlan`'s own cost falls
+  from 2.45G to 0.63G instructions. On lumos P1, total instructions are
+  equal (18.5G vs 18.3G).
+- **Lumos is not explained by these counters.** Its compared instructions
+  fall slightly (0.95–0.98×), yet it bakes 1.21× slower. The counters do
+  not count the cost model's extra lookups (`Near()` probes up to six
+  hash entries per costed miss). Beyond that it was not profiled; CPU work
+  is out of scope.
+
+### Recommendation for the production port
+
+The simplest configuration is **KN2**: ID mode 184 with the planner's ID
+cost model (`pids=1, lit=900`), full within-block model transfer, the
+64 KiB string-history cap, and no stage-1 snapshots.
+
+- **Bytes.**
+  - Against QF2: −8.72% without Wicked, −11.59% held-out, −29.62% over
+    all ten.
+  - Against V2: −21.73% without Wicked and −24.76% held-out.
+  - Against warm5: −4.35% without Wicked and −7.59% held-out.
+- **Bake** is 1.29×, 1.79× and 1.69× V1 at P = 1, 8 and 16.
+- **Decode and memory.** At 16 threads, decode is 1.5–5.5% faster than
+  R2 at P = 8 and 16, except on Wicked (0.5% and 3.4% slower). Peak heap
+  is 4–7% lower, and transferred model memory is bounded per block.
+
+Adding stage-1 snapshots (K2) buys another 1.7% without Wicked (2.1–2.6%
+at P = 8 and 16) for a bounded snapshot scratch. That is worth it only if
+a flat model snapshot is built anyway. Keep the cap either way: it costs
+at most 0.08% on any case here and removes the unbounded
+history copy (517 MB per decode on Wicked P1).
+
 ## Verification
 
 - **Production unchanged.**
-  - `V1PlanKnobs::ids` defaults to 0. The planner code it gates is not
-    reached otherwise.
+  - `V1PlanKnobs::ids` defaults to 0. As committed in 6f38573,
+    `Planner::Commit` still cleared the cost-model overlay on every map
+    miss with `ids` = 0. That did not change any bytes, but it cost
+    production v1 encodes about 3.5%. The final experiments hoist the
+    clear under `ids` (see [Bake timings](#3-clean-bake-timings)), so with
+    `ids` = 0 the planner again runs exactly V1.5b's code.
   - The default CLI's v1, v1 `--fast-decode`, v2 and auto outputs are
     byte-identical to the reference packs in all 39 cases.
   - The goldens and every preset pass.
@@ -376,6 +664,12 @@ mechanism.
 - **Presets.** Results are listed in the commit message: default, release,
   asan, tsan, decoder-only, `ARIXV_BUILD_PACK=OFF`, the research build, and
   fuzz-smoke.
+- **Final experiments.**
+  - Production v1, fast, v2 and auto outputs are again byte-identical in
+    all 39 cases.
+  - The R2 rerun matches V1.5c's packs.
+  - Every final pack decodes byte-exactly, serially and with 16 threads.
+  - `TestStrCap` covers the cap, and runs under ASan/UBSan and TSan.
 
 ## Limitations
 
@@ -389,6 +683,13 @@ mechanism.
 - **FAST_DECODE-style v1 variants were not studied** with these modes.
 - **Tuned on the original ten.** The held-out packs agree: R2 is −12.42%
   against QF2, and every case is smaller.
+- **Snapshot space is estimated in ModelState form** (`EstimateModelBytes`).
+  A flat, pointer-free snapshot was not built, so its size is unknown.
+- **The cap's copy savings combine trimming and buffer moves.** An
+  uncapped variant that moves buffers was not measured. The pool cap never
+  triggered on the corpus; only the stress test reaches it.
+- **Planner counters are from a scratch build**, on the C1 plan only.
+  Lumos's slower R2 bake is not explained by them.
 - **One machine, one quiet run.** Reference figures for V2 and warm5 decode
   come from the V1.5a session.
 
@@ -422,3 +723,18 @@ Rch0: the same with hubs=0
 ```
 
 At P = 1 it uses Rc1 only. C2 drops `lit=900,pids=1`. RX2 uses `id=191`.
+
+Final experiments (`build/v15d`; needs `build/v15c` and V1.5b's QF2 packs):
+
+```bash
+scripts/bench/arxp_v15c_final.sh build    # build/rel + the 6f38573 driver (build/v15d/old)
+scripts/bench/arxp_v15c_final.sh final    # R2, N2, K2, KN2 with --det and --stats
+scripts/bench/arxp_v15c_final.sh counts   # scratch planner counters (build/v15d/instr)
+scripts/bench/arxp_v15c_final.sh bake     # matched single-core timings, 2 passes
+scripts/bench/arxp_v15c_final.sh decode   # 16-thread and serial latency, peak heap
+scripts/bench/arxp_v15c_final.sh report   # build/v15d/report.md
+```
+
+New driver keys: `cap=1` (the string-history cap, codec flag 8),
+`--stats PATH` (encode timers, snapshot size and string-history counters),
+and `sf=0` for no snapshots.
