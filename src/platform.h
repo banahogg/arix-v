@@ -105,6 +105,20 @@ ARIXV_FORCE_INLINE int Ctz32(uint32_t x) {
 #endif
 }
 
+// Count trailing zeros in a non-zero 64-bit unsigned integer.
+ARIXV_FORCE_INLINE int Ctz64(uint64_t x) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+  unsigned long index = 0;
+  _BitScanForward64(&index, x);
+  return static_cast<int>(index);
+#elif defined(__clang__) || defined(__GNUC__)
+  return __builtin_ctzll(x);
+#else
+  const uint32_t lo = static_cast<uint32_t>(x);
+  return lo != 0 ? Ctz32(lo) : 32 + Ctz32(static_cast<uint32_t>(x >> 32));
+#endif
+}
+
 }  // namespace v1
 }  // namespace arixv
 

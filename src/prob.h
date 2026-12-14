@@ -472,19 +472,26 @@ uint32_t CodeUint(Coder& coder, Arena& arena, UintModel& model, uint32_t v) {
     }
     return (1u << mantissa) | out;
   }
-  uint32_t out = 1u << (nbits - 1);
+  const uint32_t mantissa = nbits - 1;
+  const uint32_t high =
+      mantissa < static_cast<uint32_t>(kUintHighBits)
+          ? mantissa
+          : static_cast<uint32_t>(kUintHighBits);
   Prob* const high_row = model.HighRow(arena, nbits);
-  for (uint32_t j = 0; j + 1 < nbits; ++j) {
-    const uint32_t src_pos = nbits - 2 - j;
-    const bool hint = ((v >> src_pos) & 1u) != 0;
-    Prob& p = (j < kUintHighBits) ? high_row[j]
-                                  : model.Rest(arena)[j - kUintHighBits];
-    const bool bit = coder.CodeBit(p, hint);
-    if (bit) {
-      out |= 1u << src_pos;
+  uint32_t shifted = v << (32u - mantissa);
+  for (uint32_t j = 0; j < high; ++j) {
+    coder.CodeBit(high_row[j], (shifted >> 31) != 0);
+    shifted <<= 1;
+  }
+  if (mantissa > high) {
+    Prob* const rest = model.Rest(arena);
+    const uint32_t rem = mantissa - high;
+    for (uint32_t j = 0; j < rem; ++j) {
+      coder.CodeBit(rest[j], (shifted >> 31) != 0);
+      shifted <<= 1;
     }
   }
-  return Coder::kEncoding ? v : out;
+  return v;
 }
 
 // An 8-bit value, symbol-for-symbol identical to BitTree<8, kRateCap> (a

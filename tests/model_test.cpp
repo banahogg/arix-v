@@ -549,6 +549,40 @@ void Order1OpcodePromotionModules() {
   RoundTrip(Module(body, 0x00010300u, 0, id), true, arixv::kModeSpirv);
 }
 
+void ResultPredictionTests() {
+  // Compare the bitset lookup with a scalar scan, including unaligned
+  // windows, the high-ID fallback, wraparound and reuse after Reset.
+  arixv::Tracker tracker;
+  const auto check = [&](uint32_t prev) {
+    const uint32_t start = prev + 1;
+    uint32_t expected = start;
+    for (int i = 0; i < arixv::kResultScanCap; ++i) {
+      const uint32_t id = start + static_cast<uint32_t>(i);
+      if (!id) break;
+      if (!tracker.Find(id)) {
+        expected = id;
+        break;
+      }
+    }
+    CHECK(tracker.PredictNextResultId(prev) == expected);
+  };
+  for (uint32_t start : {1u, 63u, 64u, 1001u, 65472u, 65473u, 65536u,
+                         0xffffffc0u, 0xffffffffu}) {
+    tracker.Reset();
+    // Keep max_seen_id above the window so reset must clear the bitset.
+    tracker.OnIdUse(0xffffffffu);
+    check(start - 1);
+    for (uint32_t i = 0; i < 64 && start + i != 0; ++i) {
+      tracker.OnIdUse(start + i);
+      check(start - 1);
+    }
+    check(0xffffffffu);
+    tracker.Reset();
+    tracker.OnIdUse(0xffffffffu);
+    check(start - 1);
+  }
+}
+
 void KindRecencyListTests() {
   // Direct Tracker invariants for kind lists, kRecentTypesList aliasing,
   // forward references, Reset(), and hostile redefinitions.
@@ -1172,6 +1206,17 @@ void TypeAlgebraAndVariableStorageClassTests() {
     feed({Op(248, 2), 34});                  // OpLabel clears header state
     CHECK(tracker.CurrentFunctionParamType() == 0);
 
+    // The newest matching struct wins. Redefining it must invalidate
+    // both its old signature and any cached lookup of its replacement.
+    feed({Op(30, 4), 41, 5, 16}, 5);
+    CHECK(tracker.StructTypeOf(smembers, 2) == 41);
+    feed({Op(30, 4), 41, 16, 5}, 16);
+    CHECK(tracker.StructTypeOf(smembers, 2) == 17);
+    CHECK(tracker.StructTypeOf(swrong, 2) == 41);
+    feed({Op(19, 2), 41});
+    CHECK(tracker.StructTypeOf(swrong, 2) == 0);
+    CHECK(tracker.StructTypeOf(smembers, 2) == 17);
+
     // Cyclic struct & depth > 32 must terminate cleanly.
     feed({Op(30, 3), 40, 40}, 40);           // %40 = OpTypeStruct %40
     const uint32_t cyc_ids[4] = {12, 12, 12, 12};
@@ -1666,6 +1711,7 @@ int main() {
   M4aModules();
   LiteralModelingModules();
   Order1OpcodePromotionModules();
+  ResultPredictionTests();
   KindRecencyListTests();
   ColdStartPriorAndBoundaryTests();
   AdaptiveIdListSourceTests();
