@@ -3,8 +3,8 @@
 //
 // ARXP shader-pack tests: the public pack C API (two-stage and convenience
 // decode, encode, inspection), the documented check order and scratch
-// rules, hostile input, concurrency, encoder determinism, and the ARXP v1
-// golden vectors in tests/golden/pack (docs/format-arxp.md).
+// rules, hostile input, concurrency, encoder determinism, ARXP v1 and v2,
+// and the golden vectors in tests/golden/pack (docs/format-arxp.md).
 //
 //   pack_test --golden-dir tests/golden [--fuzz-iters N]
 //   pack_test --golden-dir tests/golden --write-pack-goldens
@@ -207,6 +207,8 @@ Bytes MustEncode(const std::vector<const Bytes*>& ms,
   CHECK(pk::Encode(v.data(), v.size(), p, &out, stats) == ARIXV_STATUS_OK);
   CHECK(pk::Encode(v.data(), v.size(), p, &again, nullptr) == ARIXV_STATUS_OK);
   CHECK(again == out);
+  CHECK(out.size() > 8 && out[4] == p.version);
+  if (stats) CHECK(stats->version == p.version);
   if ((p.codec_flags & pk::kCodecWarm) && !p.reverse_coding_order) {
     std::vector<const void*> ptrs;
     std::vector<size_t> sizes;
@@ -214,19 +216,29 @@ Bytes MustEncode(const std::vector<const Bytes*>& ms,
       ptrs.push_back(m->empty() ? nullptr : m->data());
       sizes.push_back(m->size());
     }
-    arixv_pack_encode_options o = {sizeof o, 0, p.parallelism,
-                                   p.latency_budget_pct, p.max_block_bytes};
-    if (p.codec_flags & pk::kCodecFastDecode) {
-      o.flags = ARIXV_PACK_ENCODE_FAST_DECODE;
+    // v1: ARIXV_PACK_ENCODE_V1, or FAST_DECODE (which implies it, alone
+    // or combined); v2: the default.
+    std::vector<uint32_t> flag_sets;
+    if (p.version == pk::kVersion2) {
+      flag_sets = {0u};
+    } else if (p.codec_flags & pk::kCodecFastDecode) {
+      flag_sets = {ARIXV_PACK_ENCODE_FAST_DECODE,
+                   ARIXV_PACK_ENCODE_FAST_DECODE | ARIXV_PACK_ENCODE_V1};
+    } else {
+      flag_sets = {ARIXV_PACK_ENCODE_V1};
     }
-    const uint32_t n = static_cast<uint32_t>(ms.size());
-    size_t cap = arixv_pack_encode_bound(sizes.data(), n, &o);
-    CHECK(cap >= out.size());
-    Bytes pub(cap);
-    CHECK(arixv_pack_encode(ptrs.data(), sizes.data(), n, pub.data(), &cap,
-                            &o) == ARIXV_STATUS_OK);
-    pub.resize(cap);
-    CHECK(pub == out);
+    for (uint32_t flags : flag_sets) {
+      arixv_pack_encode_options o = {sizeof o, flags, p.parallelism,
+                                     p.latency_budget_pct, p.max_block_bytes};
+      const uint32_t n = static_cast<uint32_t>(ms.size());
+      size_t cap = arixv_pack_encode_bound(sizes.data(), n, &o);
+      CHECK(cap >= out.size());
+      Bytes pub(cap);
+      CHECK(arixv_pack_encode(ptrs.data(), sizes.data(), n, pub.data(), &cap,
+                              &o) == ARIXV_STATUS_OK);
+      pub.resize(cap);
+      CHECK(pub == out);
+    }
   }
   return out;
 }
@@ -235,6 +247,12 @@ pk::EncodeParams Par(uint32_t parallelism, uint32_t budget = 0) {
   pk::EncodeParams p;
   p.parallelism = parallelism;
   p.latency_budget_pct = budget;
+  return p;
+}
+
+pk::EncodeParams ParV2(uint32_t parallelism, uint32_t budget = 0) {
+  pk::EncodeParams p = Par(parallelism, budget);
+  p.version = pk::kVersion2;
   return p;
 }
 
@@ -390,7 +408,9 @@ void TestLayouts(const std::vector<Bytes>& fx, Bytes* two_stage_out) {
 void TestInspection(const Bytes& pk_bytes) {
   const Bytes& p = pk_bytes;
   arixv_pack_info info = Inspect(p);
-  CHECK(info.magic == 0x50585241u && info.flags == 0);
+  CHECK(info.magic == 0x50585241u);
+  CHECK(info.flags == (p[4] == pk::kVersion2 ? uint32_t{ARIXV_PACK_INFO_V2}
+                                             : 0u));
   // Versioned struct: v1 size, larger with a zero-filled tail, too small or
   // too large rejected and left untouched.
   struct Big {
@@ -791,8 +811,17 @@ void TestConformance(const std::vector<Bytes>& fx) {
       CHECK(enc(&o) == ARIXV_STATUS_INVALID_ARGUMENT);
       CHECK(arixv_pack_encode_bound(sizes.data(), n, &o) == 0);
     }
-    o = {sizeof o, 2, 4, 0, 0};
-    CHECK(enc(&o) == ARIXV_STATUS_INVALID_ARGUMENT);
+    for (uint32_t bad_flags : {4u, 8u, 1u << 31}) {
+      o = {sizeof o, bad_flags, 4, 0, 0};
+      CHECK(enc(&o) == ARIXV_STATUS_INVALID_ARGUMENT);
+      CHECK(arixv_pack_encode_bound(sizes.data(), n, &o) == 0);
+    }
+    for (uint32_t ok_flags :
+         {uint32_t{ARIXV_PACK_ENCODE_V1}, uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE},
+          uint32_t{ARIXV_PACK_ENCODE_V1 | ARIXV_PACK_ENCODE_FAST_DECODE}}) {
+      o = {sizeof o, ok_flags, 4, 0, 0};
+      CHECK(enc(&o) == ARIXV_STATUS_OK);
+    }
     o = {ARIXV_PACK_ENCODE_OPTIONS_V1_SIZE - 1, 0, 4, 0, 0};
     CHECK(enc(&o) == ARIXV_STATUS_INVALID_ARGUMENT);
     size_t c = out.size();
@@ -810,7 +839,7 @@ void TestConformance(const std::vector<Bytes>& fx) {
     const size_t need = p.size();
     Bytes small(need - 1, 0x77);
     size_t sc = small.size();
-    o = {sizeof o, 0, 4, 0, 0};
+    o = {sizeof o, ARIXV_PACK_ENCODE_V1, 4, 0, 0};
     CHECK(arixv_pack_encode(ptrs.data(), sizes.data(), n, small.data(), &sc,
                             &o) == ARIXV_STATUS_BUFFER_TOO_SMALL);
     CHECK(sc == need);
@@ -820,6 +849,354 @@ void TestConformance(const std::vector<Bytes>& fx) {
     const size_t huge = size_t{UINT32_MAX} + (sizeof(size_t) > 4 ? 1 : 0);
     if (sizeof(size_t) > 4) {
       CHECK(arixv_pack_encode_bound(&huge, 1, nullptr) == 0);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ARXP v2 (format-arxp.md §3.5): same container and scratch, v2 block coding.
+// ---------------------------------------------------------------------------
+
+// Stage 1 on four threads, then stage 2 on four threads, into fresh outputs.
+void ThreadedRoundTrip(const std::vector<const Bytes*>& ms, const Bytes& pack) {
+  const arixv_pack_info info = Inspect(pack);
+  const size_t ss = static_cast<size_t>(info.scratch_size);
+  Bytes scratch(ss + 64);
+  void* sp = ss ? scratch.data() + 3 : nullptr;
+  Bufs b = MakeBufs(pack);
+  CHECK(arixv_pack_reset_scratch(pack.data(), pack.size(), sp, ss) ==
+        ARIXV_STATUS_OK);
+  std::atomic<int> bad{0};
+  for (int stage = 1; stage <= 2; ++stage) {
+    const uint32_t n =
+        stage == 1 ? info.stage1_block_count : info.stage2_block_count;
+    std::atomic<uint32_t> next{0};
+    std::vector<std::thread> th;
+    for (int t = 0; t < 4; ++t) {
+      th.emplace_back([&] {
+        for (uint32_t i; (i = next++) < n;) {
+          const arixv_status r = stage == 1 ? Stage1(pack, i, &b.view, sp, ss)
+                                            : Stage2(pack, i, &b.view, sp, ss);
+          if (r != ARIXV_STATUS_OK) ++bad;
+        }
+      });
+    }
+    for (auto& x : th) x.join();
+  }
+  CHECK(bad == 0);
+  for (size_t i = 0; i < ms.size(); ++i) CHECK(b.data[i] == *ms[i]);
+}
+
+void CheckV2Header(const Bytes& pack) {
+  CHECK(pack.size() > 8 && pack[4] == pk::kVersion2 &&
+        pack[6] == pk::kCodecWarm && pack[7] == 0);
+  CHECK(Inspect(pack).flags == ARIXV_PACK_INFO_V2);
+}
+
+void TestV2Layouts(const std::vector<Bytes>& fx, Bytes* two_stage_out) {
+  const std::vector<Bytes> mods = ApiModules(fx);
+  std::vector<const Bytes*> ms;
+  for (const Bytes& m : mods) ms.push_back(&m);
+  Bytes two_stage;
+  for (uint32_t par : {1u, 2u, 4u, 8u, 0u}) {
+    for (uint64_t cap : {uint64_t{0}, uint64_t{4096}}) {
+      for (uint32_t budget : {0u, 100u, 400u}) {
+        pk::EncodeParams p = ParV2(par, budget);
+        p.max_block_bytes = cap;
+        pk::EncodeStats st;
+        const Bytes pack = MustEncode(ms, p, &st);
+        CheckV2Header(pack);
+        CHECK(st.candidates == 1 || st.candidates == 2);
+        if (par == 1 && cap == 0) {
+          CHECK(st.stage1_blocks == 0 && st.stage2_blocks == 1);
+        }
+        // Without stage 1 the hub policies give the same layout: coded once.
+        if (par == 1 || budget == 100) {
+          CHECK(st.stage1_blocks == 0 && st.candidates == 1);
+        }
+        if (par >= 4 && budget != 100) CHECK(st.stage1_blocks > 0);
+        MustRoundTrip(ms, pack);
+        if (par == 8 && cap == 0 && budget == 0) ThreadedRoundTrip(ms, pack);
+        if (st.stage1_blocks > 0 && two_stage.empty()) two_stage = pack;
+      }
+    }
+  }
+  CHECK(!two_stage.empty());
+  *two_stage_out = two_stage;
+  // The coding-order test hook (explicit positions) also holds for v2.
+  pk::EncodeParams rev = ParV2(4);
+  rev.reverse_coding_order = true;
+  const Bytes rp = MustEncode(ms, rev);
+  CheckV2Header(rp);
+  CHECK(rp[5] == 0);
+  MustRoundTrip(ms, rp);
+  // v2 has one codec configuration (WARM); other versions do not exist.
+  const auto v = Views(ms);
+  Bytes out;
+  for (uint8_t codec : {uint8_t{0}, uint8_t{pk::kCodecFastDecode},
+                        uint8_t{pk::kCodecWarm | pk::kCodecFastDecode}}) {
+    pk::EncodeParams bad = ParV2(4);
+    bad.codec_flags = codec;
+    CHECK(pk::Encode(v.data(), v.size(), bad, &out, nullptr) ==
+          ARIXV_STATUS_INVALID_ARGUMENT);
+  }
+  for (uint8_t version : {uint8_t{0}, uint8_t{3}, uint8_t{255}}) {
+    pk::EncodeParams bad = Par(4);
+    bad.version = version;
+    CHECK(pk::Encode(v.data(), v.size(), bad, &out, nullptr) ==
+          ARIXV_STATUS_INVALID_ARGUMENT);
+  }
+  // The public default is v2; FAST_DECODE and V1 give the v1 encoder's
+  // bytes (checked against the internal v1 encode in MustEncode).
+  std::vector<const void*> ptrs;
+  std::vector<size_t> sizes;
+  for (const Bytes& m : mods) {
+    ptrs.push_back(m.empty() ? nullptr : m.data());
+    sizes.push_back(m.size());
+  }
+  const uint32_t n = static_cast<uint32_t>(mods.size());
+  size_t cap = arixv_pack_encode_bound(sizes.data(), n, nullptr);
+  Bytes pub(cap);
+  CHECK(arixv_pack_encode(ptrs.data(), sizes.data(), n, pub.data(), &cap,
+                          nullptr) == ARIXV_STATUS_OK);
+  pub.resize(cap);
+  CHECK(pub == MustEncode(ms, ParV2(0)));
+  const Bytes v1 = MustEncode(ms, Par(0));
+  CHECK(v1[4] == pk::kVersion && Inspect(v1).flags == 0);
+  std::printf("pack_test: v2 %zu bytes, v1 %zu bytes (default options)\n",
+              pub.size(), v1.size());
+}
+
+// A single-block pack split at its one block-length varint.
+struct SingleBlock {
+  Bytes head;  // header bytes before the block length
+  bool stored = false;
+  Bytes payload;
+};
+
+uint64_t GetVar(const Bytes& b, size_t* pos) {
+  uint64_t v = 0;
+  for (int shift = 0;; shift += 7) {
+    CHECK(*pos < b.size() && shift < 64);
+    const uint8_t c = b[(*pos)++];
+    v |= uint64_t{c & 0x7fu} << shift;
+    if (!(c & 0x80)) return v;
+  }
+}
+
+void PutVarTo(Bytes& out, uint64_t v) {
+  while (v >= 0x80) {
+    out.push_back(static_cast<uint8_t>(v | 0x80));
+    v >>= 7;
+  }
+  out.push_back(static_cast<uint8_t>(v));
+}
+
+SingleBlock Split(const Bytes& pack) {
+  size_t pos = 8;
+  const uint64_t m = GetVar(pack, &pos);
+  CHECK(GetVar(pack, &pos) == 0);  // no stage 1
+  CHECK(GetVar(pack, &pos) == 1);  // one block
+  for (uint64_t k = 0; k < m; ++k) {
+    (void)GetVar(pack, &pos);
+    CHECK(GetVar(pack, &pos) == 0);
+  }
+  if (!(pack[5] & pk::kPackImplicitOrder)) {
+    for (uint64_t k = 0; k < m; ++k) (void)GetVar(pack, &pos);
+  }
+  SingleBlock s;
+  s.head.assign(pack.begin(), pack.begin() + static_cast<ptrdiff_t>(pos));
+  const uint64_t lv = GetVar(pack, &pos);
+  s.stored = (lv & 1) != 0;
+  pos += 8;  // checksum
+  s.payload.assign(pack.begin() + static_cast<ptrdiff_t>(pos), pack.end());
+  CHECK(s.payload.size() == (lv >> 1));
+  return s;
+}
+
+Bytes Join(const SingleBlock& s, const Bytes& payload) {
+  Bytes out = s.head;
+  PutVarTo(out, (uint64_t{payload.size()} << 1) | (s.stored ? 1 : 0));
+  const uint64_t h = pk::Fnv1a(out.data(), out.size());
+  for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(h >> (8 * i)));
+  out.insert(out.end(), payload.begin(), payload.end());
+  return out;
+}
+
+arixv_status DecodeStatus(const Bytes& pack) {
+  arixv_pack_info info = {};
+  info.struct_size = sizeof info;
+  const arixv_status st = arixv_pack_inspect(pack.data(), pack.size(), &info);
+  if (st != ARIXV_STATUS_OK) return st;
+  Bufs b = MakeBufs(pack);
+  return arixv_pack_decode(pack.data(), pack.size(), &b.view, nullptr);
+}
+
+void TestV2Container(const std::vector<Bytes>& fx, const Bytes& v2) {
+  CheckV2Header(v2);
+  const size_t hl = pk::HeaderBytes(v2.data(), v2.size());
+  CHECK(hl > 8);
+  arixv_pack_info info = {};
+  info.struct_size = sizeof info;
+  // codec_flags must be exactly WARM: the provisional bulk packs (version 2,
+  // codec 0), FAST_DECODE and unknown bits are malformed.
+  for (uint8_t codec : {0, 2, 3, 4, 5, 9, 0x80, 0xff}) {
+    Bytes t = v2;
+    t[6] = codec;
+    Resign(t, hl);
+    CHECK(arixv_pack_inspect(t.data(), t.size(), &info) ==
+          ARIXV_STATUS_BAD_CONTAINER);
+    CHECK(DecodeStatus(t) == ARIXV_STATUS_BAD_CONTAINER);
+  }
+  // Reserved byte and pack-flag bits.
+  for (size_t at : {size_t{5}, size_t{7}}) {
+    Bytes t = v2;
+    t[at] |= 0x80;
+    Resign(t, hl);
+    CHECK(arixv_pack_inspect(t.data(), t.size(), &info) ==
+          ARIXV_STATUS_BAD_CONTAINER);
+  }
+  // Unknown versions, before any other check.
+  for (uint8_t version : {0, 3, 4, 0x7f, 0xff}) {
+    Bytes t = v2;
+    t[4] = version;
+    CHECK(arixv_pack_inspect(t.data(), t.size(), &info) ==
+          ARIXV_STATUS_UNSUPPORTED_FORMAT);
+    CHECK(DecodeStatus(t) == ARIXV_STATUS_UNSUPPORTED_FORMAT);
+  }
+  // Every proper prefix fails, and so does a trailing byte.
+  for (size_t n = 1; n < v2.size(); ++n) {
+    const Bytes t(v2.begin(), v2.begin() + static_cast<ptrdiff_t>(n));
+    const arixv_status st = arixv_pack_inspect(t.data(), t.size(), &info);
+    CHECK(st == ARIXV_STATUS_TRUNCATED || st == ARIXV_STATUS_BAD_CONTAINER);
+  }
+  Bytes trail = v2;
+  trail.push_back(0);
+  CHECK(DecodeStatus(trail) == ARIXV_STATUS_BAD_CONTAINER);
+  // Block streams do not decode under the other version: relabelled packs
+  // (valid headers) fail, they are not misread.
+  {
+    const std::vector<Bytes> mods = ApiModules(fx);
+    std::vector<const Bytes*> ms;
+    for (const Bytes& m : mods) ms.push_back(&m);
+    for (uint32_t par : {1u, 4u}) {
+      const Bytes a = MustEncode(ms, Par(par));
+      const Bytes b = MustEncode(ms, ParV2(par));
+      Bytes a2 = a;
+      a2[4] = pk::kVersion2;
+      Resign(a2, pk::HeaderBytes(a.data(), a.size()));
+      Bytes b1 = b;
+      b1[4] = pk::kVersion;
+      Resign(b1, pk::HeaderBytes(b.data(), b.size()));
+      CHECK(DecodeStatus(a2) != ARIXV_STATUS_OK);
+      CHECK(DecodeStatus(b1) != ARIXV_STATUS_OK);
+      DecodeAnything(a2, size_t{1} << 24);
+      DecodeAnything(b1, size_t{1} << 24);
+    }
+    // Every truncation of a coded v2 block stream fails (with a consistent
+    // header), as does a stream with a trailing byte.
+    const Bytes solid = MustEncode(ms, ParV2(1));
+    const SingleBlock sb = Split(solid);
+    CHECK(!sb.stored);
+    CHECK(Join(sb, sb.payload) == solid);
+    const size_t step = std::max<size_t>(1, sb.payload.size() / 600);
+    for (size_t n = 0; n < sb.payload.size(); n += step) {
+      const Bytes cut(sb.payload.begin(),
+                      sb.payload.begin() + static_cast<ptrdiff_t>(n));
+      const arixv_status st = DecodeStatus(Join(sb, cut));
+      CHECK(st == ARIXV_STATUS_TRUNCATED || st == ARIXV_STATUS_BAD_CONTAINER);
+    }
+    for (size_t k = 1; k <= 8 && k < sb.payload.size(); ++k) {
+      const Bytes cut(sb.payload.begin(), sb.payload.end() - static_cast<ptrdiff_t>(k));
+      const arixv_status st = DecodeStatus(Join(sb, cut));
+      CHECK(st == ARIXV_STATUS_TRUNCATED || st == ARIXV_STATUS_BAD_CONTAINER);
+    }
+    Bytes longer = sb.payload;
+    longer.push_back(0);
+    CHECK(DecodeStatus(Join(sb, longer)) == ARIXV_STATUS_BAD_CONTAINER);
+  }
+}
+
+// Text of `n` pseudo-random lowercase words (no NUL).
+std::string Text(uint64_t* x, size_t n) {
+  std::string s;
+  while (s.size() < n) {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    const size_t len = 2 + (*x >> 60);
+    for (size_t i = 0; i < len && s.size() < n; ++i) {
+      s.push_back(static_cast<char>('a' + ((*x >> ((5 * i) % 64)) % 26)));
+    }
+    s.push_back(' ');
+  }
+  s.resize(n);
+  return s;
+}
+
+// Modules carrying about `bytes` of 1-4 KB OpString literals each, a third
+// of them repeated from a shared set, so a block's carried string history
+// and recent-string pool both pass the 64 KiB transfer cap.
+std::vector<Bytes> StringStressModules(int count, size_t bytes) {
+  uint64_t x = 0x2545F4914F6CDD1Dull;
+  std::vector<std::string> shared;
+  for (int i = 0; i < 24; ++i) shared.push_back(Text(&x, 1024 + 97 * i));
+  std::vector<Bytes> out;
+  for (int k = 0; k < count; ++k) {
+    std::vector<uint32_t> b;
+    b.insert(b.end(), {Op(17, 2), 1});        // OpCapability Shader
+    b.insert(b.end(), {Op(14, 3), 0, 1});     // OpMemoryModel
+    uint32_t id = 1;
+    size_t total = 0;
+    while (total < bytes) {
+      x ^= x << 13;
+      x ^= x >> 7;
+      x ^= x << 17;
+      std::string s = (x % 3 == 0) ? shared[(x >> 8) % shared.size()]
+                                   : Text(&x, 1024 + (x >> 20) % 3072);
+      // Revisit a rare context after more than 64 KiB. Vary its suffix
+      // so a recent-string hit cannot bypass the match predictor.
+      if (total == 0 && k % 2 == 0) {
+        s = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" + std::to_string(k) + s;
+      }
+      std::vector<uint32_t> words;
+      AppendString(s, words);
+      b.push_back(Op(7, static_cast<uint16_t>(2 + words.size())));  // OpString
+      b.push_back(id++);
+      b.insert(b.end(), words.begin(), words.end());
+      total += s.size();
+    }
+    b.insert(b.end(), {Op(19, 2), id++});  // OpTypeVoid
+    out.push_back(Module(b, 0x00010300u, 0, id));
+  }
+  return out;
+}
+
+void TestV2Strings() {
+  const std::vector<Bytes> mods = StringStressModules(10, 36 * 1024);
+  std::vector<const Bytes*> ms;
+  size_t raw = 0;
+  for (const Bytes& m : mods) {
+    CHECK(arixv::IsSpirvModelEligible(m.data(), m.size()));
+    ms.push_back(&m);
+    raw += m.size();
+  }
+  CHECK(raw > 4 * 64 * 1024);  // one block carries well past the cap
+  for (uint32_t par : {1u, 2u, 4u}) {
+    pk::EncodeStats st;
+    const Bytes pack = MustEncode(ms, ParV2(par), &st);
+    CheckV2Header(pack);
+    CHECK(st.stored_blocks == 0);
+    MustRoundTrip(ms, pack);
+    ThreadedRoundTrip(ms, pack);
+    if (par == 1) {
+      CHECK(st.stage2_blocks == 1);
+      // A symmetric transfer bug can round-trip. Pin the stream without
+      // checking in a 212 KB fixture. Disabling either cap changes it.
+      CHECK(pk::Fnv1a(pack.data(), pack.size()) == 0xadbcf234e7f3da42ull);
+      const Bytes v1 = MustEncode(ms, Par(1));
+      std::printf("pack_test: string stress %zu raw, v2 %zu, v1 %zu bytes\n",
+                  raw, pack.size(), v1.size());
     }
   }
 }
@@ -883,6 +1260,10 @@ void Fuzz(const std::vector<Bytes>& fx, int iters) {
     if (Rand() % 4 == 0) p.codec_flags &= static_cast<uint8_t>(~pk::kCodecWarm);
     if (Rand() % 4 == 0) p.codec_flags |= pk::kCodecFastDecode;
     p.reverse_coding_order = Rand() % 4 == 0;
+    if (Rand() % 2 == 0) {
+      p.version = pk::kVersion2;
+      p.codec_flags = pk::kCodecWarm;
+    }
     Bytes pack = MustEncode(ptrs, p);
     MustRoundTrip(ptrs, pack);
     const int muts = 1 + static_cast<int>(Rand() % 4);
@@ -897,7 +1278,7 @@ void Fuzz(const std::vector<Bytes>& fx, int iters) {
   }
 }
 
-// ---- ARXP v1 golden vectors (tests/golden/pack, docs/format-arxp.md) ----
+// ---- ARXP golden vectors (tests/golden/pack, docs/format-arxp.md) ----
 // Inputs are generated deterministically from in-tree material: the decoded
 // ARX2 golden modules, ShaderLike shaders and their renumbered variants, and
 // a fixed xorshift stream for incompressible data. Each case's encoding must
@@ -962,6 +1343,9 @@ pk::EncodeParams PackGoldenParams(const PackGoldenCase& c) {
   p.reverse_coding_order = c.reverse;
   p.codec_flags = static_cast<uint8_t>((c.warm ? pk::kCodecWarm : 0) |
                                        (c.fast ? pk::kCodecFastDecode : 0));
+  // ARXP v2 cases are named "*_v2_*" (the table row format is shared with
+  // golden_test, which tells the versions apart by the file's version byte).
+  if (std::strstr(c.file, "_v2_") != nullptr) p.version = pk::kVersion2;
   return p;
 }
 
@@ -1056,13 +1440,19 @@ int main(int argc, char** argv) {
   fx.push_back(Swapped(ShaderLike(4)));
   std::printf("pack_test: %zu fixture modules\n", fx.size());
 
-  Bytes two_stage;
+  Bytes two_stage, two_stage_v2;
   TestLayouts(fx, &two_stage);
   TestInspection(two_stage);
   TestDecodeContract(fx, two_stage);
   TestConformance(fx);
+  TestV2Layouts(fx, &two_stage_v2);
+  TestInspection(two_stage_v2);
+  TestDecodeContract(fx, two_stage_v2);
+  TestV2Container(fx, two_stage_v2);
+  TestV2Strings();
   TestLog2Q16();
   TestHostile(two_stage);
+  TestHostile(two_stage_v2);
   if (!golden_dir.empty()) TestPackGoldens(golden_dir, false);
   Fuzz(fx, fuzz_iters);
   std::printf("pack_test: ok (%d fuzz iterations)\n", fuzz_iters);

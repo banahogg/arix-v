@@ -9,7 +9,9 @@
 //    positions checked unique, every block non-empty.
 //  - Payload offsets are prefix sums of block lengths: disjoint by
 //    construction, ending exactly at the input end.
-//  - Blocks are coded (src/pack_block.inc) or stored verbatim.
+//  - Blocks are coded (src/pack_block.inc) or stored verbatim. Versions 1
+//    and 2 share the container and scratch layout; only block coding
+//    differs.
 //  - Scratch layout is derived from module sizes only: cache-line
 //    completion records, then one 64-byte-aligned slice per stage-1 block.
 //    Stage 2 reads slices in place.
@@ -110,6 +112,7 @@ struct Header {
   uint32_t m = 0, s1 = 0, s2 = 0;
   size_t header_len = 0;
   uint64_t checksum = 0;
+  uint8_t version = 0;
   uint8_t codec = 0;
   std::vector<ModMeta> mods;      // per module
   std::vector<BlockMeta> blocks;  // per block (s1 + s2)
@@ -149,14 +152,21 @@ arixv_status Parse(const void* in_v, size_t n, Header* h) {
     return ARIXV_STATUS_BAD_CONTAINER;
   }
   if (n < 5) return ARIXV_STATUS_TRUNCATED;
-  if (in[4] != kVersion) return ARIXV_STATUS_UNSUPPORTED_FORMAT;
+  const uint8_t version = in[4];
+  if (version != kVersion && version != kVersion2) {
+    return ARIXV_STATUS_UNSUPPORTED_FORMAT;
+  }
   if (n < 8) return ARIXV_STATUS_TRUNCATED;
   const uint8_t pack_flags = in[5];
   const uint8_t codec = in[6];
-  if ((pack_flags & ~kPackImplicitOrder) != 0 ||
-      (codec & ~kCodecMask) != 0 || in[7] != 0) {
+  // v2 has exactly one codec configuration: WARM (this also rejects the
+  // provisional bulk-format packs, which used version 2 with codec 0).
+  const bool codec_ok =
+      version == kVersion ? (codec & ~kCodecMask) == 0 : codec == kCodecWarm;
+  if ((pack_flags & ~kPackImplicitOrder) != 0 || !codec_ok || in[7] != 0) {
     return ARIXV_STATUS_BAD_CONTAINER;
   }
+  h->version = version;
   h->codec = codec;
   const bool implicit = (pack_flags & kPackImplicitOrder) != 0;
   size_t pos = 8;
@@ -364,7 +374,7 @@ arixv_status DecodeOne(const uint8_t* in, const Header& h, uint32_t b,
     sizes[j] = h.mods[h.members[blk.first + j]].size;
   }
   return DecodeBlock(in + blk.payload_off,
-                     static_cast<size_t>(blk.payload_len), h.codec,
+                     static_cast<size_t>(blk.payload_len), h.version, h.codec,
                      sizes.data(), blk.count, shared, ns, mods);
 }
 
@@ -497,7 +507,9 @@ ARIXV_NOINLINE arixv_status InspectImpl(const void* in, size_t in_size,
   if (st != ARIXV_STATUS_OK) return st;
   const uint32_t caller_size = info->struct_size;
   info->magic = kInfoMagic;
-  info->flags = (h.codec & kCodecFastDecode) ? ARIXV_PACK_INFO_FAST_DECODE : 0;
+  info->flags = h.version == kVersion2           ? ARIXV_PACK_INFO_V2
+                : (h.codec & kCodecFastDecode) ? ARIXV_PACK_INFO_FAST_DECODE
+                                               : 0;
   info->module_count = h.m;
   info->stage1_block_count = h.s1;
   info->stage2_block_count = h.s2;

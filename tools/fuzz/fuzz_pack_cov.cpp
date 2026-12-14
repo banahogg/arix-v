@@ -127,8 +127,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   p.parallelism = sel & 7;
   p.latency_budget_pct = (sel & 8) ? 100 + 50u * ((sel >> 4) & 7) : 0;
   p.max_block_bytes = (sel & 0x40) ? 1024 : 0;
-  if (sel & 0x10) p.codec_flags |= pk::kCodecFastDecode;
-  if ((sel & 0x24) == 0x24) p.codec_flags &= ~pk::kCodecWarm;
+  // Alternate formats independently of width, block cap and duplicates.
+  if (sel & 0x10) {
+    p.version = pk::kVersion2;
+  } else {
+    if (sel & 0x20) p.codec_flags |= pk::kCodecFastDecode;
+    if ((sel & 0x0c) == 0x0c) p.codec_flags &= ~pk::kCodecWarm;
+  }
   p.reverse_coding_order = (sel & 0x21) == 0x21;
   Bytes pack, again;
   arixv_status st = pk::Encode(views.data(), views.size(), p, &pack, nullptr);
@@ -137,6 +142,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   for (const Bytes& m : mods) sizes.push_back(m.size());
   const size_t bound = arixv_pack_encode_bound(
       sizes.data(), static_cast<uint32_t>(sizes.size()), nullptr);
+  if (pack.size() < 8 || pack[4] != p.version || pack[6] != p.codec_flags)
+    Fail("unexpected version or codec flags", st);
   if (pack.size() > bound) Fail("pack exceeds arixv_pack_encode_bound", st);
   if ((sel & 3) == 0) {
     st = pk::Encode(views.data(), views.size(), p, &again, nullptr);

@@ -74,14 +74,16 @@ if [ "$PACK" = 1 ]; then
 fi
 group=0
 for ((i = 0; i + 1 < ${#seed_files[@]} && group < 200; i += 3, group++)); do
-  members=("${seed_files[@]:i:4}")
+  # Include enough members for stage-1 sources and long warm chains.
+  members=("${seed_files[@]:i:12}")
   cat "${members[@]}" >"$OUT/pack-rt/seeds/group$group"
   # shellcheck disable=SC2059
   printf "$(printf '\\%03o' $((group % 256)))" >>"$OUT/pack-rt/seeds/group$group"
-  for opts in "--parallelism 1" "--parallelism 4" "--parallelism 8 --fast-decode"; do
+  for opts in "--parallelism 1" "--parallelism 4" "--format=v1 --parallelism 4" \
+              "--parallelism 8 --fast-decode"; do
     # shellcheck disable=SC2086
     "$BUILD/arixv" pack $opts "$OUT/pack-dec/seeds/group$group-${opts// /_}.arxp" \
-      "${members[@]}" >/dev/null 2>&1 || true
+      "${members[@]}" >/dev/null
   done
 done
 

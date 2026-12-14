@@ -5,7 +5,7 @@
 // (ARXP, include/arixv/arixv.h) through the public C entry points.
 //
 //   arixv_pack_api_bench [--parallelism 1,4,8,16] [--workers 1,4,8,16]
-//                        [--runs N] [--budget PCT] [--fast-decode]
+//                        [--runs N] [--budget PCT] [--format=v1] [--fast-decode]
 //                        [--id ID] -- A.spv ... | @list
 //
 // Per parallelism setting, one JSON line:
@@ -246,6 +246,10 @@ int main(int argc, char** argv) {
       ++i;
       break;
     }
+    if (s == "--format=v1") {
+      flags |= ARIXV_PACK_ENCODE_V1;
+      continue;
+    }
     if (s == "--fast-decode") {
       flags |= ARIXV_PACK_ENCODE_FAST_DECODE;
       continue;
@@ -441,7 +445,7 @@ int main(int argc, char** argv) {
       }
     }
     std::printf(
-        "{\"id\":\"%s\",\"fast_decode\":%d,\"budget\":%u,\"parallelism\":%llu,\"members\":%zu,"
+        "{\"id\":\"%s\",\"version\":%d,\"fast_decode\":%d,\"budget\":%u,\"parallelism\":%llu,\"members\":%zu,"
         "\"original_bytes\":%zu,\"arx2_bytes\":%zu,\"pack_bytes\":%zu,"
         "\"stage1_blocks\":%u,\"stage2_blocks\":%u,\"stage1_bytes\":%llu,"
         "\"scratch_size\":%llu,\"largest_block_bytes\":%llu,"
@@ -451,7 +455,9 @@ int main(int argc, char** argv) {
         "\"encode_ms\":%.1f,\"verified\":%s,\"job_ms_sum\":%.3f,"
         "\"stage1_job_ms_max\":%.3f,\"stage2_job_ms_max\":%.3f,"
         "\"workers\":[",
-        id.c_str(), flags ? 1 : 0, budget, static_cast<unsigned long long>(par), mods.size(),
+        id.c_str(), (info.flags & ARIXV_PACK_INFO_V2) ? 2 : 1,
+        (info.flags & ARIXV_PACK_INFO_FAST_DECODE) ? 1 : 0, budget,
+        static_cast<unsigned long long>(par), mods.size(),
         original, arx2_bytes, pack.size(), info.stage1_block_count,
         info.stage2_block_count,
         static_cast<unsigned long long>(stage1_bytes),

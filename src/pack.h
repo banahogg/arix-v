@@ -24,6 +24,10 @@ namespace pack {
 
 inline constexpr uint8_t kMagic[4] = {'A', 'R', 'X', 'P'};
 inline constexpr uint8_t kVersion = 1;
+// Version 2: the v1 container and block structure with richer WARM
+// transfer and ID prediction (format-arxp.md §3.3); codec_flags must be
+// exactly kCodecWarm.
+inline constexpr uint8_t kVersion2 = 2;
 // pack_flags (header byte 5).
 inline constexpr uint8_t kPackImplicitOrder = 1;
 // codec_flags (header byte 6): options of every coded block.
@@ -82,11 +86,12 @@ struct Copy {
   uint32_t at, base, pos, len;
 };
 
-// Decodes one coded block payload: `count` members with the given sizes in
-// coding order, after `ns` shared members. The payload must be consumed
-// exactly. On error `*out` is unspecified.
+// Decodes one coded block payload of a `version` pack: `count` members with
+// the given sizes in coding order, after `ns` shared members. The payload
+// must be consumed exactly. On error `*out` is unspecified.
 arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
-                         uint8_t codec_flags, const uint64_t* sizes,
+                         uint8_t version, uint8_t codec_flags,
+                         const uint64_t* sizes,
                          uint32_t count, const SharedMember* shared,
                          size_t ns, std::vector<DecodedMember>* out);
 
@@ -99,15 +104,19 @@ struct ModuleView {
 using Plan = std::vector<std::vector<Copy>>;  // per member, sorted by `at`
 
 // Greedy copy planner over the block's members, with the shared members as
-// extra copy sources. `plan` gets one entry per member.
+// extra copy sources. `plan` gets one entry per member. `version` selects
+// the v1 planner or the v2 one (v2 restoration costs, WARM-chain literal
+// costs, more candidates); both are pure encoder choices.
 void PlanBlock(const ModuleView* modules, size_t count,
-               const SharedMember* shared, size_t ns, Plan* plan);
+               const SharedMember* shared, size_t ns, Plan* plan,
+               uint8_t version = kVersion);
 
-// Encodes one block payload following `plan` (copies are an encoder
-// choice; the decoder needs no plan). Returns false only on an internal
-// inconsistency.
+// Encodes one block payload of a `version` pack following `plan` (copies
+// are an encoder choice; the decoder needs no plan). Returns false only on
+// an internal inconsistency.
 bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
-                 uint8_t codec_flags, const SharedMember* shared, size_t ns,
+                 uint8_t version, uint8_t codec_flags,
+                 const SharedMember* shared, size_t ns,
                  std::vector<uint8_t>* payload);
 
 // Test hook: the planner's integer log2, floor(log2(x) * 2^16), x >= 1.
@@ -130,14 +139,21 @@ struct EncodeParams {
   uint64_t max_block_bytes = 0;
   uint8_t codec_flags = kCodecWarm;
   bool reverse_coding_order = false;  // test hook: explicit header positions
+  // kVersion (the frozen v1 encoder; the default here, for the internal
+  // tests) or kVersion2 (codec_flags must be kCodecWarm). The public
+  // arixv_pack_encode defaults to kVersion2.
+  uint8_t version = kVersion;
 };
 struct EncodeStats {
   uint32_t stage1_blocks = 0, stage2_blocks = 0, stored_blocks = 0;
   uint64_t stage1_bytes = 0, largest_block_bytes = 0, header_bytes = 0;
+  uint8_t version = 0;      // of the emitted pack
+  uint32_t candidates = 0;  // complete layouts encoded (v2: 1 or 2)
 };
 // Inputs must already be validated (count in [1, kMaxModules], sizes at
 // most UINT32_MAX, data non-NULL when size > 0, codec_flags within
-// kCodecMask, budget 0 or 100..100000).
+// kCodecMask, budget 0 or 100..100000). An invalid version / codec_flags
+// pair is INVALID_ARGUMENT.
 arixv_status Encode(const ModuleView* modules, size_t count,
                     const EncodeParams& params, std::vector<uint8_t>* out,
                     EncodeStats* stats);

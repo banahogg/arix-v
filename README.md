@@ -207,6 +207,12 @@ blob per shader for sets of related shaders. It decodes in at most two stages
 of independent blocks that your job system schedules; the library starts no
 threads and every call is stateless.
 
+The pack encoder defaults to **ARXP v2**. For v1-only readers, set
+`ARIXV_PACK_ENCODE_V1` or use `pack --format=v1`. The existing
+`ARIXV_PACK_ENCODE_FAST_DECODE` option (`--fast-decode`) also selects v1.
+The decoder reads both versions automatically. Check
+`info.flags & ARIXV_PACK_INFO_V2` or run `arixv info` to identify v2.
+
 ```c
 arixv_pack_info info = {0};
 info.struct_size = sizeof(info);
@@ -264,6 +270,7 @@ build/release/arixv --version
 # Shader packs: code many modules together, then unpack them in order
 # (<dir>/00000.spv, 00001.spv, ...); info reports blocks and sizes.
 build/release/arixv pack -v build/shaders.arxp shaders/*.spv
+build/release/arixv pack --format=v1 build/legacy.arxp shaders/*.spv
 build/release/arixv pack --parallelism 1 build/solid.arxp shaders/*.spv
 build/release/arixv unpack build/shaders.arxp build/unpacked
 build/release/arixv info build/shaders.arxp
@@ -324,7 +331,7 @@ consumers (`ARIXV_PACK=0` is propagated).
   `tests/golden/`. See [`docs/format-arx2.md`](docs/format-arx2.md) for the
   full specification.
 - **Format stability (`ARXP`):** The pack container is versioned
-  independently (`ARXP` v1, [`docs/format-arxp.md`](docs/format-arxp.md)),
+  independently (`ARXP` v1 and v2, [`docs/format-arxp.md`](docs/format-arxp.md)),
   reuses the frozen ARX2 model unchanged, and has its own golden vectors in
   `tests/golden/pack/`. Encoder layout choices may change between releases;
   every v1 pack decodes with every v1 decoder.

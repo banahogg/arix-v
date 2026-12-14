@@ -274,13 +274,29 @@ def main() -> int:
         empty.write_bytes(b"")
         inputs = [*spv_files, noise, spv_files[0], empty]
         pack = tmp_path / "set.arxp"
-        for extra in ([], ["--parallelism", "1"], ["--parallelism", "4", "--fast-decode",
-                                                   "--latency-budget", "300",
-                                                   "--max-block-bytes", "100000"]):
+        for args in (["--format=v3"], ["--format=v1", "--format=v2"],
+                     ["--format=v2", "--fast-decode"], ["--fast-decode", "--format=v2"]):
+            r = run(cli, ["pack", *args, str(pack), str(src0)])
+            require(r.returncode == 2 and not pack.exists(), f"accepted {args}")
+        cases = [([], 2), (["--format=v2"], 2), (["--parallelism", "1"], 2),
+                 (["--format=v1"], 1), (["--format=v1", "--fast-decode"], 1),
+                 (["--parallelism", "4", "--fast-decode", "--latency-budget", "300",
+                   "--max-block-bytes", "100000"], 1)]
+        for index, (extra, version) in enumerate(cases):
             r = run(cli, ["pack", "-v", *extra, str(pack), *map(str, inputs)])
             require(r.returncode == 0, f"pack {extra} failed: {r.stderr!r}")
             require(b"modules" in r.stderr, f"pack -v summary missing: {r.stderr!r}")
-            out_dir = tmp_path / f"unpacked{len(extra)}"
+            encoded = pack.read_bytes()
+            require(encoded[:5] == b"ARXP" + bytes([version]), f"wrong version for {extra}")
+            require(encoded[6] == (3 if "--fast-decode" in extra else 1), "wrong codec flags")
+            if index == 0:
+                default_pack = encoded
+            if extra == ["--format=v2"]:
+                require(encoded == default_pack, "explicit v2 differs from default")
+            r = run(cli, ["info", str(pack)])
+            require(r.returncode == 0 and f"version={version}".encode() in r.stdout,
+                    f"missing pack version for {extra}")
+            out_dir = tmp_path / f"unpacked{index}"
             r = run(cli, ["unpack", str(pack), str(out_dir)])
             require(r.returncode == 0, f"unpack failed: {r.stderr!r}")
             got = sorted(out_dir.iterdir())

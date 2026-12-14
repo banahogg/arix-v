@@ -9,7 +9,7 @@
 // also verifies that re-encoding each decoded payload produces byte-identical
 // ARX2 output.
 //
-// Also checks the ARXP v1 pack vectors in tests/golden/pack through the
+// Also checks the ARXP pack vectors in tests/golden/pack through the
 // public pack API: each decodes (single-call and two-stage) to its recorded
 // inputs, and, with the encoder, packs encodable through the public options
 // re-encode byte for byte.
@@ -209,6 +209,8 @@ void CheckPackGolden(const std::filesystem::path& dir,
   arixv_pack_info info{};
   info.struct_size = sizeof(info);
   CHECK(arixv_pack_inspect(pack.data(), pack.size(), &info) == ARIXV_STATUS_OK);
+  CHECK(pack.size() >= 8 && (pack[4] == 1 || pack[4] == 2));
+  CHECK(((info.flags & ARIXV_PACK_INFO_V2) != 0) == (pack[4] == 2));
   CHECK(info.module_count == c.modules && info.stage1_block_count == c.s1 &&
         info.stage2_block_count == c.s2);
   CHECK(((info.flags & ARIXV_PACK_INFO_FAST_DECODE) != 0) == c.fast);
@@ -255,7 +257,8 @@ void CheckPackGolden(const std::filesystem::path& dir,
         ptrs[i] = data[i].empty() ? nullptr : data[i].data();
       }
       const arixv_pack_encode_options eo = {
-          sizeof(eo), c.fast ? uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE} : 0u,
+          sizeof(eo), c.fast ? uint32_t{ARIXV_PACK_ENCODE_FAST_DECODE}
+                             : (pack[4] == 1 ? uint32_t{ARIXV_PACK_ENCODE_V1} : 0u),
           c.parallelism, c.budget, 0};
       size_t n = arixv_pack_encode_bound(caps.data(), info.module_count, &eo);
       std::vector<uint8_t> again(n);

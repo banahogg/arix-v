@@ -13,7 +13,7 @@
 //   a flag says whether a copy of an instruction run from an earlier member
 //   starts here. A copy codes rep-or-(distance, position), a length, and for
 //   every ID word of the copied run a restoration choice (correspondence map
-//   hit, base + running delta, or an explicit zigzag delta). Copied
+//   hit, running delta, v2 fresh or neighbour, or explicit offset). Copied
 //   instructions are then trained through the model: the encoder path runs
 //   on the known words with a coder that only updates probabilities, so the
 //   model state after a copy equals the state after coding it.
@@ -28,8 +28,8 @@ namespace {
 // the allowlisted families are copied by value from the previous structural
 // member's final state into destination-owned arena contexts, keyed by their
 // grammar-derived table index. No tracker/ID/type/import state, operand
-// caches, predictors, ID-slot handles, literal or string state, or arena
-// pointers cross the boundary. A context the previous member never created
+// caches, ID-slot handles or arena pointers cross the boundary. V2 also
+// transfers bounded string history. A context the previous member never created
 // stays uncreated, so it is built with its first-use priors exactly as in a
 // standalone module.
 // ---------------------------------------------------------------------------
@@ -239,6 +239,206 @@ inline std::unique_ptr<ModelState> NextModel(
   return model;
 }
 
+// ---------------------------------------------------------------------------
+// ARXP v2 transfer (format-arxp.md §3.3): on top of the v1 families, the
+// header, ID-probability, literal and string-probability models, and the
+// string history (match history and recent-string pool) capped at
+// kStringCarryCap bytes each. Values and ages carry; module-local state
+// (tracker, IDs, types, operand caches, last-ID/literal caches, integer
+// constant caches) stays fresh.
+// ---------------------------------------------------------------------------
+constexpr size_t kStringCarryCap = 64 * 1024;
+
+template <class V>
+void WalkByteModel(V& v, ByteModel& d, const ByteModel& s) {
+  for (size_t i = 0; i < s.tree.size(); ++i) {
+    if (v.Ctx(d.arena, d.tree[i], s.tree[i])) {
+      WalkLazyLeafTree8(v, d.arena, *d.tree[i], *s.tree[i]);
+    }
+  }
+}
+
+template <class V>
+void WalkHeader(V& v, ModelState& d, const ModelState& s) {
+  v.P(d.swapped_flag, s.swapped_flag);
+  v.P(d.version_canonical, s.version_canonical);
+  WalkCdfs(v, d.version_major.tables, s.version_major.tables);
+  WalkCdfs(v, d.version_minor.tables, s.version_minor.tables);
+  WalkByteModel(v, d.generator_bytes, s.generator_bytes);
+  v.P(d.generator_registered, s.generator_registered);
+  WalkLazyLeafTree8(v, d.arena, d.generator_id, s.generator_id);
+  WalkUintSlot(v, d.arena, d.generator_id_escape, s.generator_id_escape);
+  v.P(d.schema_zero, s.schema_zero);
+  v.P(d.bound_matches, s.bound_matches);
+  v.P(d.var_sc_matches, s.var_sc_matches);
+}
+
+template <class V>
+void WalkIdProbs(V& v, ModelState& d, const ModelState& s) {
+  WalkProbs(v, d.result_next, s.result_next);
+  v.P(d.result_in_run, s.result_in_run);
+  WalkCdfs(v, d.result_run_rank.tables, s.result_run_rank.tables);
+  v.P(d.result_in_fwd, s.result_in_fwd);
+  WalkCdfs(v, d.result_fwd_rank.tables, s.result_fwd_rank.tables);
+  for (size_t i = 0; i < s.result_delta.size(); ++i) {
+    WalkUint(v, d.arena, d.result_delta[i], s.result_delta[i]);
+  }
+  for (size_t i = 0; i < s.type_in_list.size(); ++i) {
+    v.P(d.type_in_list[i], s.type_in_list[i]);
+    WalkCdfs(v, d.type_rank[i].tables, s.type_rank[i].tables);
+    WalkUintSlot(v, d.arena, d.type_escape[i], s.type_escape[i]);
+  }
+  for (size_t c = 0; c < s.id_escape.size(); ++c) {
+    for (size_t sl = 0; sl < s.id_escape[c].size(); ++sl) {
+      WalkUintSlot(v, d.arena, d.id_escape[c][sl], s.id_escape[c][sl]);
+    }
+  }
+  // Per-(instruction, slot) ID probability models and the result-type
+  // choice. The last-ID, last-list and last-literal caches are module-local
+  // and never carried.
+  for (size_t i = 0; i < s.inst_contexts.size(); ++i) {
+    if (!s.inst_contexts[i]) continue;
+    const InstGroup& sg = s.inst_contexts[i]->group;
+    bool has_slot = false;
+    for (size_t sl = 0; sl < 16; ++sl) {
+      if (sg.id_slot[sl] != 0) {
+        has_slot = true;
+        break;
+      }
+    }
+    // A used result-type choice has a nonzero root age (lane 0).
+    const bool has_rtc = sg.result_type_choice.tables[0].d[0] != 0;
+    if (!has_slot && !has_rtc) continue;
+    if (!d.inst_contexts[i]) d.inst_contexts[i].Make(d.arena);
+    InstGroup& dg = d.inst_contexts[i]->group;
+    if (has_rtc) {
+      WalkCdfs(v, dg.result_type_choice.tables, sg.result_type_choice.tables);
+    }
+    if (has_slot) {
+      for (size_t sl = 0; sl < 16; ++sl) {
+        const uint16_t sh = sg.id_slot[sl];
+        if (sh == 0) continue;
+        const IdSlotModel& sm = s.id_slots[sh - 1u];
+        IdSlotModel& dm = d.IdSlot(dg.id_slot[sl]);
+        v.P(dm.in_typed, sm.in_typed);
+        v.P(dm.in_list, sm.in_list);
+        WalkCdfs(v, dm.typed_rank.tables, sm.typed_rank.tables);
+        WalkCdfs(v, dm.rank.tables, sm.rank.tables);
+      }
+    }
+  }
+}
+
+template <class V>
+void WalkLiterals(V& v, ModelState& d, const ModelState& s) {
+  for (size_t i = 0; i < s.integer_values.size(); ++i) {
+    WalkUintSlot(v, d.arena, d.integer_values[i], s.integer_values[i]);
+  }
+  if (v.Ctx(d.arena, d.enum_literals, s.enum_literals)) {
+    // Only the stride-match probabilities; the entry cache stays empty.
+    for (size_t i = 0; i < 9; ++i) {
+      v.P(d.enum_literals->stride_match[i], s.enum_literals->stride_match[i]);
+    }
+  }
+  WalkUintSlot(v, d.arena, d.context_number, s.context_number);
+  WalkUintSlot(v, d.arena, d.context_int, s.context_int);
+  // int_const_cache is keyed by module-local type IDs: never carried.
+  v.P(d.float_zero, s.float_zero);
+  v.P(d.float_sign, s.float_sign);
+  v.P(d.float_mant_zero, s.float_mant_zero);
+  WalkUintSlot(v, d.arena, d.float_exp, s.float_exp);
+  WalkUintSlot(v, d.arena, d.float_mant, s.float_mant);
+  v.P(d.context_high_signext, s.context_high_signext);
+  WalkUintSlot(v, d.arena, d.spec_constant_op, s.spec_constant_op);
+  for (size_t i = 0; i < s.ext_inst_nums.size(); ++i) {
+    if (v.Ctx(d.arena, d.ext_inst_nums[i], s.ext_inst_nums[i])) {
+      ExtInstNumberModel& dm = *d.ext_inst_nums[i];
+      const ExtInstNumberModel& sm = *s.ext_inst_nums[i];
+      v.P(dm.known, sm.known);
+      WalkLazyLeafTree8(v, d.arena, dm.index, sm.index);
+      WalkUint(v, d.arena, dm.escape, sm.escape);
+    }
+  }
+  WalkUintSlot(v, d.arena, d.ext_inst_unknown, s.ext_inst_unknown);
+}
+
+template <class V>
+void WalkStrings(V& v, ModelState& d, const ModelState& s) {
+  v.P(d.string_match, s.string_match);
+  WalkCdfs(v, d.string_rank.tables, s.string_rank.tables);
+  v.P(d.string_canonical, s.string_canonical);
+  StringModel& dm = *d.strings;
+  const StringModel& sm = *s.strings;
+  for (size_t i = 0; i < sm.dict_flag.size() && i < dm.dict_flag.size(); ++i) {
+    v.P(dm.dict_flag[i], sm.dict_flag[i]);
+  }
+  WalkCdfs(v, dm.dict_index.tables, sm.dict_index.tables);
+  WalkProbs(v, dm.match_flag, sm.match_flag);
+  WalkLazyLeafTree8(v, dm.bytes.arena, dm.order0, sm.order0);
+  WalkByteModel(v, dm.bytes, sm.bytes);
+}
+
+// Moves the capped string history out of `s` (dead afterwards) into `d`:
+//  - match history: the newest kStringCarryCap bytes. Match-table positions
+//    into the primer are kept, positions after the dropped bytes move down
+//    by the dropped count, and positions into them become 0 (none). Lookup
+//    verifies its context bytes, so a position is only a prediction.
+//  - recent-string pool: the most recent strings, in rank order, while their
+//    total size stays within kStringCarryCap; slot i holds rank i.
+// Trimming depends only on decoded data at a fixed point, so encoder and
+// decoder agree. Below both caps this carries the state unchanged.
+inline void MoveStringHistory(ModelState& d, ModelState& s) {
+  StringModel& dm = *d.strings;
+  StringModel& sm = *s.strings;
+  const size_t n = sm.history.size();
+  const size_t drop = n > kStringCarryCap ? n - kStringCarryCap : 0;
+  dm.history = std::move(sm.history);
+  if (drop) {
+    dm.history.erase(dm.history.begin(),
+                     dm.history.begin() + static_cast<ptrdiff_t>(drop));
+  }
+  if (sm.match) {
+    dm.match.Make(dm.bytes.arena);
+    const uint64_t primer = GetStringPrimer().size();
+    for (size_t i = 0; i < sm.match->pos.size(); ++i) {
+      const uint32_t p = sm.match->pos[i];
+      dm.match->pos[i] = drop == 0 || p < primer ? p
+                         : p >= primer + drop    ? static_cast<uint32_t>(p - drop)
+                                                 : 0u;
+    }
+  }
+  d.recent_string_pool.clear();
+  uint64_t bytes = 0;
+  uint8_t cnt = 0;
+  for (uint32_t i = 0; i < s.recent_string_count; ++i) {
+    std::string& str = s.recent_string_pool[s.recent_string_order[i]];
+    if (bytes + str.size() > kStringCarryCap) break;
+    bytes += str.size();
+    d.recent_string_pool.push_back(std::move(str));
+    d.recent_string_order[cnt] = cnt;
+    ++cnt;
+  }
+  d.recent_string_count = cnt;
+}
+
+// The model for the next structural member of an ARXP v2 block. `prev` is
+// dead afterwards: its string buffers are moved, not copied.
+inline std::unique_ptr<ModelState> NextModelV2(
+    const std::unique_ptr<ModelState>& prev) {
+  auto model = std::make_unique<ModelState>();
+  if (!prev) return model;
+  ModelState& d = *model;
+  ModelState& s = *prev;
+  CopyVisitor v{kCarryAges};
+  Walk(v, d, s, kFamilyAll);
+  WalkHeader(v, d, s);
+  WalkIdProbs(v, d, s);
+  WalkLiterals(v, d, s);
+  WalkStrings(v, d, s);
+  MoveStringHistory(d, s);
+  return model;
+}
+
 }  // namespace pack_transfer
 
 namespace pack_codec {
@@ -418,6 +618,9 @@ struct SignalModels {
   Prob map_hit[3];
   Prob delta_hit[3][2];
   GammaModel dup_dist, base_dist, len_rep, len_new, explicit_id[3];
+  // ARXP v2 only: the fresh-ID (defs) and neighbour candidates, by role.
+  Prob fresh[3];
+  Prob near[3];
 };
 
 struct Frame {
@@ -537,8 +740,9 @@ class IdTable {
 // indexed by base and stamped with the target (as IdTable), so a target
 // copying from a few bases costs O(1) setup, not O(members before it).
 struct CopyMap {
-  uint32_t stamp = 0;  // target + 1 that owns `delta`; else delta is 0
+  uint32_t stamp = 0;  // target + 1 that owns the deltas; else they are 0
   uint32_t delta = 0;
+  uint32_t def_delta = 0;  // ARXP v2: running delta of result IDs only
 };
 
 // FAST_DECODE (no-adapt) string state update: mirrors CodeString with a
@@ -997,6 +1201,7 @@ struct Hook {
   bool copies_allowed = false;
   bool any_candidate = false;
   bool adapt = true;  // train copied instructions' probabilities
+  bool v2 = false;    // ARXP v2 ID restoration (RestoreIdV2)
   // Target words (native): encoder input, or the decoder's output buffer.
   const uint32_t* target = nullptr;
   // Encoder plan for this member.
@@ -1018,6 +1223,9 @@ struct Hook {
   int64_t cost_last = 0;
   std::vector<int64_t> costs;
   std::vector<uint32_t> restored;
+  // ARXP v2: the largest ID word of this member so far (literal
+  // instructions after they are coded, restored IDs as they are restored).
+  uint32_t max_id = 0;
 
   void Begin(bool swapped) {
     copies_allowed = signal && !swapped && any_candidate;
@@ -1033,10 +1241,86 @@ struct Hook {
     }
     ++inst_index;
     prev_copied = 0;
+    if (v2) {
+      for (size_t i = start; i < end; ++i) {
+        if (roles[i] && target[5 + i] > max_id) max_id = target[5 + i];
+      }
+    }
+  }
+
+  // ARXP v2 restoration (format-arxp.md §3.3): candidates in order, each a
+  // hit bit. The first hit wins. Skip fresh and near if already rejected,
+  // but always code the delta bit after a map miss.
+  //   map      t == m(b) (if b has an entry)
+  //   delta    t == b + d, where defs use their own running delta
+  //   fresh    defs only: t == max_id + 1
+  //   near     t == m(b - j) + j (j = 1..4), else m(b + j) - j (j = 1..2),
+  //            from the first entry found
+  //   explicit gamma(zigzag(t - (b + d)))
+  uint32_t RestoreIdV2(Bits& bits, uint32_t base, CopyMap& cm, int role,
+                       uint32_t b, uint32_t t_enc) {
+    constexpr bool enc = Bits::kEncoding;
+    const uint32_t stamp = k + 1;
+    uint32_t mapped = 0;
+    size_t at = 0;
+    IdTable& tab = (*ids)[base];
+    const bool has = tab.Find(b, stamp, &mapped, &at);
+    const uint32_t dp = b + (role == 1 ? cm.def_delta : cm.delta);
+    uint32_t t;
+    if (has && bits.CodeBit(sig->map_hit[role], enc && mapped == t_enc)) {
+      t = mapped;
+    } else if (bits.CodeBit(sig->delta_hit[role][has ? 1 : 0],
+                            enc && dp == t_enc)) {
+      t = dp;
+    } else {
+      auto rejected = [&](uint32_t v) {
+        return (has && v == mapped) || v == dp;
+      };
+      const uint32_t fresh = max_id + 1;
+      bool done = false;
+      if (role == 1 && !rejected(fresh) &&
+          bits.CodeBit(sig->fresh[role], enc && fresh == t_enc)) {
+        t = fresh;
+        done = true;
+      }
+      if (!done) {
+        uint32_t near = 0, v = 0;
+        size_t unused = 0;
+        bool found = false;
+        for (uint32_t j = 1; j <= 4 && !found; ++j) {
+          if (tab.Find(b - j, stamp, &v, &unused)) {
+            found = true;
+            near = v + j;
+          }
+        }
+        for (uint32_t j = 1; j <= 2 && !found; ++j) {
+          if (tab.Find(b + j, stamp, &v, &unused)) {
+            found = true;
+            near = v - j;
+          }
+        }
+        if (found && !rejected(near) && !(role == 1 && near == fresh) &&
+            bits.CodeBit(sig->near[role], enc && near == t_enc)) {
+          t = near;
+          done = true;
+        }
+      }
+      if (!done) {
+        const uint32_t z = CodeGamma(bits, sig->explicit_id[role],
+                                     enc ? ZigZag(t_enc - dp) : 0u);
+        t = dp + UnZigZag(z);
+      }
+    }
+    tab.Set(at, b, stamp, t);
+    cm.delta = t - b;
+    if (role == 1) cm.def_delta = t - b;
+    if (t > max_id) max_id = t;
+    return t;
   }
 
   uint32_t RestoreId(Bits& bits, uint32_t base, CopyMap& cm, int role,
                      uint32_t b, uint32_t t_enc) {
+    if (v2) return RestoreIdV2(bits, base, cm, role, b, t_enc);
     uint32_t mapped = 0;
     size_t at = 0;
     IdTable& tab = (*ids)[base];
@@ -1106,7 +1390,7 @@ struct Hook {
     TrainBits train;
     TrainIO tio(target);
     CopyMap& cm = (*maps)[base];
-    if (cm.stamp != k + 1) cm = CopyMap{k + 1, 0};
+    if (cm.stamp != k + 1) cm = CopyMap{k + 1, 0, 0};
     for (uint32_t j = 0; j < len; ++j) {
       const uint32_t fb = B.starts[pos + j], fe = B.starts[pos + j + 1];
       if (fe < fb || fe > B.nwords - 5) return -1;  // base frame out of range
@@ -1172,7 +1456,8 @@ bool HostIsLittleEndian() {
 }
 
 arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
-                         uint8_t codec_flags, const uint64_t* sizes,
+                         uint8_t version, uint8_t codec_flags,
+                         const uint64_t* sizes,
                          uint32_t count, const SharedMember* shared,
                          size_t ns_in, std::vector<DecodedMember>* out) {
   using namespace pack_codec;
@@ -1182,8 +1467,9 @@ arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
     return ARIXV_STATUS_BAD_CONTAINER;
   }
   const uint32_t ns = static_cast<uint32_t>(ns_in);
+  const bool v2 = version == kVersion2;
   const bool warm = (codec_flags & kCodecWarm) != 0;
-  const bool adapt = (codec_flags & kCodecFastDecode) == 0;
+  const bool adapt = v2 || (codec_flags & kCodecFastDecode) == 0;
   RangeDecoder range(payload, payload_size);
   BitDecoder bits(range);
   SignalModels sig;
@@ -1221,7 +1507,8 @@ arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
       continue;
     }
     if (size < 20 || size % 4 != 0) return ARIXV_STATUS_BAD_CONTAINER;
-    auto model = pack_transfer::NextModel(prev, warm);
+    auto model = v2 ? pack_transfer::NextModelV2(prev)
+                    : pack_transfer::NextModel(prev, warm);
     model->tracker.Reserve(CappedDecodeReserve(payload_size, size) / 4);
     m.structural = true;
     m.words.assign(size / 4, 0u);
@@ -1234,6 +1521,7 @@ arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
     hook.k = g;
     hook.signal = true;
     hook.adapt = adapt;
+    hook.v2 = v2;
     hook.any_candidate = any_candidate;
     hook.target = m.words.data();
     const arixv_status st =
@@ -1282,7 +1570,8 @@ bool ModuleIdRoles(const uint8_t* data, size_t size,
 }
 
 bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
-                 uint8_t codec_flags, const SharedMember* shared, size_t ns,
+                 uint8_t version, uint8_t codec_flags,
+                 const SharedMember* shared, size_t ns,
                  std::vector<uint8_t>* payload) {
   using namespace pack_codec;
   payload->clear();
@@ -1290,8 +1579,9 @@ bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
       ns > kMaxModules) {
     return false;
   }
+  const bool v2 = version == kVersion2;
   const bool warm = (codec_flags & kCodecWarm) != 0;
-  const bool adapt = (codec_flags & kCodecFastDecode) == 0;
+  const bool adapt = v2 || (codec_flags & kCodecFastDecode) == 0;
   RangeEncoder range(*payload);
   BitEncoder bits(range);
   SignalModels sig;
@@ -1340,7 +1630,8 @@ bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
       CodeBytePayload(bits, bm, m.data, m.size, [](uint8_t) {});
       continue;
     }
-    auto model = pack_transfer::NextModel(prev, warm);
+    auto model = v2 ? pack_transfer::NextModelV2(prev)
+                    : pack_transfer::NextModel(prev, warm);
     model->tracker.Reserve(m.size / 4);
     std::vector<uint32_t>& words = all_words[k];
     words.resize(m.size / 4);
@@ -1354,6 +1645,7 @@ bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
     hook.k = static_cast<uint32_t>(g);
     hook.signal = true;
     hook.adapt = adapt;
+    hook.v2 = v2;
     hook.any_candidate = any_candidate;
     hook.target = words.data();
     hook.plan = copies ? copies->data() : nullptr;
@@ -1415,7 +1707,29 @@ struct PlanModels {
   Bin rep;
   Bin map_hit[3];
   Bin delta_hit[3][2];
+  Bin near_hit[3];  // ARXP v2 cost model
 };
+
+// Planner settings: v1 is the frozen v1 encoder; v2 the ARXP v2 encoder.
+struct PlanConfig {
+  // Permille of the literal cost a copied instruction is credited with.
+  CostQ16 lit_pm = 1000;
+  // Estimated net saving (Q16 bits) a copy must exceed.
+  CostQ16 bias = 0;
+  // Past the kPlanDepth most recent index entries, scan up to `pref` more
+  // for candidates in members this target already copied from (their ID
+  // maps are warm), taking at most `pref_max`.
+  uint32_t pref = 0;
+  uint32_t pref_max = 0;
+  // Literal costs from the block's WARM model chain in coding order
+  // (otherwise each module coded alone).
+  bool chain_costs = false;
+  // ID costs of v2 restoration: defs' own running delta and the neighbour
+  // candidate (otherwise v1's map, delta, explicit).
+  bool v2_ids = false;
+};
+constexpr PlanConfig kPlanV1{};
+constexpr PlanConfig kPlanV2{900, 4000 * 65536 / 1000, 512, 32, true, true};
 
 struct PlanMod {
   uint32_t member = 0;
@@ -1458,9 +1772,15 @@ bool SameAbs(const PlanMod& a, size_t i, const PlanMod& b, size_t j) {
 }
 
 // Frames, roles and per-instruction literal costs of a module coded alone.
-bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
+// With `chain`, the module starts from the block's WARM model chain instead
+// (v1 families, as a v1 WARM coder would) and the chain advances to its
+// final state.
+bool CostPass(const pack::ModuleView& m, PlanMod* pm,
+              std::unique_ptr<ModelState>* chain = nullptr) {
   if (!IsSpirvModelEligible(m.data, m.size)) return false;
-  const auto model = std::make_unique<ModelState>();
+  std::unique_ptr<ModelState> model =
+      chain ? pack_transfer::NextModel(*chain, true)
+            : std::make_unique<ModelState>();
   model->tracker.Reserve(m.size / 4);
   CostBits bits;
   EncodeIO io(m.data, m.size);
@@ -1474,6 +1794,7 @@ bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
   pm->frames = std::move(hook.frames);
   pm->mask = std::move(hook.roles);
   pm->bits = std::move(hook.costs);
+  if (chain) *chain = std::move(model);
   return pm->bits.size() == pm->frames.size();
 }
 
@@ -1484,7 +1805,8 @@ bool CostPass(const pack::ModuleView& m, PlanMod* pm) {
 // its estimated signalling and ID-restoration cost.
 class Planner {
  public:
-  explicit Planner(std::vector<PlanMod>& mods) : mods_(mods) {}
+  Planner(std::vector<PlanMod>& mods, const PlanConfig& cfg)
+      : mods_(mods), cfg_(cfg) {}
 
   void AddToIndex(uint32_t ui) {
     const PlanMod& m = mods_[ui];
@@ -1500,6 +1822,8 @@ class Planner {
     const size_t n = T.tok.size();
     maps_.assign(k, {});
     deltas_.assign(k, 0);
+    if (cfg_.v2_ids) def_deltas_.assign(k, 0);
+    if (cfg_.pref) used_mark_.resize(mods_.size(), 0);
     size_t pos = 0;
     int prev_copy = 0;
     bool have_rep = false;
@@ -1520,8 +1844,23 @@ class Planner {
         if (it != index_.end()) {
           const auto& lst = it->second;
           size_t taken = 0;
-          for (size_t i = lst.size(); i-- > 0 && taken < kPlanDepth;) {
+          size_t i = lst.size();
+          while (i > 0 && taken < kPlanDepth) {
+            --i;
             ++taken;
+            if (rep_possible_ && lst[i].first == rep_m &&
+                lst[i].second == rep_p) {
+              continue;
+            }
+            cands.push_back({lst[i].first, lst[i].second, false});
+          }
+          for (size_t scanned = 0, extra = 0;
+               cfg_.pref && have_rep && i > 0 && scanned < cfg_.pref &&
+               extra < cfg_.pref_max;
+               ++scanned) {
+            --i;
+            if (used_mark_[lst[i].first] != k + 1) continue;
+            ++extra;
             if (rep_possible_ && lst[i].first == rep_m &&
                 lst[i].second == rep_p) {
               continue;
@@ -1545,10 +1884,11 @@ class Planner {
           best = c;
         }
       }
-      if (any && best_net > 0) {
+      if (any && best_net > cfg_.bias) {
         md_.start[prev_copy].Code(true);
         if (rep_possible_) md_.rep.Code(best.is_rep);
         Commit(T, pos, best.m, best.p, best_len);
+        if (cfg_.pref) used_mark_[best.m] = k + 1;
         out->push_back({static_cast<uint32_t>(pos), mods_[best.m].member,
                         best.p, best_len});
         pos += best_len;
@@ -1565,6 +1905,41 @@ class Planner {
   }
 
  private:
+  CostQ16 Lit(CostQ16 c) const {
+    return cfg_.lit_pm == 1000 ? c : c * cfg_.lit_pm / 1000;
+  }
+
+  // v2 cost model: the neighbour prediction m(b - j) + j (j = 1..4), else
+  // m(b + j) - j (j = 1..2), looking in the overlay first.
+  bool Near(const std::unordered_map<uint32_t, uint32_t>& mp, uint32_t b,
+            uint32_t* out) const {
+    auto find = [&](uint32_t key, uint32_t* v) {
+      const auto ov = overlay_.find(key);
+      if (ov != overlay_.end()) {
+        *v = ov->second;
+        return true;
+      }
+      const auto it = mp.find(key);
+      if (it == mp.end()) return false;
+      *v = it->second;
+      return true;
+    };
+    uint32_t v = 0;
+    for (uint32_t j = 1; j <= 4; ++j) {
+      if (find(b - j, &v)) {
+        *out = v + j;
+        return true;
+      }
+    }
+    for (uint32_t j = 1; j <= 2; ++j) {
+      if (find(b + j, &v)) {
+        *out = v - j;
+        return true;
+      }
+    }
+    return false;
+  }
+
   uint64_t Key(const PlanMod& m, size_t p) const {
     uint64_t h = 0;
     for (uint32_t j = 0; j < kPlanMinLen; ++j) h = Mix64(h ^ m.tok[p + j]);
@@ -1578,6 +1953,7 @@ class Planner {
     const size_t limit = std::min(T.tok.size() - pos, B.tok.size() - p);
     const auto& mp = maps_[m];
     uint32_t delta = deltas_[m];
+    uint32_t def_delta = cfg_.v2_ids ? def_deltas_[m] : 0;
     overlay_.clear();
     CostQ16 sig = flag1;
     uint32_t min_len;
@@ -1593,7 +1969,7 @@ class Planner {
     uint32_t best_len = 0;
     for (size_t j = 0; j < limit; ++j) {
       if (!SameAbs(T, pos + j, B, p + j)) break;
-      benefit += T.bits[pos + j] + flag0;
+      benefit += Lit(T.bits[pos + j]) + flag0;
       const Frame& f = B.frames[p + j];
       const uint32_t* bw = B.Inst(p + j);
       const uint32_t* tw = T.Inst(pos + j);
@@ -1619,12 +1995,24 @@ class Planner {
           idb += md_.map_hit[role].Cost(true);
         } else {
           if (has) idb += md_.map_hit[role].Cost(false);
-          const bool hit2 = b + delta == t;
+          const uint32_t dp = b + (cfg_.v2_ids && role == 1 ? def_delta : delta);
+          const bool hit2 = dp == t;
           idb += md_.delta_hit[role][has ? 1 : 0].Cost(hit2);
-          if (!hit2) idb += T.log2_bound;
+          if (!hit2) {
+            uint32_t near = 0;
+            if (cfg_.v2_ids && Near(mp, b, &near) && near != dp &&
+                !(has && near == cur)) {
+              const bool hit3 = near == t;
+              idb += md_.near_hit[role].Cost(hit3);
+              if (!hit3) idb += T.log2_bound;
+            } else {
+              idb += T.log2_bound;
+            }
+          }
         }
         overlay_[b] = t;
         delta = t - b;
+        if (role == 1) def_delta = t - b;
       }
       const uint32_t len = static_cast<uint32_t>(j + 1);
       if (len >= min_len) {
@@ -1645,6 +2033,9 @@ class Planner {
               uint32_t len) {
     const PlanMod& B = mods_[m];
     auto& mp = maps_[m];
+    // Near() reads the overlay Evaluate left behind; Commit adds nothing to
+    // it, so one clear per commit suffices (v2 cost model only).
+    if (cfg_.v2_ids) overlay_.clear();
     for (uint32_t j = 0; j < len; ++j) {
       const Frame& f = B.frames[p + j];
       const uint32_t* bw = B.Inst(p + j);
@@ -1656,18 +2047,30 @@ class Planner {
         const uint32_t b = bw[wi], t = tw[wi];
         const auto it = mp.find(b);
         const bool has = it != mp.end();
-        const bool map_hit = has && it->second == t;
+        const uint32_t cur = has ? it->second : 0;
+        const bool map_hit = has && cur == t;
         if (has) md_.map_hit[role].Code(map_hit);
         if (!map_hit) {
-          md_.delta_hit[role][has ? 1 : 0].Code(b + deltas_[m] == t);
+          const uint32_t dp =
+              b + (cfg_.v2_ids && role == 1 ? def_deltas_[m] : deltas_[m]);
+          md_.delta_hit[role][has ? 1 : 0].Code(dp == t);
+          uint32_t near = 0;
+          if (cfg_.v2_ids && dp != t && Near(mp, b, &near) && near != dp &&
+              !(has && near == cur)) {
+            md_.near_hit[role].Code(near == t);
+          }
         }
         mp[b] = t;
         deltas_[m] = t - b;
+        if (cfg_.v2_ids && role == 1) def_deltas_[m] = t - b;
       }
     }
   }
 
   std::vector<PlanMod>& mods_;
+  const PlanConfig cfg_;
+  std::vector<uint32_t> used_mark_;  // per member: target k + 1 if used
+  std::vector<uint32_t> def_deltas_;  // v2 cost model
   PlanModels md_;
   bool rep_possible_ = false;
   std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>>
@@ -1683,10 +2086,13 @@ class Planner {
 namespace pack {
 
 void PlanBlock(const ModuleView* modules, size_t count,
-               const SharedMember* shared, size_t ns, Plan* plan) {
+               const SharedMember* shared, size_t ns, Plan* plan,
+               uint8_t version) {
   using namespace pack_codec;
   plan->assign(count, {});
   if (!HostIsLittleEndian()) return;
+  const PlanConfig& cfg = version == kVersion2 ? kPlanV2 : kPlanV1;
+  std::unique_ptr<ModelState> chain;  // cfg.chain_costs
   auto tokenize = [](PlanMod& pm) {
     pm.tok.resize(pm.frames.size());
     for (size_t i = 0; i < pm.frames.size(); ++i) {
@@ -1741,7 +2147,7 @@ void PlanBlock(const ModuleView* modules, size_t count,
         pm.base_ok = !pm.frames.empty();
         tokenize(pm);
       }
-    } else if (CostPass(m, &pm)) {
+    } else if (CostPass(m, &pm, cfg.chain_costs ? &chain : nullptr)) {
       pm.words.resize(m.size / 4);
       std::memcpy(pm.words.data(), m.data, pm.words.size() * 4);
       const bool swapped = pm.words[0] == kSpirvMagicSwapped;
@@ -1755,7 +2161,7 @@ void PlanBlock(const ModuleView* modules, size_t count,
     }
     mods.push_back(std::move(pm));
   }
-  Planner planner(mods);
+  Planner planner(mods, cfg);
   for (uint32_t ui = 0; ui < mods.size(); ++ui) {
     if (mods[ui].target_ok) {
       planner.Parse(ui, &(*plan)[mods[ui].member - ns]);

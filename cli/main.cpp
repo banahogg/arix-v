@@ -431,7 +431,7 @@ void PrintUsage(std::ostream& os, const char* argv0) {
 #if ARIXV_HAS_PACK_
      << "  " << argv0
      << " pack [-q|-v] [--parallelism N] [--latency-budget PCT]\n"
-     << "       [--max-block-bytes N] [--fast-decode] <out.arxp> <files...>\n"
+     << "       [--max-block-bytes N] [--format=v1|v2] [--fast-decode] <out.arxp> <files...>\n"
      << "  " << argv0
      << " unpack [-q|-v] [--max-size <bytes>] <in.arxp> <out-dir>\n"
 #endif
@@ -445,7 +445,8 @@ void PrintUsage(std::ostream& os, const char* argv0) {
 #if ARIXV_HAS_PACK_
      << "  pack codes the files, in order, into one ARXP shader pack; unpack\n"
      << "  writes <out-dir>/<index>.spv (SPIR-V) or <index>.bin per module and\n"
-     << "  never overwrites existing files.\n"
+     << "  never overwrites existing files. Pack defaults to v2. Use --format=v1\n"
+     << "  for older decoders. --fast-decode selects v1 fast decoding.\n"
 #endif
      ;
 }
@@ -804,6 +805,7 @@ bool PrintPackInfo(const std::string& path, bool* all_ok) {
     return false;
   }
   std::cout << path << "\tmagic=" << FormatMagic(info.magic)
+            << "\tversion=" << ((info.flags & ARIXV_PACK_INFO_V2) ? 2 : 1)
             << "\tmodules=" << info.module_count
             << "\tstage1_blocks=" << info.stage1_block_count
             << "\tstage2_blocks=" << info.stage2_block_count
@@ -825,6 +827,7 @@ bool ParseUint32Arg(const std::string& s, uint32_t* value) {
 
 int RunPack(const char* argv0, int argc, char** argv) {
   bool verbose = false;
+  bool require_v2 = false;
   arixv_pack_encode_options opts{};
   opts.struct_size = sizeof(opts);
   std::vector<std::string> positional;
@@ -844,6 +847,10 @@ int RunPack(const char* argv0, int argc, char** argv) {
         verbose = true;
       } else if (arg == "-q" || arg == "--quiet") {
         verbose = false;
+      } else if (arg == "--format=v1") {
+        opts.flags |= ARIXV_PACK_ENCODE_V1;
+      } else if (arg == "--format=v2") {
+        require_v2 = true;
       } else if (arg == "--fast-decode") {
         opts.flags |= ARIXV_PACK_ENCODE_FAST_DECODE;
       } else if (arg == "--parallelism") {
@@ -874,6 +881,10 @@ int RunPack(const char* argv0, int argc, char** argv) {
     } else {
       positional.push_back(arg);
     }
+  }
+  if (require_v2 && (opts.flags & (ARIXV_PACK_ENCODE_V1 | ARIXV_PACK_ENCODE_FAST_DECODE))) {
+    std::cerr << "error: --format=v2 conflicts with --format=v1 or --fast-decode\n";
+    return kExitUsage;
   }
   if (positional.size() < 2) {
     PrintUsage(std::cerr, argv0);

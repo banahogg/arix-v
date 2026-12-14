@@ -9,3 +9,8 @@
     {"06_cold_stats.arxp", 1, 4, 0, false, false, false, 2612, 0x9b3a404e7cba8195ull, 0x1da74ad48a88b67eull, 20, 2, 3, 0},
     {"07_mixed_dups.arxp", 2, 4, 0, false, true, false, 9276, 0x1ba1691c4087309eull, 0xf73de6e294df4b9cull, 17, 2, 3, 0},
     {"08_stored_noise.arxp", 3, 4, 0, false, true, false, 8423, 0x381138cad448a7f1ull, 0xe58e524863969c3full, 4, 0, 4, 4},
+    {"09_v2_solid_mixed.arxp", 0, 1, 0, false, true, false, 2104, 0x417e71f38aa05ebeull, 0xe025120c13883352ull, 8, 0, 1, 0},
+    {"10_v2_two_stage.arxp", 1, 4, 0, false, true, false, 2536, 0xece9ac164448039bull, 0x1da74ad48a88b67eull, 20, 1, 3, 0},
+    {"11_v2_explicit_order.arxp", 1, 4, 0, true, true, false, 2551, 0xa4d989388ab940a4ull, 0x1da74ad48a88b67eull, 20, 1, 3, 0},
+    {"12_v2_mixed_dups.arxp", 2, 4, 0, false, true, false, 9282, 0xdae3b3b4c5c991a3ull, 0xf73de6e294df4b9cull, 17, 2, 3, 0},
+    {"13_v2_stored_noise.arxp", 3, 4, 0, false, true, false, 8423, 0x0c10462d138f3e09ull, 0xe58e524863969c3full, 4, 0, 4, 4},

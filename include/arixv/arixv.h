@@ -278,7 +278,10 @@ ARIXV_API arixv_status ARIXV_CALL arixv_encode(const void* in, size_t in_size,
   ((uint32_t)(offsetof(arixv_pack_outputs, caps) + sizeof(const size_t*)))
 
 /* arixv_pack_info::flags */
-enum { ARIXV_PACK_INFO_FAST_DECODE = 1u << 0 }; /* encoded with FAST_DECODE */
+enum {
+  ARIXV_PACK_INFO_FAST_DECODE = 1u << 0, /* ARXP v1 encoded with FAST_DECODE */
+  ARIXV_PACK_INFO_V2 = 1u << 1           /* (1.1) ARXP v2 (otherwise v1) */
+};
 
 /* arixv_pack_module_info::stage */
 enum { ARIXV_PACK_STAGE_1 = 1, ARIXV_PACK_STAGE_2 = 2 };
@@ -394,8 +397,13 @@ ARIXV_API arixv_status ARIXV_CALL arixv_pack_decode(
 /* arixv_pack_encode_options::flags */
 enum {
   /* Copied instructions skip probability training: faster decode, slightly
-   * larger packs. */
-  ARIXV_PACK_ENCODE_FAST_DECODE = 1u << 0
+   * larger packs. ARXP v1 only, so it implies ARIXV_PACK_ENCODE_V1. */
+  ARIXV_PACK_ENCODE_FAST_DECODE = 1u << 0,
+  /* (1.1) Emit ARXP v1 instead of the default ARXP v2, byte-identical to
+   * the v1 encoder's output, for decoders that predate v2 (they report a v2
+   * pack as ARIXV_STATUS_UNSUPPORTED_FORMAT). May be combined with
+   * FAST_DECODE. */
+  ARIXV_PACK_ENCODE_V1 = 1u << 1
 };
 
 typedef struct arixv_pack_encode_options {
@@ -407,7 +415,13 @@ typedef struct arixv_pack_encode_options {
   uint64_t max_block_bytes;     /* 0 = none: close a block before it would exceed this */
 } arixv_pack_encode_options;
 
-/* Encoder layout semantics (heuristics, not decode-time guarantees):
+/* Pack version (1.1): ARXP v2 by default; v1 with ARIXV_PACK_ENCODE_V1 or
+ * ARIXV_PACK_ENCODE_FAST_DECODE. v2 packs are usually smaller; they take
+ * longer to encode (up to two candidate layouts, the smaller kept) and
+ * somewhat longer to decode than v1. arixv_pack_info::flags reports the
+ * version.
+ *
+ * Encoder layout semantics (heuristics, not decode-time guarantees):
  * - `parallelism` is a hint for the decode width, not a block count; values
  *   above the module count act as the module count.
  * - `latency_budget_pct` trades size for decode latency: the allowed

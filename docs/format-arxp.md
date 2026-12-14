@@ -1,4 +1,4 @@
-# ARXP Format Specification (v1)
+# ARXP Format Specification (v1 and v2)
 
 `ARXP` is ARIX-V's multi-module shader-pack container. It holds an ordered
 set of separate modules (SPIR-V or arbitrary bytes) and decodes them in at
@@ -6,9 +6,13 @@ most two stages of independent blocks, scheduled by the caller's job
 system. It is additive to the frozen single-module [`ARX2`](format-arx2.md)
 format.
 
-**Status: v1, shipped with library 1.1.** The layout below is implemented,
-golden-tested and fuzzed, and is frozen once 1.1 is tagged. The reference
-implementation is:
+**The encoder defaults to v2.** Both versions share a container layout,
+instruction-copy mechanism and decoding schedule. V2 extends the statistics
+carried between structural members in a block and changes how copied IDs
+are restored (§3.3). It requires a v2-capable reader. V1 remains available
+for existing readers (§6).
+
+The reference implementation is:
 - [`src/arixv_pack.cpp`](../src/arixv_pack.cpp) for the container and the
   two-stage decode;
 - [`src/pack_block.inc`](../src/pack_block.inc) for block coding;
@@ -21,7 +25,7 @@ The public API is `arixv_pack_*` in
 
 ## 1. Format identity and freeze boundary
 
-An `ARXP` v1 stream is normatively defined by:
+An `ARXP` stream is normatively defined by:
 
 1. the container layout and block-coding structure in this document;
 2. the reference implementation above;
@@ -34,15 +38,16 @@ An `ARXP` v1 stream is normatively defined by:
 
 Any change that alters how pack bits are interpreted needs a new version
 byte (§2). A change to the shared ARX2 model also needs a new ARX2 magic,
-so it cannot alter ARXP v1 silently.
+so it cannot alter either ARXP version silently.
 
 ## 2. Container layout
 
 ```text
 offset 0   4 B   magic         "ARXP" (0x41 0x52 0x58 0x50)
-       4   1 B   version       1
+       4   1 B   version       1 or 2
        5   1 B   pack_flags    bit 0: implicit coding order; bits 1-7: 0
-       6   1 B   codec_flags   bit 0: WARM; bit 1: FAST_DECODE; bits 2-7: 0
+       6   1 B   codec_flags   v1: bit 0 WARM, bit 1 FAST_DECODE, bits 2-7 zero
+                               v2: exactly 1 (WARM)
        7   1 B   reserved      0
        8   var   module_count  M
            var   stage1_blocks S1
@@ -78,10 +83,12 @@ order:
    - fewer than 4 bytes, or a first 4 bytes other than `"ARXP"` (an ARX2
      blob included) → `BAD_CONTAINER`;
    - `"ARXP"` with no version byte → `TRUNCATED`;
-   - version ≠ 1 → `UNSUPPORTED_FORMAT`;
+   - version outside {1, 2} → `UNSUPPORTED_FORMAT`;
    - fewer than 8 bytes → `TRUNCATED`.
-2. **Flags and reserved byte:** reserved bits must be 0 and byte 7 must be
-   0 → `BAD_CONTAINER`.
+2. **Flags and reserved byte:** reject reserved bits, a nonzero byte 7 or
+   a v2 codec byte other than 1 with `BAD_CONTAINER`. The archived bulk
+   experiment used version 2 with codec byte 0. Its streams are incompatible
+   and must be regenerated from source modules.
 3. **Counts:**
    - `1 ≤ M ≤ 2^20`, `S2 ≥ 1`, `S1 + S2 ≤ M` → `BAD_CONTAINER`;
    - the input must hold every mandatory header byte (two varints per
@@ -152,10 +159,24 @@ carrying the allowlisted statistics families:
 - word-count models;
 - value- and bit-enum models.
 
-The values and adaptation ages carry over; everything else starts fresh
-(`pack_transfer::NextModel` in `src/pack_block.inc`). Duplicate and
-byte-model members don't break the chain, and the first structural member
-of each block always starts fresh.
+V2 always uses WARM. It also carries header, ID, literal and string
+probability models. Both versions preserve the values and adaptation ages
+of the transferred models. The tracker, ID correspondence maps and module
+state start fresh. Duplicate and byte-model members leave the chain intact.
+The first structural member of every block starts fresh, including in
+stage 2. No probability models cross block boundaries.
+
+V2 also carries two bounded string histories at each transfer.
+
+- Retain the newest 65,536 bytes of match history. Primer positions stay
+  unchanged. Clear match positions in the discarded prefix and subtract the
+  discarded byte count from positions in the retained suffix.
+- In most-recent-first order, keep the longest prefix of whole recent
+  strings totalling at most 65,536 bytes. Renumber slots in rank order
+  starting at zero.
+
+These limits apply at member boundaries. Strings within the current
+member follow the ordinary ARX2 rules.
 
 The module is then coded by `CodeModule` with the block hook, in four
 steps:
@@ -177,7 +198,8 @@ steps:
    - **Words:** each copied instruction takes the base instruction's
      words. Every ID word (role 1, a result ID; or role 2, an ID use, as
      the model's operand categories classify it) is restored through that
-     target–base pair's correspondence map and running delta:
+     target–base pair's correspondence map and running delta. V1 uses
+     the following sequence:
      - **map hit:** if the map has the base ID, a role-specific bit says
        whether to reuse the mapped target ID;
      - **delta hit:** otherwise, a bit (by role and whether a map entry
@@ -186,8 +208,29 @@ steps:
      - **explicit:** otherwise, an Elias-γ zigzag offset from that
        prediction follows (role-specific models).
 
-     The map and the delta are then updated. They start empty and zero
-     for each target module.
+     V2 uses the same map test, then a delta test even when its prediction
+     equals the rejected map value. For result IDs the delta is the most
+     recent result-ID delta for that pair. For uses it is the most recent
+     delta of either role. On a miss, try these steps in order.
+
+     1. For a result ID, predict one plus the largest ID word seen so far
+        in the target member (initial maximum zero). Include literal
+        instructions and earlier restored words of the current copy.
+     2. For either role, look up neighbours of base ID `b` in the map,
+        in order `b−1, b−2, b−3, b−4, b+1, b+2`. Stop at the first
+        mapped neighbour `n`. Predict `map[n] + b − n`. If none is
+        mapped, skip this step.
+     3. On a miss, code the explicit offset from the **delta** prediction
+        exactly as in v1.
+
+     Each of the first two extra predictions consumes one hit bit only if
+     its value has not already been rejected. A repeated neighbour
+     prediction ends the search without trying more neighbours.
+
+     After every restored ID, set the map entry to the target value and
+     the shared delta to target minus base. In v2 a result also sets the
+     result-only delta. Maps start empty and deltas start at zero for
+     each target–base pair. All ID arithmetic wraps modulo 2³².
    - **Train-through:** each copied instruction then advances the model as
      if it had been coded, using the encoder path on the known words.
      Normally this updates probabilities and all tracker state. With
@@ -215,6 +258,7 @@ steps:
   - rep flag;
   - map hit (by role);
   - delta hit (by role × had-map-entry);
+  - v2 fresh result hit and neighbour hit (the latter by role);
   - γ models for the duplicate distance, base distance, rep length, new
     length and explicit ID offsets (by role).
 
@@ -246,19 +290,32 @@ sizes.
 
 ## 6. Compatibility and determinism
 
-- **Decoding is deterministic.** Every valid ARXP v1 stream decodes to the
+| Encoder flags | CLI option | Output |
+|---|---|---|
+| Zero or default options | default or `--format=v2` | v2 |
+| `ARIXV_PACK_ENCODE_V1` | `--format=v1` | v1 |
+| `ARIXV_PACK_ENCODE_FAST_DECODE`, optionally with `V1` | `--fast-decode` | v1 FAST_DECODE |
+
+The CLI rejects explicit v2 combined with either v1 option.
+`arixv_pack_inspect` sets `ARIXV_PACK_INFO_V2` for v2 streams. V1-only
+readers report `UNSUPPORTED_FORMAT` for v2. Neither version changes ARX2.
+
+- **Decoding is deterministic.** Every valid ARXP stream decodes to the
   same bytes on every supported platform, as ARX2 does.
 - **Encoding is deterministic:** byte-identical output for the same
   inputs, options and library version on any host.
   - The planner and block assignment use integer arithmetic only.
-  - Verified with gcc and clang, at -O0 and -O3, including
-    `-march=native -ffast-math`.
+  - The v2 encoder groups similar modules, records coding positions when
+    needed and compares candidate stage-1 selections by complete pack size.
+    Output module indices always follow the caller's input order.
 - **The encoder's layout policy is not part of the format.** Block
   assignment, the latency budget and the parallelism default may change
-  between library versions; streams from any version decode with any v1
-  decoder.
+  between library versions. Readers supporting a given format version
+  must accept every valid layout of that version.
 - **Golden vectors:** [`tests/golden/pack/`](../tests/golden/pack/) holds
-  eight ARXP v1 streams, with expectations in `expected.inc`:
+  eight v1 streams (01–08) and five v2 streams (09–13, marked `_v2_`).
+  Both versions cover solid, two-stage, explicit order, mixed duplicates
+  and stored noise. The full v1 set in `expected.inc` covers
   - solid;
   - two-stage;
   - plain blocks;

@@ -220,7 +220,19 @@ void TestPackSurface() {
   CHECK(arixv_pack_inspect(kMinimalArx2, sizeof(kMinimalArx2), &info) ==
         ARIXV_STATUS_BAD_CONTAINER);
   CHECK(arixv_pack_inspect(nullptr, 0, &info) == ARIXV_STATUS_INVALID_ARGUMENT);
-  const uint8_t future[] = {'A', 'R', 'X', 'P', 2};
+  // A stored single-byte member. Recompute the checksum for each codec
+  // byte so a bad checksum cannot mask acceptance of the old bulk format.
+  for (uint8_t codec : {0, 1, 2, 3, 5}) {
+    uint8_t wire[] = {'A', 'R', 'X', 'P', 2, 1, codec, 0,
+                      1, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 42};
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < 14; ++i) h = (h ^ wire[i]) * 0x100000001b3ull;
+    for (int i = 0; i < 8; ++i) wire[14 + i] = uint8_t(h >> (8 * i));
+    const auto expected = codec == 1 ? ARIXV_STATUS_OK : ARIXV_STATUS_BAD_CONTAINER;
+    CHECK(arixv_pack_inspect(wire, sizeof(wire), &info) == expected);
+    if (codec == 1) CHECK(info.flags == ARIXV_PACK_INFO_V2);
+  }
+  const uint8_t future[] = {'A', 'R', 'X', 'P', 3};
   CHECK(arixv_pack_inspect(future, sizeof(future), &info) ==
         ARIXV_STATUS_UNSUPPORTED_FORMAT);
   CHECK(arixv_pack_reset_scratch(future, sizeof(future), nullptr, 0) ==
@@ -246,6 +258,7 @@ void TestPackSurface() {
         ARIXV_STATUS_OK);
   pack.resize(n);
   CHECK(arixv_pack_inspect(pack.data(), pack.size(), &info) == ARIXV_STATUS_OK);
+  CHECK(pack[4] == 2 && pack[6] == 1 && info.flags == ARIXV_PACK_INFO_V2);
   CHECK(info.module_count == 4 && info.total_output_size == 2 * 20 + 3);
   std::vector<uint8_t> a(20), b(3), c(20);
   void* outs[] = {a.data(), b.data(), c.data(), nullptr};
