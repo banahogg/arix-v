@@ -19,6 +19,8 @@ namespace v15b_impl {
 
 namespace pk = ::arixv::pack;
 
+#include "arxp_v15c_ids.inc"
+
 std::unique_ptr<ModelState> Next(const ModelState* src, uint32_t fams,
                                  uint8_t age) {
   return ext_transfer::NextModel(src, fams,
@@ -48,13 +50,16 @@ bool EncodeBlockQ(const pk::ModuleView* modules, size_t count,
                   const pk::Plan& plan, const pk::SharedMember* shared,
                   size_t ns, uint32_t fams, uint8_t age, const ModelState* init,
                   uint32_t init_fams, std::vector<uint8_t>* payload,
-                  std::unique_ptr<ModelState>* last) {
+                  std::unique_ptr<ModelState>* last, uint8_t id_mode = 0,
+                  IdStats* id_stats = nullptr) {
   using namespace pack_codec;
   payload->clear();
   if (!pk::HostIsLittleEndian() || count == 0) return false;
   RangeEncoder range(*payload);
   BitEncoder bits(range);
   SignalModels sig;
+  SigC sc;
+  sc.rd.resize(ns + count);
   std::vector<Base> bases(ns + count);
   std::vector<std::vector<uint32_t>> own_starts(count);
   std::vector<std::vector<uint8_t>> own_masks(count);
@@ -94,7 +99,10 @@ bool EncodeBlockQ(const pk::ModuleView* modules, size_t count,
     words.resize(m.size / 4);
     std::memcpy(words.data(), m.data, words.size() * 4);
     EncodeIO io(m.data, m.size);
-    Hook<BitEncoder> hook;
+    HookC<BitEncoder> hook;
+    hook.mode = id_mode;
+    hook.sc = &sc;
+    hook.st = id_stats;
     hook.ids = &ids;
     hook.maps = &maps;
     hook.sig = &sig;
@@ -108,7 +116,7 @@ bool EncodeBlockQ(const pk::ModuleView* modules, size_t count,
     hook.plan_count = copies ? copies->size() : 0;
     const bool swapped = io.SwappedHint();
     if (swapped && hook.plan_count) return false;
-    if (CodeModuleStructural(*model, bits, io, m.size / 4, hook) !=
+    if (CodeModuleStructuralC(*model, bits, io, m.size / 4, hook) !=
         ARIXV_STATUS_OK) {
       return false;
     }
@@ -132,7 +140,7 @@ bool DecodeBlockQ(const uint8_t* payload, size_t payload_size,
                   const pk::SharedMember* shared, size_t ns_in, uint32_t fams,
                   uint8_t age, const ModelState* init, uint32_t init_fams,
                   std::vector<pk::DecodedMember>* out,
-                  std::unique_ptr<ModelState>* last) {
+                  std::unique_ptr<ModelState>* last, uint8_t id_mode = 0) {
   using namespace pack_codec;
   out->clear();
   if (!pk::HostIsLittleEndian() || count == 0 || count > pk::kMaxModules ||
@@ -143,6 +151,8 @@ bool DecodeBlockQ(const uint8_t* payload, size_t payload_size,
   RangeDecoder range(payload, payload_size);
   BitDecoder bits(range);
   SignalModels sig;
+  SigC sc;
+  sc.rd.resize(size_t{ns} + count);
   std::vector<Base> bases(size_t{ns} + count);
   std::vector<IdTable> ids(bases.size());
   std::vector<CopyMap> maps(bases.size());
@@ -181,7 +191,9 @@ bool DecodeBlockQ(const uint8_t* payload, size_t payload_size,
     m.structural = true;
     m.words.assign(size / 4, 0u);
     DecodeIO io(reinterpret_cast<uint8_t*>(m.words.data()), size);
-    Hook<BitDecoder> hook;
+    HookC<BitDecoder> hook;
+    hook.mode = id_mode;
+    hook.sc = &sc;
     hook.ids = &ids;
     hook.maps = &maps;
     hook.sig = &sig;
@@ -191,7 +203,7 @@ bool DecodeBlockQ(const uint8_t* payload, size_t payload_size,
     hook.adapt = true;
     hook.any_candidate = any_candidate;
     hook.target = m.words.data();
-    if (CodeModuleStructural(*model, bits, io, size / 4, hook) !=
+    if (CodeModuleStructuralC(*model, bits, io, size / 4, hook) !=
             ARIXV_STATUS_OK ||
         !io.Complete()) {
       return false;
@@ -274,7 +286,8 @@ class Coder final : public pk::V1BlockCoder {
     if (stage == 1) {
       std::unique_ptr<ModelState> last;
       if (!EncodeBlockQ(m, count, plan, shared, ns, q_.block_fams, q_.age,
-                        nullptr, 0, payload, &last)) {
+                        nullptr, 0, payload, &last, q_.id_mode,
+                        q_.id_stats)) {
         return false;
       }
       if (snaps_.size() <= index) {
@@ -289,7 +302,8 @@ class Coder final : public pk::V1BlockCoder {
     }
     if (!(q_.s1_fams && s1_blocks_ > 0)) {
       return EncodeBlockQ(m, count, plan, shared, ns, q_.block_fams, q_.age,
-                          nullptr, 0, payload, nullptr);
+                          nullptr, 0, payload, nullptr, q_.id_mode,
+                          q_.id_stats);
     }
     // Candidates: selector values in preference order (ties keep earlier).
     std::vector<uint32_t> cands;
@@ -318,8 +332,10 @@ class Coder final : public pk::V1BlockCoder {
       if (c) ++st_->block_encodes;
       const uint32_t sel = cands[c];
       const ModelState* init = sel ? snaps_[sel - 1].get() : nullptr;
+      // Accounting follows the first candidate only.
       if (!EncodeBlockQ(m, count, plan, shared, ns, q_.block_fams, q_.age,
-                        init, q_.s1_fams, &body, nullptr)) {
+                        init, q_.s1_fams, &body, nullptr, q_.id_mode,
+                        c == 0 ? q_.id_stats : nullptr)) {
         return false;
       }
       std::vector<uint8_t> head;
@@ -357,7 +373,8 @@ class Coder final : public pk::V1BlockCoder {
                     std::vector<pk::DecodedMember>* out) override {
     (void)index;
     return DecodeBlockQ(payload.data(), payload.size(), sizes, count, nullptr,
-                        0, q_.block_fams, q_.age, nullptr, 0, out, nullptr);
+                        0, q_.block_fams, q_.age, nullptr, 0, out, nullptr,
+                        q_.id_mode);
   }
 
  private:
@@ -436,13 +453,15 @@ bool EncodeQ(const pk::ModuleView* modules, size_t count, uint32_t par,
   if (hl < 16 || hl > v1.size()) return false;
   const bool sel = q.s1_fams && es.stage1_blocks > 0;
   out->clear();
-  out->insert(out->end(), kMagic, kMagic + 4);
+  const uint8_t* magic = q.id_mode ? kMagicC : kMagic;
+  out->insert(out->end(), magic, magic + 4);
   out->push_back(1);
   out->push_back(v1[5]);
   out->push_back(static_cast<uint8_t>(pk::kCodecWarm | (sel ? 4 : 0) |
                                       (q.age << 4)));
   out->push_back(q.block_fams);
   out->push_back(sel ? q.s1_fams : 0);
+  if (q.id_mode) out->push_back(q.id_mode);
   out->insert(out->end(), v1.begin() + 8, v1.begin() + (hl - 8));
   PutLe64(*out, pk::Fnv1a(out->data(), out->size()));
   out->insert(out->end(), v1.begin() + hl, v1.end());
@@ -453,9 +472,11 @@ bool DecodeQ(const uint8_t* in, size_t size,
              std::vector<std::vector<uint8_t>>* outs, const ParallelFor& pf,
              size_t* snapshot_bytes) {
   if (snapshot_bytes) *snapshot_bytes = 0;
-  if (!in || size < 9 || std::memcmp(in, kMagic, 4) != 0 || in[4] != 1) {
-    return false;
-  }
+  if (!in || size < 10 || in[4] != 1) return false;
+  const bool is_c = std::memcmp(in, kMagicC, 4) == 0;
+  if (!is_c && std::memcmp(in, kMagic, 4) != 0) return false;
+  const uint8_t id_mode = is_c ? in[9] : 0;
+  if (is_c && id_mode == 0) return false;
   const uint8_t pack_flags = in[5], codec = in[6];
   const uint32_t block_fams = in[7], s1_fams = in[8];
   const uint8_t age = static_cast<uint8_t>((codec >> 4) & 3);
@@ -465,7 +486,7 @@ bool DecodeQ(const uint8_t* in, size_t size,
   }
   const bool sel_on = (codec & 4) != 0;
   if (sel_on != (s1_fams != 0)) return false;
-  size_t pos = 9;
+  size_t pos = is_c ? 10 : 9;
   uint64_t m = 0, s1 = 0, s2 = 0;
   if (!GetVar(in, size, &pos, &m) || !GetVar(in, size, &pos, &s1) ||
       !GetVar(in, size, &pos, &s2)) {
@@ -573,7 +594,7 @@ bool DecodeQ(const uint8_t* in, size_t size,
       std::unique_ptr<ModelState> last;
       if (!DecodeBlockQ(p, n, sizes.data(), static_cast<uint32_t>(mb.size()),
                         shared, ns, block_fams, age, init, s1_fams, dec,
-                        b < s1 && needed[b] ? &last : nullptr)) {
+                        b < s1 && needed[b] ? &last : nullptr, id_mode)) {
         return false;
       }
       if (snap && last) *snap = Strip(last.get(), s1_fams);

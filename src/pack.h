@@ -145,6 +145,10 @@ struct V1PlanKnobs {
   // own model chain in coding order (WARM carries statistics, so these are
   // the in-context costs the coder pays in adapt mode).
   uint8_t cost = 0;
+  // Research (docs/development/arxp-v15c.md): ID-restoration cost model.
+  // 0 v1's (map, delta, else an explicit ID); 1 also a defs-only running
+  // delta and a neighbour-mapping candidate (V1.5c's ARXC restoration).
+  uint8_t ids = 0;
 };
 // Multi-plan entry: plans[i] follows knobs[i]; literal cost passes are
 // shared between knobs with the same `cost`. codec_flags selects WARM for

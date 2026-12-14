@@ -121,6 +121,8 @@ bool ParseKnob(const std::string& kv, Variant* v) {
     k->pref_max = static_cast<uint32_t>(val);
   } else if (key == "cost") {
     k->cost = static_cast<uint8_t>(val);
+  } else if (key == "pids") {
+    k->ids = static_cast<uint8_t>(val);
   } else if (key == "warm") {
     v->codec = val ? pk::kCodecWarm : 0;
   } else if (key == "order") {
@@ -138,6 +140,9 @@ bool ParseKnob(const std::string& kv, Variant* v) {
   } else if (key == "age") {
     v->arxq = true;
     v->qc.age = static_cast<uint8_t>(val);
+  } else if (key == "id") {
+    v->arxq = true;
+    v->qc.id_mode = static_cast<uint8_t>(val);
   } else if (key == "sel") {
     v->arxq = true;
     v->qc.select = static_cast<uint8_t>(val);
@@ -165,13 +170,17 @@ bool ParseVariant(const std::string& spec, Variant* v) {
 struct Result {
   Bytes pack;
   q::QStats qs;
+  q::IdStats ids;
 };
 
 bool Encode(const std::vector<pk::ModuleView>& views, uint32_t par,
             const Variant& v, Result* r) {
   r->qs = q::QStats{};
+  r->ids = q::IdStats{};
   if (v.arxq) {
-    return q::EncodeQ(views.data(), views.size(), par, v.tuning, v.qc,
+    q::QConfig qc = v.qc;
+    qc.id_stats = &r->ids;
+    return q::EncodeQ(views.data(), views.size(), par, v.tuning, qc,
                       &r->pack, &r->qs);
   }
   pk::EncodeParams p;
@@ -210,7 +219,7 @@ bool Verify(const Bytes& pack, const std::vector<Bytes>& mods,
   for (size_t k = 0; k < mods.size(); ++k) out[k].assign(mods[k].size(), 0xa5);
   *snapshot_bytes = 0;
   const bool ok =
-      pack.size() > 4 && pack[3] == 'Q'
+      pack.size() > 4 && (pack[3] == 'Q' || pack[3] == 'C')
           ? q::DecodeQ(pack.data(), pack.size(), &out,
                        [](uint32_t n, const std::function<void(uint32_t)>& fn) {
                          for (uint32_t i = 0; i < n; ++i) fn(i);
@@ -250,8 +259,47 @@ void PrintRow(const std::string& label, uint32_t par, const std::string& name,
   std::fflush(stdout);
 }
 
+// One line of ID accounting (key=value pairs; bits in Q16 / 65536).
+void WriteIdStats(const std::string& path, const std::string& label,
+                  uint32_t par, const std::string& name, const Result& r) {
+  FILE* f = std::fopen(path.c_str(), "a");
+  if (!f) return;
+  const q::IdStats& s = r.ids;
+  std::fprintf(f, "%s,%u,%s,bytes=%zu,copies=%llu,insts=%llu,words=%llu",
+               label.c_str(), par, name.c_str(), r.pack.size(),
+               static_cast<unsigned long long>(s.copies),
+               static_cast<unsigned long long>(s.copied_insts),
+               static_cast<unsigned long long>(s.copied_words));
+  const char* cb[] = {"start", "rep", "dist", "pos", "len"};
+  for (int i = 0; i < 5; ++i) {
+    std::fprintf(f, ",cb_%s=%.1f", cb[i], s.copy_bits[i] / 65536.0);
+  }
+  const char* oc[] = {"map", "delta", "fresh", "near", "expl"};
+  const char* wn[] = {"fresh", "nbm", "nbp", "rdelta", "lastdef"};
+  for (int r2 = 1; r2 <= 2; ++r2) {
+    for (int i = 0; i < 5; ++i) {
+      std::fprintf(f, ",r%d_n_%s=%llu,r%d_b_%s=%.1f", r2, oc[i],
+                   static_cast<unsigned long long>(s.n[r2][i]), r2, oc[i],
+                   s.bits[r2][i] / 65536.0);
+    }
+    for (int i = 0; i < 5; ++i) {
+      std::fprintf(f, ",r%d_w_%s=%llu", r2, wn[i],
+                   static_cast<unsigned long long>(s.would[r2][i]));
+    }
+    std::fprintf(f, ",r%d_wasted=%.1f,r%d_has=%llu,r%d_agree=%llu,"
+                 "r%d_agreehit=%llu,r%d_small=%llu",
+                 r2, s.wasted_delta[r2] / 65536.0, r2,
+                 static_cast<unsigned long long>(s.has_entry[r2]), r2,
+                 static_cast<unsigned long long>(s.agree[r2]), r2,
+                 static_cast<unsigned long long>(s.agree_hit[r2]), r2,
+                 static_cast<unsigned long long>(s.explicit_small[r2]));
+  }
+  std::fprintf(f, "\n");
+  std::fclose(f);
+}
+
 int Run(int argc, char** argv) {
-  std::string out_dir, label = "pack", best_name;
+  std::string out_dir, label = "pack", best_name, idstats_path;
   bool det = false;
   std::vector<Variant> variants;
   int i = 2;
@@ -263,6 +311,8 @@ int Run(int argc, char** argv) {
       label = argv[++i];
     } else if (a == "--best" && i + 1 < argc) {
       best_name = argv[++i];
+    } else if (a == "--idstats" && i + 1 < argc) {
+      idstats_path = argv[++i];
     } else if (a == "--det") {
       det = true;
     } else if (a == "--variant" && i + 1 < argc) {
@@ -335,7 +385,7 @@ int Run(int argc, char** argv) {
         return 1;
       }
     }
-    const char* ext = v.arxq ? ".arxq" : ".arxp";
+    const char* ext = !v.arxq ? ".arxp" : v.qc.id_mode ? ".arxc" : ".arxq";
     if (!out_dir.empty() &&
         !WriteAll(out_dir + "/" + label + "-p" + std::to_string(par) + "." +
                       v.name + ext,
@@ -343,6 +393,8 @@ int Run(int argc, char** argv) {
       return 1;
     }
     PrintRow(label, par, v.name, res[vi], ms, snaps[vi]);
+    if (!idstats_path.empty() && v.arxq) WriteIdStats(idstats_path, label,
+                                                      par, v.name, res[vi]);
     if (res[vi].pack.size() < res[best].pack.size()) best = vi;
   }
   if (!best_name.empty()) {
@@ -353,7 +405,7 @@ int Run(int argc, char** argv) {
              snaps[best]);
     if (!out_dir.empty() &&
         !WriteAll(out_dir + "/" + label + "-p" + std::to_string(par) + "." +
-                      best_name + (variants[best].arxq ? ".arxq" : ".arxp"),
+                      best_name + (!variants[best].arxq ? ".arxp" : variants[best].qc.id_mode ? ".arxc" : ".arxq"),
                   r.pack)) {
       return 1;
     }

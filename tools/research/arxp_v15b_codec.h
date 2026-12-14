@@ -37,6 +37,10 @@
 namespace arixv_v15b {
 
 inline constexpr uint8_t kMagic[4] = {'A', 'R', 'X', 'Q'};
+// V1.5c: ARXQ plus ID-restoration semantics. Same layout with one more
+// header byte after byte 8: the ID mode (nonzero). A distinct magic, so
+// neither production nor an ARXQ reader accepts it.
+inline constexpr uint8_t kMagicC[4] = {'A', 'R', 'X', 'C'};
 
 // Selector policy of the encoder (not on the wire).
 enum : uint8_t {
@@ -46,11 +50,37 @@ enum : uint8_t {
   kSelFirst = 3,    // stage-1 block 0
 };
 
+// V1.5c (docs/development/arxp-v15c.md): encoder-side accounting of copy
+// and ID restoration bits, for the analysis (not on the wire).
+struct IdStats {
+  // [role 1/2][outcome 0 map, 1 delta, 2 fresh, 3 near, 4 explicit]
+  uint64_t n[3][5] = {};
+  // Q16 bits by decision: 0 map bit, 1 delta bit, 2 fresh bit, 3 near bit,
+  // 4 explicit gamma.
+  int64_t bits[3][5] = {};
+  // Copy signalling outside IDs: 0 start flags (copy starts only),
+  // 1 rep, 2 base distance, 3 position, 4 length.
+  int64_t copy_bits[5] = {};
+  uint64_t copies = 0, copied_insts = 0, copied_words = 0;
+  // Diagnostics over v1 outcomes, per role:
+  //   wasted delta bits (map entry == b + d, map missed)
+  int64_t wasted_delta[3] = {};
+  uint64_t has_entry[3] = {}, agree[3] = {}, agree_hit[3] = {};
+  // Explicit (v1) cases that another predictor would hit:
+  // 0 fresh F, 1 m(b-1)+1, 2 m(b+1)-1, 3 role delta, 4 last def + 1
+  uint64_t would[3][5] = {};
+  uint64_t explicit_small[3] = {};  // |residual| <= 2
+};
+
 struct QConfig {
   uint8_t block_fams = 7;  // within-block families (7 = the v1 families)
   uint8_t s1_fams = 0;     // stage-1 snapshot families; 0 = none
   uint8_t age = 0;         // warm_root::AgePolicy
   uint8_t select = kSelHub;
+  // V1.5c ID restoration mode (arxp_v15c_ids.inc kId* bits); 0 = v1. A
+  // nonzero mode writes the ARXC container (see below).
+  uint8_t id_mode = 0;
+  IdStats* id_stats = nullptr;  // optional encoder accounting
 };
 
 struct QStats {

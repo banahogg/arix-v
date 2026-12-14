@@ -203,6 +203,91 @@ bool TestHostile(const std::vector<Bytes>& mods) {
   return true;
 }
 
+// V1.5c (docs/development/arxp-v15c.md): ARXC ID-restoration modes and the
+// planner's ID cost model.
+bool TestV15c(const std::vector<Bytes>& mods, const char* what, bool full) {
+  const auto views = Views(mods);
+  const uint8_t modes[] = {1, 2, 4, 8, 16, 32, 64, 128, 184, 191, 255};
+  const uint32_t pars_full[] = {1, 2, 4, 8};
+  const uint32_t pars_quick[] = {1, 4};
+  for (size_t pi = 0; pi < (full ? 4u : 2u); ++pi) {
+    const uint32_t par = full ? pars_full[pi] : pars_quick[pi];
+    for (int tune = 0; tune < 3; ++tune) {
+      pk::V1Tuning tu = tune ? S2Knobs(tune == 2 ? 0 : 1) : pk::V1Tuning{};
+      if (tune == 2) {
+        tu.plan.ids = 1;
+        tu.plan.lit_pm = 900;
+      }
+      for (const uint8_t mode : modes) {
+        if (!full && tune && mode != 184 && mode != 255) continue;
+        q::QConfig qc{255, 255, 0, q::kSelFirst, mode};
+        if (mode == 1) qc = q::QConfig{7, 0, 0, q::kSelHub, mode};
+        q::IdStats ids;
+        qc.id_stats = &ids;
+        Bytes a, b;
+        CHECK(q::EncodeQ(views.data(), views.size(), par, tu, qc, &a));
+        qc.id_stats = nullptr;
+        CHECK(q::EncodeQ(views.data(), views.size(), par, tu, qc, &b));
+        CHECK(a == b);  // deterministic, and accounting changes nothing
+        CHECK(a.size() > 10 && std::memcmp(a.data(), q::kMagicC, 4) == 0);
+        CHECK(a[9] == mode);
+        std::vector<Bytes> out, serial;
+        if (!q::DecodeQ(a.data(), a.size(), &out, Threads()) || out != mods) {
+          std::fprintf(stderr, "%s P=%u tune=%d id=%u: round trip\n", what,
+                       par, tune, mode);
+          return false;
+        }
+        CHECK(q::DecodeQ(a.data(), a.size(), &serial));
+        CHECK(serial == mods);
+      }
+    }
+  }
+  return true;
+}
+
+bool TestV15cHostile(const std::vector<Bytes>& mods) {
+  const auto views = Views(mods);
+  pk::V1Tuning tu = S2Knobs(1);
+  tu.plan.ids = 1;
+  q::QConfig qc{255, 255, 0, q::kSelFirst, 191};
+  Bytes a;
+  CHECK(q::EncodeQ(views.data(), views.size(), 4, tu, qc, &a));
+  // Production rejects ARXC; mode 0 still writes ARXQ.
+  arixv_pack_info info{};
+  info.struct_size = sizeof(info);
+  CHECK(arixv_pack_inspect(a.data(), a.size(), &info) ==
+        ARIXV_STATUS_BAD_CONTAINER);
+  Bytes dummy(1 << 16);
+  size_t n = dummy.size();
+  CHECK(arixv_decode(a.data(), a.size(), dummy.data(), &n, nullptr) !=
+        ARIXV_STATUS_OK);
+  Bytes z;
+  qc.id_mode = 0;
+  CHECK(q::EncodeQ(views.data(), views.size(), 4, tu, qc, &z));
+  CHECK(std::memcmp(z.data(), q::kMagic, 4) == 0);
+  std::vector<Bytes> out;
+  for (size_t len = 0; len < a.size(); ++len) {
+    CHECK(!q::DecodeQ(a.data(), len, &out));
+  }
+  for (size_t i = 0; i < a.size(); i += 1 + a.size() / 400) {
+    for (uint8_t bit : {1, 0x80}) {
+      Bytes c = a;
+      c[i] ^= bit;
+      if (q::DecodeQ(c.data(), c.size(), &out)) {
+        CHECK(out.size() == mods.size());
+      }
+    }
+  }
+  // Mode 0 is not ARXC; ARXQ bytes under the ARXC magic do not validate.
+  Bytes bad = a;
+  bad[9] = 0;
+  CHECK(!q::DecodeQ(bad.data(), bad.size(), &out));
+  Bytes swapped = z;
+  std::memcpy(swapped.data(), q::kMagicC, 4);
+  CHECK(!q::DecodeQ(swapped.data(), swapped.size(), &out));
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -235,6 +320,7 @@ int main(int argc, char** argv) {
       }
     }
     if (!TestRoundTrips(mods, name, false)) ++failures;
+    if (!TestV15c(mods, name, false)) ++failures;
     all.insert(all.end(), mods.begin(), mods.end());
   }
   for (uint32_t par : {1u, 4u, 8u, 16u}) {
@@ -245,6 +331,8 @@ int main(int argc, char** argv) {
   }
   if (!TestRoundTrips(all, "all", true)) ++failures;
   if (!TestHostile(all)) ++failures;
+  if (!TestV15c(all, "all", true)) ++failures;
+  if (!TestV15cHostile(all)) ++failures;
   std::printf("arxp_v15b_test: %d failure(s), %zu modules\n", failures,
               all.size());
   return failures ? 1 : 0;

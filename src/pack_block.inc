@@ -1415,6 +1415,7 @@ struct PlanModels {
   Bin rep;
   Bin map_hit[3];
   Bin delta_hit[3][2];
+  Bin near_hit[3];  // research cost model (V1PlanKnobs::ids)
 };
 
 struct PlanMod {
@@ -1498,7 +1499,8 @@ class Planner {
         bias_(knobs.bias_q16),
         depth_(knobs.depth),
         pref_(knobs.pref),
-        pref_max_(knobs.pref_max) {}
+        pref_max_(knobs.pref_max),
+        ids_(knobs.ids) {}
 
   void AddToIndex(uint32_t ui) {
     const PlanMod& m = mods_[ui];
@@ -1514,6 +1516,7 @@ class Planner {
     const size_t n = T.tok.size();
     maps_.assign(k, {});
     deltas_.assign(k, 0);
+    if (ids_) def_deltas_.assign(k, 0);
     used_.clear();
     if (pref_) used_mark_.resize(mods_.size(), 0);
     size_t pos = 0;
@@ -1607,6 +1610,37 @@ class Planner {
     return lit_pm_ == 1000 ? c : c * lit_pm_ / 1000;
   }
 
+  // Research cost model: the neighbour prediction m(b - j) + j (j = 1..4),
+  // else m(b + j) - j (j = 1..2), looking in the overlay first.
+  bool Near(const std::unordered_map<uint32_t, uint32_t>& mp, uint32_t b,
+            uint32_t* out) const {
+    auto find = [&](uint32_t key, uint32_t* v) {
+      const auto ov = overlay_.find(key);
+      if (ov != overlay_.end()) {
+        *v = ov->second;
+        return true;
+      }
+      const auto it = mp.find(key);
+      if (it == mp.end()) return false;
+      *v = it->second;
+      return true;
+    };
+    uint32_t v = 0;
+    for (uint32_t j = 1; j <= 4; ++j) {
+      if (find(b - j, &v)) {
+        *out = v + j;
+        return true;
+      }
+    }
+    for (uint32_t j = 1; j <= 2; ++j) {
+      if (find(b + j, &v)) {
+        *out = v - j;
+        return true;
+      }
+    }
+    return false;
+  }
+
   uint64_t Key(const PlanMod& m, size_t p) const {
     uint64_t h = 0;
     for (uint32_t j = 0; j < kPlanMinLen; ++j) h = Mix64(h ^ m.tok[p + j]);
@@ -1620,6 +1654,7 @@ class Planner {
     const size_t limit = std::min(T.tok.size() - pos, B.tok.size() - p);
     const auto& mp = maps_[m];
     uint32_t delta = deltas_[m];
+    uint32_t def_delta = ids_ ? def_deltas_[m] : 0;
     overlay_.clear();
     CostQ16 sig = flag1;
     uint32_t min_len;
@@ -1661,12 +1696,24 @@ class Planner {
           idb += md_.map_hit[role].Cost(true);
         } else {
           if (has) idb += md_.map_hit[role].Cost(false);
-          const bool hit2 = b + delta == t;
+          const uint32_t dp = b + (ids_ && role == 1 ? def_delta : delta);
+          const bool hit2 = dp == t;
           idb += md_.delta_hit[role][has ? 1 : 0].Cost(hit2);
-          if (!hit2) idb += T.log2_bound;
+          if (!hit2) {
+            uint32_t near = 0;
+            if (ids_ && Near(mp, b, &near) && near != dp &&
+                !(has && near == cur)) {
+              const bool hit3 = near == t;
+              idb += md_.near_hit[role].Cost(hit3);
+              if (!hit3) idb += T.log2_bound;
+            } else {
+              idb += T.log2_bound;
+            }
+          }
         }
         overlay_[b] = t;
         delta = t - b;
+        if (role == 1) def_delta = t - b;
       }
       const uint32_t len = static_cast<uint32_t>(j + 1);
       if (len >= min_len) {
@@ -1698,13 +1745,23 @@ class Planner {
         const uint32_t b = bw[wi], t = tw[wi];
         const auto it = mp.find(b);
         const bool has = it != mp.end();
-        const bool map_hit = has && it->second == t;
+        const uint32_t cur = has ? it->second : 0;
+        const bool map_hit = has && cur == t;
         if (has) md_.map_hit[role].Code(map_hit);
         if (!map_hit) {
-          md_.delta_hit[role][has ? 1 : 0].Code(b + deltas_[m] == t);
+          const uint32_t dp =
+              b + (ids_ && role == 1 ? def_deltas_[m] : deltas_[m]);
+          md_.delta_hit[role][has ? 1 : 0].Code(dp == t);
+          uint32_t near = 0;
+          overlay_.clear();
+          if (ids_ && dp != t && Near(mp, b, &near) && near != dp &&
+              !(has && near == cur)) {
+            md_.near_hit[role].Code(near == t);
+          }
         }
         mp[b] = t;
         deltas_[m] = t - b;
+        if (ids_ && role == 1) def_deltas_[m] = t - b;
       }
     }
   }
@@ -1724,6 +1781,8 @@ class Planner {
   std::vector<std::unordered_map<uint32_t, uint32_t>> maps_;
   std::vector<uint32_t> deltas_;
   std::unordered_map<uint32_t, uint32_t> overlay_;
+  uint8_t ids_ = 0;
+  std::vector<uint32_t> def_deltas_;
 };
 
 }  // namespace pack_codec
