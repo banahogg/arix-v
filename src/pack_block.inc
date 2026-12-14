@@ -1734,6 +1734,9 @@ class Planner {
               uint32_t len) {
     const PlanMod& B = mods_[m];
     auto& mp = maps_[m];
+    // Near() reads the overlay, which Evaluate left behind; Commit adds
+    // nothing to it, so one clear (research cost model only) suffices.
+    if (ids_) overlay_.clear();
     for (uint32_t j = 0; j < len; ++j) {
       const Frame& f = B.frames[p + j];
       const uint32_t* bw = B.Inst(p + j);
@@ -1753,7 +1756,6 @@ class Planner {
               b + (ids_ && role == 1 ? def_deltas_[m] : deltas_[m]);
           md_.delta_hit[role][has ? 1 : 0].Code(dp == t);
           uint32_t near = 0;
-          overlay_.clear();
           if (ids_ && dp != t && Near(mp, b, &near) && near != dp &&
               !(has && near == cur)) {
             md_.near_hit[role].Code(near == t);

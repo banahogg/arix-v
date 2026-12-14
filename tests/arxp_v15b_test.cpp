@@ -288,6 +288,149 @@ bool TestV15cHostile(const std::vector<Bytes>& mods) {
   return true;
 }
 
+// Synthetic modules whose OpString literals push the transferred string
+// history and the recent-string pool past kStrCap again and again: `count`
+// modules of about 40 KB of 1-4 KB strings each, with repeats (pool hits)
+// and shared words (match-model hits).
+std::vector<Bytes> StringStress(uint32_t count) {
+  static const char* kWords[] = {"shadow", "light", "sample", "texture",
+                                 "matrix", "vertex", "frag",   "uniform",
+                                 "buffer", "normal", "albedo", "cascade"};
+  uint32_t rng = 12345;
+  auto next = [&rng] {
+    rng = rng * 1664525u + 1013904223u;
+    return rng >> 8;
+  };
+  std::vector<std::string> made;
+  std::vector<Bytes> mods;
+  for (uint32_t k = 0; k < count; ++k) {
+    std::vector<uint32_t> w = {0x07230203u, 0x00010000u, 0, 0, 0,
+                               (2u << 16) | 17u, 1u,          // Capability
+                               (3u << 16) | 14u, 0u, 1u};     // MemoryModel
+    uint32_t id = 1;
+    size_t bytes = 0;
+    while (bytes < 40000) {
+      std::string str;
+      if (!made.empty() && next() % 4 == 0) {
+        str = made[made.size() - 1 - next() % std::min<size_t>(made.size(), 80)];
+      } else {
+        const size_t len = 1000 + next() % 3000;
+        while (str.size() < len) {
+          str += kWords[next() % 12];
+          str += std::to_string(next() % (k + 3));
+          str += '_';
+        }
+        made.push_back(str);
+      }
+      std::vector<uint32_t> sw((str.size() + 4) / 4, 0);
+      std::memcpy(sw.data(), str.data(), str.size());
+      w.push_back(static_cast<uint32_t>((2 + sw.size()) << 16) | 7u);  // OpString
+      w.push_back(id++);
+      w.insert(w.end(), sw.begin(), sw.end());
+      bytes += str.size();
+    }
+    w[3] = id;
+    Bytes m(w.size() * 4);
+    std::memcpy(m.data(), w.data(), m.size());
+    mods.push_back(std::move(m));
+  }
+  return mods;
+}
+
+// The kCodecStrCap string-history cap: below the cap it codes exactly as the
+// uncapped family; on the stress set it trims repeatedly, keeps the carried
+// history and pool within kStrCap, copies less, and round-trips (serial and
+// threaded) at every parallelism, with and without stage-1 snapshots.
+bool TestStrCap(const std::vector<Bytes>& golden) {
+  pk::V1Tuning tu = S2Knobs(1);
+  tu.plan.ids = 1;
+  tu.plan.lit_pm = 900;
+  {
+    const auto views = Views(golden);
+    for (uint32_t par : {1u, 4u}) {
+      q::QConfig qc{255, 255, 0, q::kSelFirst, 184};
+      Bytes a, b;
+      CHECK(q::EncodeQ(views.data(), views.size(), par, tu, qc, &a));
+      q::ResetStrStats();
+      qc.str_cap = 1;
+      CHECK(q::EncodeQ(views.data(), views.size(), par, tu, qc, &b));
+      CHECK(q::GetStrStats().trims == 0 && q::GetStrStats().pool_drops == 0);
+      CHECK(b[6] == (a[6] | q::kCodecStrCap));
+      // Same payloads: only byte 6 and the 8-byte header checksum differ.
+      CHECK(a.size() == b.size());
+      size_t first = 0, last = 0, n = 0;
+      for (size_t i = 7; i < a.size(); ++i) {
+        if (a[i] != b[i]) {
+          if (!n++) first = i;
+          last = i;
+        }
+      }
+      CHECK(n == 0 || last - first < 8);
+      std::vector<Bytes> out;
+      CHECK(q::DecodeQ(b.data(), b.size(), &out, Threads()) && out == golden);
+    }
+  }
+  const std::vector<Bytes> mods = StringStress(12);
+  const auto views = Views(mods);
+  for (uint32_t par : {1u, 2u, 4u}) {
+    for (uint8_t sf : {0, 255}) {
+      for (uint8_t mode : {0, 184}) {
+        q::QConfig qc{255, sf, 0, q::kSelFirst, mode};
+        Bytes ref, a, again;
+        q::ResetStrStats();
+        CHECK(q::EncodeQ(views.data(), views.size(), par, tu, qc, &ref));
+        const q::StrStats su = q::GetStrStats();
+        qc.str_cap = 1;
+        q::ResetStrStats();
+        CHECK(q::EncodeQ(views.data(), views.size(), par, tu, qc, &a));
+        const q::StrStats sc = q::GetStrStats();
+        CHECK(q::EncodeQ(views.data(), views.size(), par, tu, qc, &again));
+        CHECK(a == again);
+        CHECK(a[6] & q::kCodecStrCap);
+        if (par == 1) {
+          // One block of 12 members: the uncapped history passes 400 KB.
+          CHECK(su.max_hist > 4 * q::kStrCap && su.trims == 0);
+          CHECK(sc.trims >= 5 && sc.pool_drops > 0);
+          CHECK(sc.hist_copied + sc.pool_copied <
+                (su.hist_copied + su.pool_copied) / 4);
+          CHECK(a != ref);
+        }
+        CHECK(sc.max_hist <= q::kStrCap && sc.max_pool <= q::kStrCap);
+        std::vector<Bytes> out, serial;
+        q::ResetStrStats();
+        if (!q::DecodeQ(a.data(), a.size(), &out, Threads()) || out != mods) {
+          std::fprintf(stderr, "stress P=%u sf=%u id=%u: round trip\n", par,
+                       sf, mode);
+          return false;
+        }
+        CHECK(q::GetStrStats().max_hist <= q::kStrCap);
+        CHECK(q::DecodeQ(a.data(), a.size(), &serial) && serial == mods);
+        CHECK(q::DecodeQ(ref.data(), ref.size(), &serial) && serial == mods);
+        // A reader without the flag must not accept it: clearing it fails
+        // (checksum), and an unknown neighbouring bit is rejected.
+        Bytes bad = a;
+        bad[6] &= static_cast<uint8_t>(~q::kCodecStrCap);
+        CHECK(!q::DecodeQ(bad.data(), bad.size(), &out));
+        bad = a;
+        bad[6] |= 2;
+        CHECK(!q::DecodeQ(bad.data(), bad.size(), &out));
+        // Truncations fail; flipped bits never crash.
+        for (size_t len = 0; len < a.size(); len += 1 + a.size() / 97) {
+          CHECK(!q::DecodeQ(a.data(), len, &out));
+        }
+        for (size_t i = 0; i < a.size(); i += 1 + a.size() / 61) {
+          Bytes c = a;
+          c[i] ^= 0x10;
+          if (q::DecodeQ(c.data(), c.size(), &out)) {
+            CHECK(out.size() == mods.size());
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -333,6 +476,7 @@ int main(int argc, char** argv) {
   if (!TestHostile(all)) ++failures;
   if (!TestV15c(all, "all", true)) ++failures;
   if (!TestV15cHostile(all)) ++failures;
+  if (!TestStrCap(all)) ++failures;
   std::printf("arxp_v15b_test: %d failure(s), %zu modules\n", failures,
               all.size());
   return failures ? 1 : 0;

@@ -12,7 +12,8 @@
 //   byte  4    1
 //   byte  5    pack_flags (as v1)
 //   byte  6    bit 0 WARM (always set), bit 2 stage-2 snapshot selectors,
-//              bits 4-5 age policy (0 carry, 1 reset, 2 mid)
+//              bit 3 capped string history (kCodecStrCap, V1.5c), bits 4-5
+//              age policy (0 carry, 1 reset, 2 mid)
 //   byte  7    within-block transfer families (warm_root::kFam* mask)
 //   byte  8    stage-1 snapshot families (0: no stage-1 -> stage-2 transfer)
 //   then the v1 counts, tables, block lengths and checksum (FNV-1a 64 over
@@ -41,6 +42,15 @@ inline constexpr uint8_t kMagic[4] = {'A', 'R', 'X', 'Q'};
 // header byte after byte 8: the ID mode (nonzero). A distinct magic, so
 // neither production nor an ARXQ reader accepts it.
 inline constexpr uint8_t kMagicC[4] = {'A', 'R', 'X', 'C'};
+
+// Codec-byte flag (byte 6, bit 3; docs/development/arxp-v15c.md): the
+// string-history family (warm_root::kFamStringHist) carries at most kStrCap
+// bytes of match history and kStrCap bytes of recent strings into a member
+// or snapshot. Changes the stream once a cap is reached, so readers that
+// predate it (any ARXQ/ARXC decoder before V1.5c's final experiments)
+// reject the flag.
+inline constexpr uint8_t kCodecStrCap = 8;
+inline constexpr size_t kStrCap = 64 * 1024;
 
 // Selector policy of the encoder (not on the wire).
 enum : uint8_t {
@@ -81,7 +91,19 @@ struct QConfig {
   // nonzero mode writes the ARXC container (see below).
   uint8_t id_mode = 0;
   IdStats* id_stats = nullptr;  // optional encoder accounting
+  uint8_t str_cap = 0;  // 1: kCodecStrCap semantics
 };
+
+// Process-wide string-history transfer counters (encoder and decoder):
+// transfers of the family, bytes deep-copied (history, pool), history bytes
+// moved by trimming, transfers that trimmed history, pool strings dropped,
+// and the largest history / pool carried into a member or snapshot.
+struct StrStats {
+  uint64_t transfers = 0, hist_copied = 0, hist_moved = 0, pool_copied = 0,
+           trims = 0, pool_drops = 0, max_hist = 0, max_pool = 0;
+};
+StrStats GetStrStats();
+void ResetStrStats();
 
 struct QStats {
   uint32_t stage2_coded = 0;
@@ -89,6 +111,9 @@ struct QStats {
   uint32_t snapshots = 0;    // stage-1 blocks publishing one
   uint64_t block_encodes = 0;  // block encodes attempted (all candidates)
   uint32_t s1_blocks = 0, s2_blocks = 0, stored_blocks = 0;
+  // Wall time inside the block coder (every candidate encode) and its
+  // stage-1 decodes; the rest of EncodeQ is layout, cost passes and plans.
+  double code_ms = 0, s1_decode_ms = 0;
 };
 
 // The ARXQ pack for `tuning`'s v1 layout and plans at parallelism `par`.

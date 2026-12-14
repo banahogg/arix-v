@@ -143,6 +143,9 @@ bool ParseKnob(const std::string& kv, Variant* v) {
   } else if (key == "id") {
     v->arxq = true;
     v->qc.id_mode = static_cast<uint8_t>(val);
+  } else if (key == "cap") {
+    v->arxq = true;
+    v->qc.str_cap = static_cast<uint8_t>(val);
   } else if (key == "sel") {
     v->arxq = true;
     v->qc.select = static_cast<uint8_t>(val);
@@ -171,17 +174,22 @@ struct Result {
   Bytes pack;
   q::QStats qs;
   q::IdStats ids;
+  q::StrStats enc_str, dec_str;  // string-history transfers
 };
 
+// `stats`: collect ID accounting (only with --idstats; it costs encode time).
 bool Encode(const std::vector<pk::ModuleView>& views, uint32_t par,
-            const Variant& v, Result* r) {
+            const Variant& v, Result* r, bool stats) {
   r->qs = q::QStats{};
   r->ids = q::IdStats{};
   if (v.arxq) {
     q::QConfig qc = v.qc;
-    qc.id_stats = &r->ids;
-    return q::EncodeQ(views.data(), views.size(), par, v.tuning, qc,
-                      &r->pack, &r->qs);
+    qc.id_stats = stats ? &r->ids : nullptr;
+    q::ResetStrStats();
+    const bool ok = q::EncodeQ(views.data(), views.size(), par, v.tuning, qc,
+                               &r->pack, &r->qs);
+    r->enc_str = q::GetStrStats();
+    return ok;
   }
   pk::EncodeParams p;
   p.parallelism = par;
@@ -214,7 +222,8 @@ bool DecodeProd(const Bytes& pack, std::vector<Bytes>* out) {
 }
 
 bool Verify(const Bytes& pack, const std::vector<Bytes>& mods,
-            size_t* snapshot_bytes) {
+            size_t* snapshot_bytes, q::StrStats* dec_str) {
+  q::ResetStrStats();
   std::vector<Bytes> out(mods.size());
   for (size_t k = 0; k < mods.size(); ++k) out[k].assign(mods[k].size(), 0xa5);
   *snapshot_bytes = 0;
@@ -226,6 +235,7 @@ bool Verify(const Bytes& pack, const std::vector<Bytes>& mods,
                        },
                        snapshot_bytes)
           : DecodeProd(pack, &out);
+  *dec_str = q::GetStrStats();
   return ok && out == mods;
 }
 
@@ -298,8 +308,39 @@ void WriteIdStats(const std::string& path, const std::string& label,
   std::fclose(f);
 }
 
+// One line of encode and string-history accounting (key=value pairs).
+void WriteStats(const std::string& path, const std::string& label,
+                uint32_t par, const std::string& name, const Result& r,
+                double ms, size_t snap) {
+  FILE* f = std::fopen(path.c_str(), "a");
+  if (!f) return;
+  std::fprintf(f, "%s,%u,%s,bytes=%zu,enc_ms=%.2f,code_ms=%.2f,"
+               "s1dec_ms=%.2f,block_encodes=%llu,snap=%zu",
+               label.c_str(), par, name.c_str(), r.pack.size(), ms,
+               r.qs.code_ms, r.qs.s1_decode_ms,
+               static_cast<unsigned long long>(r.qs.block_encodes), snap);
+  const q::StrStats* ss[] = {&r.enc_str, &r.dec_str};
+  const char* who[] = {"enc", "dec"};
+  for (int i = 0; i < 2; ++i) {
+    const q::StrStats& s = *ss[i];
+    std::fprintf(f, ",%s_transfers=%llu,%s_hist_copied=%llu,"
+                 "%s_hist_moved=%llu,%s_pool_copied=%llu,%s_trims=%llu,"
+                 "%s_pool_drops=%llu,%s_max_hist=%llu,%s_max_pool=%llu",
+                 who[i], (unsigned long long)s.transfers, who[i],
+                 (unsigned long long)s.hist_copied, who[i],
+                 (unsigned long long)s.hist_moved, who[i],
+                 (unsigned long long)s.pool_copied, who[i],
+                 (unsigned long long)s.trims, who[i],
+                 (unsigned long long)s.pool_drops, who[i],
+                 (unsigned long long)s.max_hist, who[i],
+                 (unsigned long long)s.max_pool);
+  }
+  std::fprintf(f, "\n");
+  std::fclose(f);
+}
+
 int Run(int argc, char** argv) {
-  std::string out_dir, label = "pack", best_name, idstats_path;
+  std::string out_dir, label = "pack", best_name, idstats_path, stats_path;
   bool det = false;
   std::vector<Variant> variants;
   int i = 2;
@@ -311,6 +352,8 @@ int Run(int argc, char** argv) {
       label = argv[++i];
     } else if (a == "--best" && i + 1 < argc) {
       best_name = argv[++i];
+    } else if (a == "--stats" && i + 1 < argc) {
+      stats_path = argv[++i];
     } else if (a == "--idstats" && i + 1 < argc) {
       idstats_path = argv[++i];
     } else if (a == "--det") {
@@ -364,7 +407,7 @@ int Run(int argc, char** argv) {
   for (size_t vi = 0; vi < variants.size(); ++vi) {
     const Variant& v = variants[vi];
     const auto t0 = Clock::now();
-    if (!Encode(views, par, v, &res[vi])) {
+    if (!Encode(views, par, v, &res[vi], !idstats_path.empty())) {
       std::fprintf(stderr, "%s %s: encode failed\n", label.c_str(),
                    v.name.c_str());
       return 1;
@@ -372,14 +415,17 @@ int Run(int argc, char** argv) {
     const double ms =
         std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     total_ms += ms;
-    if (!Verify(res[vi].pack, mods, &snaps[vi])) {
+    if (!Verify(res[vi].pack, mods, &snaps[vi], &res[vi].dec_str)) {
       std::fprintf(stderr, "%s %s: decode mismatch\n", label.c_str(),
                    v.name.c_str());
       return 1;
     }
     if (det) {
       Result again;
-      if (!Encode(views, par, v, &again) || again.pack != res[vi].pack) {
+      // The repeat flips accounting, so --det also checks that it does not
+      // change the bytes.
+      if (!Encode(views, par, v, &again, idstats_path.empty()) ||
+          again.pack != res[vi].pack) {
         std::fprintf(stderr, "%s %s: not deterministic\n", label.c_str(),
                      v.name.c_str());
         return 1;
@@ -395,6 +441,9 @@ int Run(int argc, char** argv) {
     PrintRow(label, par, v.name, res[vi], ms, snaps[vi]);
     if (!idstats_path.empty() && v.arxq) WriteIdStats(idstats_path, label,
                                                       par, v.name, res[vi]);
+    if (!stats_path.empty() && v.arxq) {
+      WriteStats(stats_path, label, par, v.name, res[vi], ms, snaps[vi]);
+    }
     if (res[vi].pack.size() < res[best].pack.size()) best = vi;
   }
   if (!best_name.empty()) {
