@@ -106,7 +106,7 @@ Size estimates are guesses until measured.
     symbol stream is tiny.
 14. Value-enum contexts conditioned on the target ID's kind / the opcode.
 15. Is a cheaper opcode context nearly as good as order-1? (The
-    `size/tradeoff-no-order1-opcode` branch puts order-1 at 1.07%.)
+    `archive/size/tradeoff-no-order1-opcode` tag puts order-1 at 1.07%.)
 
 Suggested order: 1 + 2 (one type-tracking change serves both, ~40% of the
 output), then 5, then 4 and 7; measure 6 along the way.

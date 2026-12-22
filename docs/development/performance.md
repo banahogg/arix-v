@@ -12,7 +12,7 @@ at total ratios 0.3715 / 0.3367 / 0.2756 / 0.1950.
 
 **Design as it stands:**
 - Purely adaptive model, no corpus-trained tables (E10 / the
-  `static-opcode-tables` branch is out of scope by policy).
+  `archive/static-opcode-tables` tag is out of scope by policy).
 - Entropy coding: a binary range coder for single-bit flags and mantissa
   runs, plus adaptive nibble-symbol rANS for every bit tree, in one
   two-ended payload (range bytes forward, rANS words backward, no length
@@ -48,9 +48,9 @@ at total ratios 0.3715 / 0.3367 / 0.2756 / 0.1950.
   mutated-blob differential against the previous CLI.
 
 **Open items:**
-- Tradeoff branches: `size/tradeoff-no-order1-opcode` (corpus +1.07%,
+- Tradeoffs not merged, kept as tags: `archive/size/tradeoff-no-order1-opcode` (corpus +1.07%,
   instructions −4.0%, ~18 KB less touched) and
-  `size/tradeoff-eight-operand-slots` (+8 bytes, ~3 KB less touched).
+  `archive/size/tradeoff-eight-operand-slots` (+8 bytes, ~3 KB less touched).
 - Remaining structural costs (recency lists, operand cursor, tracker) are
   targeted-fix territory (E11); a rewritten decode loop was judged not worth
   it given how diffuse the glue code is.
@@ -348,7 +348,7 @@ Next no-format experiments, in order:
    stop-the-world scan under the container's ptrace restrictions — not decoder
    code. Runs that exit cleanly report zero ASan/UBSan errors, so the change
    itself is memory-clean.
-3. **[Implemented on branch `static-opcode-tables`, 2026-07-11 — adoption
+3. **[Implemented on tag `archive/static-opcode-tables`, 2026-07-11 — adoption
    pending] Entropy format, not more micro-tuning.** The coding path is
    about two thirds of reusable cycles and remains serial because every
    adaptive bit updates its next probability. A fast optional mode with
@@ -385,7 +385,7 @@ Next no-format experiments, in order:
 ## Tier B — small format/ratio tradeoffs (path to 100+ MiB/s)
 
 7. **[Measured dead end — see item 3 of the no-format experiments and
-   branch `static-opcode-tables` (2026-07-11).] Semi-adaptive
+   tag `archive/static-opcode-tables` (2026-07-11).] Semi-adaptive
    probabilities: let the encoder do the adapting.** The design was: the
    encoder runs the adaptive model as today but *snapshots* converged
    probabilities for hot contexts into the container; the decoder loads
@@ -653,7 +653,7 @@ produce identical bytes and checksums.
   serial chain without the stream interleaving that already failed (item 9).
 - [ ] **E9. Cheaper bit-enum coding.** Item 10 above: code "mask is zero /
   same as last" before the per-bit loop, if E0 shows it is large.
-- [ ] **E10. Adopt `static-opcode-tables`.** *Dropped from this
+- [ ] **E10. Adopt `archive/static-opcode-tables`.** *Dropped from this
   investigation (2026-11-17): the project is keeping its no-corpus-trained-
   tables rule, and after E-A2 the opcode costs 3 symbols rather than 10
   binary decisions, so the speed case is mostly gone.* Already measured at −5% size and
@@ -779,7 +779,7 @@ produce identical bytes and checksums.
     the end), versus all-rANS (E-A0 says binary rANS is 5-10% slower);
     (2) an equivalent of `TrainBitTree` shadow training for opcode CDFs;
     (3) overlap with E10 — the opcode tree is a third of all tree
-    decisions and `static-opcode-tables` replaces it; (4) the uint
+    decisions and `archive/static-opcode-tables` replaces it; (4) the uint
     mantissa runs (~2M decisions) could become nibble symbols too.
   Original plan text: The LZNA
   approach: adaptive 16-symbol (nibble) frequency tables with a SIMD update.
@@ -1320,10 +1320,10 @@ asan`, a 3000-iteration fuzz, valgrind memcheck with full leak checking
 cross-check; each byte-identical commit also passed the 720-case
 mutated-blob differential against the pre-work CLI.
 
-**Branched (plausibly acceptable tradeoffs):**
-- `size/tradeoff-no-order1-opcode`: drop order-1 opcode contexts —
+**Kept as tags (plausibly acceptable tradeoffs):**
+- `archive/size/tradeoff-no-order1-opcode`: drop order-1 opcode contexts —
   corpus +1.07%, ~18 KB less touched, instructions −4.0%.
-- `size/tradeoff-eight-operand-slots`: 8 operand-cache slots instead of 16
+- `archive/size/tradeoff-eight-operand-slots`: 8 operand-cache slots instead of 16
   — corpus +8 bytes, ~3 KB less touched, instructions −0.04%.
 
 **Measurement notes:** fault counts at this level are sensitive to heap
@@ -1363,7 +1363,7 @@ bit-decode chain is dominant, items 7+8 (encoder-computed static tables +
 multi-symbol decode) are the highest-leverage format change short of the
 Tier C redesign. *(2026-07-11: measured — items 7+8 as stated are dead
 ends; the surviving form, corpus-trained static opcode tables at −5.0% size
-and +13-16% decode, is parked on branch `static-opcode-tables` pending a
+and +13-16% decode, is parked on tag `archive/static-opcode-tables` pending a
 design decision.)* Prototype item 11 if "within ~2x of zstd's decode speed"
 becomes the actual requirement — no amount of tuning gets a serial adaptive
 binary coder there.

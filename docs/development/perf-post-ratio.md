@@ -288,10 +288,10 @@ wire format or ratio and should be tested on its own branch/experiment.
     5× inside Zen 3's 512 KB L2 cache, `IdMap` L1d misses are hidden by OoO
     execution; the baseline SoA (`4B keys_` = 16 keys/line, only ~2.3 KB zeroed,
     uninitialized `32B values_`) is already wall-clock optimal. Reverted cleanly.
-- [ ] **T4. Existing tradeoff branches (from prior work, re-evaluate on `59f55f3` if needed):**
-  - `size/tradeoff-no-order1-opcode` (was corpus +1.07%, Ir −4.0%, ~18 KB less touched)
-  - `size/tradeoff-eight-operand-slots` (was corpus +8 B, ~3 KB less touched)
-  - `ratio/tradeoff-id-list-31` (existing branch; check speed/ratio tradeoff)
+- [ ] **T4. Existing tradeoffs, kept as tags (from prior work, re-evaluate on `59f55f3` if needed):**
+  - `archive/size/tradeoff-no-order1-opcode` (was corpus +1.07%, Ir −4.0%, ~18 KB less touched)
+  - `archive/size/tradeoff-eight-operand-slots` (was corpus +8 B, ~3 KB less touched)
+  - `archive/ratio/tradeoff-id-list-31` (check speed/ratio tradeoff)
 
 ---
 
