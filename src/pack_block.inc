@@ -243,200 +243,108 @@ inline std::unique_ptr<ModelState> NextModel(
 // ARXP v2 transfer (format-arxp.md §3.3): on top of the v1 families, the
 // header, ID-probability, literal and string-probability models, and the
 // string history (match history and recent-string pool) capped at
-// kStringCarryCap bytes each. Values and ages carry; module-local state
-// (tracker, IDs, types, operand caches, last-ID/literal caches, integer
-// constant caches) stays fresh.
+// kStringCarryCap bytes each. Values and ages carry unchanged, and the
+// previous member's model is dead once the next one starts, so the block
+// keeps one model and clears only its module-local state.
 // ---------------------------------------------------------------------------
 constexpr size_t kStringCarryCap = 64 * 1024;
 
-template <class V>
-void WalkByteModel(V& v, ByteModel& d, const ByteModel& s) {
-  for (size_t i = 0; i < s.tree.size(); ++i) {
-    if (v.Ctx(d.arena, d.tree[i], s.tree[i])) {
-      WalkLazyLeafTree8(v, d.arena, *d.tree[i], *s.tree[i]);
-    }
-  }
-}
-
-template <class V>
-void WalkHeader(V& v, ModelState& d, const ModelState& s) {
-  v.P(d.swapped_flag, s.swapped_flag);
-  v.P(d.version_canonical, s.version_canonical);
-  WalkCdfs(v, d.version_major.tables, s.version_major.tables);
-  WalkCdfs(v, d.version_minor.tables, s.version_minor.tables);
-  WalkByteModel(v, d.generator_bytes, s.generator_bytes);
-  v.P(d.generator_registered, s.generator_registered);
-  WalkLazyLeafTree8(v, d.arena, d.generator_id, s.generator_id);
-  WalkUintSlot(v, d.arena, d.generator_id_escape, s.generator_id_escape);
-  v.P(d.schema_zero, s.schema_zero);
-  v.P(d.bound_matches, s.bound_matches);
-  v.P(d.var_sc_matches, s.var_sc_matches);
-}
-
-template <class V>
-void WalkIdProbs(V& v, ModelState& d, const ModelState& s) {
-  WalkProbs(v, d.result_next, s.result_next);
-  v.P(d.result_in_run, s.result_in_run);
-  WalkCdfs(v, d.result_run_rank.tables, s.result_run_rank.tables);
-  v.P(d.result_in_fwd, s.result_in_fwd);
-  WalkCdfs(v, d.result_fwd_rank.tables, s.result_fwd_rank.tables);
-  for (size_t i = 0; i < s.result_delta.size(); ++i) {
-    WalkUint(v, d.arena, d.result_delta[i], s.result_delta[i]);
-  }
-  for (size_t i = 0; i < s.type_in_list.size(); ++i) {
-    v.P(d.type_in_list[i], s.type_in_list[i]);
-    WalkCdfs(v, d.type_rank[i].tables, s.type_rank[i].tables);
-    WalkUintSlot(v, d.arena, d.type_escape[i], s.type_escape[i]);
-  }
-  for (size_t c = 0; c < s.id_escape.size(); ++c) {
-    for (size_t sl = 0; sl < s.id_escape[c].size(); ++sl) {
-      WalkUintSlot(v, d.arena, d.id_escape[c][sl], s.id_escape[c][sl]);
-    }
-  }
-  // Per-(instruction, slot) ID probability models and the result-type
-  // choice. The last-ID, last-list and last-literal caches are module-local
-  // and never carried.
-  for (size_t i = 0; i < s.inst_contexts.size(); ++i) {
-    if (!s.inst_contexts[i]) continue;
-    const InstGroup& sg = s.inst_contexts[i]->group;
-    bool has_slot = false;
-    for (size_t sl = 0; sl < 16; ++sl) {
-      if (sg.id_slot[sl] != 0) {
-        has_slot = true;
-        break;
-      }
-    }
-    // A used result-type choice has a nonzero root age (lane 0).
-    const bool has_rtc = sg.result_type_choice.tables[0].d[0] != 0;
-    if (!has_slot && !has_rtc) continue;
-    if (!d.inst_contexts[i]) d.inst_contexts[i].Make(d.arena);
-    InstGroup& dg = d.inst_contexts[i]->group;
-    if (has_rtc) {
-      WalkCdfs(v, dg.result_type_choice.tables, sg.result_type_choice.tables);
-    }
-    if (has_slot) {
-      for (size_t sl = 0; sl < 16; ++sl) {
-        const uint16_t sh = sg.id_slot[sl];
-        if (sh == 0) continue;
-        const IdSlotModel& sm = s.id_slots[sh - 1u];
-        IdSlotModel& dm = d.IdSlot(dg.id_slot[sl]);
-        v.P(dm.in_typed, sm.in_typed);
-        v.P(dm.in_list, sm.in_list);
-        WalkCdfs(v, dm.typed_rank.tables, sm.typed_rank.tables);
-        WalkCdfs(v, dm.rank.tables, sm.rank.tables);
-      }
-    }
-  }
-}
-
-template <class V>
-void WalkLiterals(V& v, ModelState& d, const ModelState& s) {
-  for (size_t i = 0; i < s.integer_values.size(); ++i) {
-    WalkUintSlot(v, d.arena, d.integer_values[i], s.integer_values[i]);
-  }
-  if (v.Ctx(d.arena, d.enum_literals, s.enum_literals)) {
-    // Only the stride-match probabilities; the entry cache stays empty.
-    for (size_t i = 0; i < 9; ++i) {
-      v.P(d.enum_literals->stride_match[i], s.enum_literals->stride_match[i]);
-    }
-  }
-  WalkUintSlot(v, d.arena, d.context_number, s.context_number);
-  WalkUintSlot(v, d.arena, d.context_int, s.context_int);
-  // int_const_cache is keyed by module-local type IDs: never carried.
-  v.P(d.float_zero, s.float_zero);
-  v.P(d.float_sign, s.float_sign);
-  v.P(d.float_mant_zero, s.float_mant_zero);
-  WalkUintSlot(v, d.arena, d.float_exp, s.float_exp);
-  WalkUintSlot(v, d.arena, d.float_mant, s.float_mant);
-  v.P(d.context_high_signext, s.context_high_signext);
-  WalkUintSlot(v, d.arena, d.spec_constant_op, s.spec_constant_op);
-  for (size_t i = 0; i < s.ext_inst_nums.size(); ++i) {
-    if (v.Ctx(d.arena, d.ext_inst_nums[i], s.ext_inst_nums[i])) {
-      ExtInstNumberModel& dm = *d.ext_inst_nums[i];
-      const ExtInstNumberModel& sm = *s.ext_inst_nums[i];
-      v.P(dm.known, sm.known);
-      WalkLazyLeafTree8(v, d.arena, dm.index, sm.index);
-      WalkUint(v, d.arena, dm.escape, sm.escape);
-    }
-  }
-  WalkUintSlot(v, d.arena, d.ext_inst_unknown, s.ext_inst_unknown);
-}
-
-template <class V>
-void WalkStrings(V& v, ModelState& d, const ModelState& s) {
-  v.P(d.string_match, s.string_match);
-  WalkCdfs(v, d.string_rank.tables, s.string_rank.tables);
-  v.P(d.string_canonical, s.string_canonical);
-  StringModel& dm = *d.strings;
-  const StringModel& sm = *s.strings;
-  for (size_t i = 0; i < sm.dict_flag.size() && i < dm.dict_flag.size(); ++i) {
-    v.P(dm.dict_flag[i], sm.dict_flag[i]);
-  }
-  WalkCdfs(v, dm.dict_index.tables, sm.dict_index.tables);
-  WalkProbs(v, dm.match_flag, sm.match_flag);
-  WalkLazyLeafTree8(v, dm.bytes.arena, dm.order0, sm.order0);
-  WalkByteModel(v, dm.bytes, sm.bytes);
-}
-
-// Moves the capped string history out of `s` (dead afterwards) into `d`:
+// Caps the carried string history:
 //  - match history: the newest kStringCarryCap bytes. Match-table positions
 //    into the primer are kept, positions after the dropped bytes move down
 //    by the dropped count, and positions into them become 0 (none). Lookup
 //    verifies its context bytes, so a position is only a prediction.
 //  - recent-string pool: the most recent strings, in rank order, while their
-//    total size stays within kStringCarryCap; slot i holds rank i.
+//    total size stays within kStringCarryCap.
 // Trimming depends only on decoded data at a fixed point, so encoder and
-// decoder agree. Below both caps this carries the state unchanged.
-inline void MoveStringHistory(ModelState& d, ModelState& s) {
-  StringModel& dm = *d.strings;
-  StringModel& sm = *s.strings;
+// decoder agree. Below both caps the state is untouched (pool slot numbers
+// are never coded, only ranks).
+inline void TrimStringHistory(ModelState& m) {
+  StringModel& sm = *m.strings;
   const size_t n = sm.history.size();
-  const size_t drop = n > kStringCarryCap ? n - kStringCarryCap : 0;
-  dm.history = std::move(sm.history);
-  if (drop) {
-    dm.history.erase(dm.history.begin(),
-                     dm.history.begin() + static_cast<ptrdiff_t>(drop));
-  }
-  if (sm.match) {
-    dm.match.Make(dm.bytes.arena);
-    const uint64_t primer = GetStringPrimer().size();
-    for (size_t i = 0; i < sm.match->pos.size(); ++i) {
-      const uint32_t p = sm.match->pos[i];
-      dm.match->pos[i] = drop == 0 || p < primer ? p
-                         : p >= primer + drop    ? static_cast<uint32_t>(p - drop)
-                                                 : 0u;
+  if (n > kStringCarryCap) {
+    const size_t drop = n - kStringCarryCap;
+    sm.history.erase(sm.history.begin(),
+                     sm.history.begin() + static_cast<ptrdiff_t>(drop));
+    if (sm.match) {
+      const uint64_t primer = GetStringPrimer().size();
+      for (uint32_t& p : sm.match->pos) {
+        if (p >= primer) {
+          p = p >= primer + drop ? static_cast<uint32_t>(p - drop) : 0u;
+        }
+      }
     }
   }
-  d.recent_string_pool.clear();
   uint64_t bytes = 0;
-  uint8_t cnt = 0;
-  for (uint32_t i = 0; i < s.recent_string_count; ++i) {
-    std::string& str = s.recent_string_pool[s.recent_string_order[i]];
-    if (bytes + str.size() > kStringCarryCap) break;
-    bytes += str.size();
-    d.recent_string_pool.push_back(std::move(str));
-    d.recent_string_order[cnt] = cnt;
-    ++cnt;
+  uint8_t keep = 0;
+  while (keep < m.recent_string_count) {
+    bytes += m.recent_string_pool[m.recent_string_order[keep]].size();
+    if (bytes > kStringCarryCap) break;
+    ++keep;
   }
-  d.recent_string_count = cnt;
+  if (keep == m.recent_string_count) return;
+  std::vector<std::string> pool;
+  pool.reserve(keep);
+  for (uint8_t i = 0; i < keep; ++i) {
+    pool.push_back(std::move(m.recent_string_pool[m.recent_string_order[i]]));
+    m.recent_string_order[i] = i;
+  }
+  m.recent_string_pool = std::move(pool);
+  m.recent_string_count = keep;
 }
 
-// The model for the next structural member of an ARXP v2 block. `prev` is
-// dead afterwards: its string buffers are moved, not copied.
-inline std::unique_ptr<ModelState> NextModelV2(
-    const std::unique_ptr<ModelState>& prev) {
-  auto model = std::make_unique<ModelState>();
-  if (!prev) return model;
-  ModelState& d = *model;
-  ModelState& s = *prev;
-  CopyVisitor v{kCarryAges};
-  Walk(v, d, s, kFamilyAll);
-  WalkHeader(v, d, s);
-  WalkIdProbs(v, d, s);
-  WalkLiterals(v, d, s);
-  WalkStrings(v, d, s);
-  MoveStringHistory(d, s);
-  return model;
+// Turns the model of a finished structural member into the starting model of
+// the block's next one. Everything not listed here carries: a new ModelState
+// member is module-local (and must be cleared here) unless the format says
+// that it carries.
+inline void NextMemberV2(ModelState& m, size_t word_count) {
+  m.tracker.ResetFor(word_count);
+  m.last_id_operand_type = 0;
+  m.cur_op0_list = 0;
+  m.cur_prev_op_list = 0;
+  m.cur_prev_res_id = 0;
+  m.cur_prev_res_list = ModelState::kUnresolvedList;
+  m.prev_result_id = 0;
+  // Operand caches; the ID-slot handles, has_optional and the result-type
+  // choice carry.
+  for (const ArenaPtr<InstContext>& ctx : m.inst_contexts) {
+    if (!ctx) continue;
+    InstGroup& g = ctx->group;
+    std::memset(g.last_id, 0, sizeof(g.last_id));
+    std::memset(g.last_id_list, 0, sizeof(g.last_id_list));
+    std::memset(g.last_literal, 0, sizeof(g.last_literal));
+    std::memset(g.last_id_state, 0, sizeof(g.last_id_state));
+    std::memset(g.last_literal_valid, 0, sizeof(g.last_literal_valid));
+    g.last_word_count = 0;
+  }
+  // Only the stride-match probabilities of enum_literals carry.
+  if (m.enum_literals) {
+    std::memset(m.enum_literals->entries, 0, sizeof(m.enum_literals->entries));
+  }
+  // Keyed by module-local type IDs.
+  if (m.int_const_cache) *m.int_const_cache = IntConstCache{};
+  // Rare models the format does not carry. bound_value restarts in place
+  // (keeping its long rows' storage), so the arena does not grow per member.
+  if (m.bound_value) {
+    const ArenaPtr<UintLongRows> rows = m.bound_value->long_rows;
+    *m.bound_value = UintModel{};
+    if (rows) *rows = UintLongRows{};
+    m.bound_value->long_rows = rows;
+  }
+  m.operand_bytes.reset();
+  TrimStringHistory(m);
+}
+
+// Prepares *model for a block's next structural member of word_count words
+// (as declared; Tracker::Reserve bounds it).
+inline void StartMember(std::unique_ptr<ModelState>& model, bool v2, bool warm,
+                        size_t word_count) {
+  if (v2 && model) {
+    NextMemberV2(*model, word_count);
+    return;
+  }
+  model = NextModel(model, warm);
+  model->tracker.Reserve(word_count);
 }
 
 }  // namespace pack_transfer
@@ -1479,7 +1387,7 @@ arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
   for (uint32_t j = 0; j < ns; ++j) SharedBase(shared[j], &bases[j]);
   bool any_candidate = false;  // any copy source among members [0, g)
   for (uint32_t j = 0; j < ns; ++j) any_candidate |= bases[j].candidate;
-  std::unique_ptr<ModelState> prev;
+  std::unique_ptr<ModelState> model;  // the last structural member's
   out->resize(count);  // never reallocated: bases point into members
   std::vector<DecodedMember>& mods = *out;
   for (uint32_t k = 0; k < count; ++k) {
@@ -1507,9 +1415,8 @@ arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
       continue;
     }
     if (size < 20 || size % 4 != 0) return ARIXV_STATUS_BAD_CONTAINER;
-    auto model = v2 ? pack_transfer::NextModelV2(prev)
-                    : pack_transfer::NextModel(prev, warm);
-    model->tracker.Reserve(CappedDecodeReserve(payload_size, size) / 4);
+    pack_transfer::StartMember(model, v2, warm,
+                               CappedDecodeReserve(payload_size, size) / 4);
     m.structural = true;
     m.words.assign(size / 4, 0u);
     DecodeIO io(reinterpret_cast<uint8_t*>(m.words.data()), size);
@@ -1540,7 +1447,6 @@ arixv_status DecodeBlock(const uint8_t* payload, size_t payload_size,
       m.mask.clear();
     }
     any_candidate |= bases[g].candidate;
-    prev = std::move(model);
   }
   if (!bits.ConsumedExactly()) return ARIXV_STATUS_BAD_CONTAINER;
   return ARIXV_STATUS_OK;
@@ -1595,7 +1501,7 @@ bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
   bool any_candidate = false;  // any copy source among members [0, g)
   for (size_t j = 0; j < ns; ++j) any_candidate |= bases[j].candidate;
   std::vector<std::vector<uint32_t>> all_words(count);
-  std::unique_ptr<ModelState> prev;
+  std::unique_ptr<ModelState> model;  // the last structural member's
   auto bytes_of = [&](size_t g, const uint8_t** d, size_t* n) {
     if (g < ns) {
       *d = shared[g].bytes;
@@ -1630,9 +1536,7 @@ bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
       CodeBytePayload(bits, bm, m.data, m.size, [](uint8_t) {});
       continue;
     }
-    auto model = v2 ? pack_transfer::NextModelV2(prev)
-                    : pack_transfer::NextModel(prev, warm);
-    model->tracker.Reserve(m.size / 4);
+    pack_transfer::StartMember(model, v2, warm, m.size / 4);
     std::vector<uint32_t>& words = all_words[k];
     words.resize(m.size / 4);
     std::memcpy(words.data(), m.data, words.size() * 4);
@@ -1663,7 +1567,6 @@ bool EncodeBlock(const ModuleView* modules, size_t count, const Plan& plan,
              own_starts[k].empty() ? 0 : own_starts[k].size() - 1,
              own_masks[k].data(), &bases[g]);
     any_candidate |= bases[g].candidate;
-    prev = std::move(model);
   }
   bits.Flush();
   return true;

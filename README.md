@@ -357,6 +357,9 @@ cmake --preset asan && cmake --build --preset asan -j && ctest --preset asan
 cmake --preset tsan && cmake --build --preset tsan -j && ctest --preset tsan
 ```
 
+The `decoder-only`, `asan`, and `tsan` presets use `clang++`; add
+`-DCMAKE_CXX_COMPILER=g++` to the configure command to use GCC instead.
+
 To verify that the checked-in grammar tables match the pinned Khronos JSON
 grammars:
 

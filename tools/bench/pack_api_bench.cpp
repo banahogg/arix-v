@@ -42,9 +42,28 @@
 #include "arixv/arixv.h"
 
 // ---- counting allocator (per thread current / peak) -----------------------
+// Clang's static TSan runtime defines these operators itself, so replacing
+// them fails to link. TSan builds do not count; heap peaks read as 0.
+#if defined(__SANITIZE_THREAD__)
+#define ARIXV_BENCH_COUNT_HEAP 0
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define ARIXV_BENCH_COUNT_HEAP 0
+#endif
+#endif
+#ifndef ARIXV_BENCH_COUNT_HEAP
+#define ARIXV_BENCH_COUNT_HEAP 1
+#endif
+
 namespace {
 thread_local int64_t t_cur = 0;
 thread_local int64_t t_peak = 0;
+void ResetPeak() { t_peak = t_cur; }
+int64_t PeakSince(int64_t base) { return t_peak - base; }
+}  // namespace
+
+#if ARIXV_BENCH_COUNT_HEAP
+namespace {
 constexpr size_t kHdr = 16;
 void* TryCountedAlloc(size_t n) noexcept {
   void* p = std::malloc(n + kHdr);
@@ -73,8 +92,6 @@ void CountedFree(void* q) {
   t_cur -= static_cast<int64_t>(n);
   std::free(p);
 }
-void ResetPeak() { t_peak = t_cur; }
-int64_t PeakSince(int64_t base) { return t_peak - base; }
 }  // namespace
 void* operator new(size_t n) { return CountedAlloc(n); }
 void* operator new[](size_t n) { return CountedAlloc(n); }
@@ -94,6 +111,7 @@ void operator delete(void* p, const std::nothrow_t&) noexcept { CountedFree(p); 
 void operator delete[](void* p, const std::nothrow_t&) noexcept {
   CountedFree(p);
 }
+#endif  // ARIXV_BENCH_COUNT_HEAP
 
 namespace {
 

@@ -8,10 +8,11 @@
   "configurePresets": [
     {
       "name": "default",
-      "displayName": "Default (RelWithDebInfo)",
+      "displayName": "Default (RelWithDebInfo, Clang)",
       "binaryDir": "${sourceDir}/build/default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_COMPILER": "clang++"
       }
     },
     {
@@ -33,10 +34,11 @@
     },
     {
       "name": "asan",
-      "displayName": "ASan + UBSan",
+      "displayName": "ASan + UBSan (Clang)",
       "binaryDir": "${sourceDir}/build/asan",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_COMPILER": "clang++",
         "CMAKE_CXX_FLAGS": "-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
@@ -44,10 +46,11 @@
     },
     {
       "name": "tsan",
-      "displayName": "ThreadSanitizer",
+      "displayName": "ThreadSanitizer (Clang)",
       "binaryDir": "${sourceDir}/build/tsan",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_COMPILER": "clang++",
         "CMAKE_CXX_FLAGS": "-O2 -g -fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
@@ -55,10 +58,11 @@
     },
     {
       "name": "decoder-only",
-      "displayName": "Decoder-only (Release)",
+      "displayName": "Decoder-only (Release, Clang)",
       "binaryDir": "${sourceDir}/build/decoder-only",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
         "ARIXV_BUILD_ENCODER": "OFF",
         "ARIXV_BUILD_CLI": "OFF",
         "ARIXV_BUILD_TOOLS": "OFF",

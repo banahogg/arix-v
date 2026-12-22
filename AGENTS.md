@@ -2,6 +2,12 @@
 
 ## Build and test
 
+The test presets (`default`, `asan`, `tsan`, `decoder-only`, `fuzz-smoke`) build
+with `clang++`. `release` and `release-lto` use the system compiler, so
+benchmark numbers stay comparable. To use another compiler, add
+`-DCMAKE_CXX_COMPILER=g++` to the configure command. Add `--fresh` when changing
+the compiler of an existing build directory.
+
 - `cmake --preset default && cmake --build --preset default -j` builds the
   libraries (`arixv::decoder`, `arixv::encoder`), CLI, benchmarks, unit tests,
   and deterministic fuzzer.

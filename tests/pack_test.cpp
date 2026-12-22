@@ -1201,6 +1201,43 @@ void TestV2Strings() {
   }
 }
 
+// Modules whose per-member state must not leak into the next member of a v2
+// block, beyond what the other fixtures reach: last integer constants keyed
+// by a type ID the modules share, wide mispredicted ID bounds, and ID counts
+// that shrink and regrow (the block's model reuses its ID map).
+std::vector<Bytes> MemberResetModules() {
+  uint64_t x = 0x9E3779B97F4A7C15ull;
+  std::vector<Bytes> out;
+  for (const uint32_t constants : {40u, 6000u, 3u, 5u, 5000u, 2u, 60u}) {
+    std::vector<uint32_t> b;
+    b.insert(b.end(), {Op(17, 2), 1});        // OpCapability Shader
+    b.insert(b.end(), {Op(14, 3), 0, 1});     // OpMemoryModel
+    b.insert(b.end(), {Op(21, 4), 1, 32, 0});  // OpTypeInt %1 32 0
+    uint32_t id = 2;
+    for (uint32_t i = 0; i < constants; ++i) {
+      x ^= x << 13;
+      x ^= x >> 7;
+      x ^= x << 17;
+      b.insert(b.end(), {Op(43, 4), 1, id++,  // OpConstant
+                         static_cast<uint32_t>(x >> 32) >> (x % 28)});
+    }
+    out.push_back(Module(b, 0x00010300u, 0,
+                         id + 1000u + static_cast<uint32_t>(x >> 40) % 60000u));
+  }
+  return out;
+}
+
+void TestV2MemberReset() {
+  const std::vector<Bytes> mods = MemberResetModules();
+  std::vector<const Bytes*> ms;
+  for (const Bytes& m : mods) ms.push_back(&m);
+  const Bytes pack = MustEncode(ms, ParV2(1));
+  MustRoundTrip(ms, pack);
+  // State leaking on both sides round-trips, so pin the stream. The value
+  // comes from the encoder that built a fresh model for every member.
+  CHECK(pk::Fnv1a(pack.data(), pack.size()) == 0xcd85814cf469fb0eull);
+}
+
 // The planner's integer log2 is within 2/65536 bit of floor(log2(x)*2^16).
 void TestLog2Q16() {
   std::vector<uint64_t> xs = {1, 2, 3, 4, 5, 7, 8, 9, 1000, 4095, 4096, 65535,
@@ -1450,6 +1487,7 @@ int main(int argc, char** argv) {
   TestDecodeContract(fx, two_stage_v2);
   TestV2Container(fx, two_stage_v2);
   TestV2Strings();
+  TestV2MemberReset();
   TestLog2Q16();
   TestHostile(two_stage);
   TestHostile(two_stage_v2);

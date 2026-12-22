@@ -151,13 +151,29 @@ void Tracker::IdMap::Clear() {
   has_zero_ = false;
 }
 
-void Tracker::IdMap::Reserve(size_t expected_ids) {
+size_t Tracker::IdMap::SlotsFor(size_t expected_ids) {
   size_t slots = kIdMapMinSlots;
   while (slots < expected_ids && slots < kIdMapMaxReserveSlots) {
     slots *= 2;
   }
+  return slots;
+}
+
+void Tracker::IdMap::Reserve(size_t expected_ids) {
+  const size_t slots = SlotsFor(expected_ids);
   if (slots > capacity_) {
     Rehash(slots);
+  }
+}
+
+void Tracker::IdMap::DropMisfit(size_t expected_ids) {
+  const size_t slots = SlotsFor(expected_ids);
+  if (capacity_ < slots || capacity_ / 4 > slots) {
+    keys_.reset();
+    values_.reset();
+    capacity_ = 0;
+    mask_ = 0;
+    shift_ = 32;
   }
 }
 
@@ -1016,6 +1032,12 @@ void Tracker::Reserve(size_t word_count) {
   // 24-byte slots ~4x (corpus-measured: page faults per decode 1.55 -> 0.32
   // in 64-file batch processes; / 2 was neutral and / 8 rehashed too often).
   ids_.Reserve(std::min<size_t>(word_count, kMaxReserveWords) / 4);
+}
+
+void Tracker::ResetFor(size_t word_count) {
+  ids_.DropMisfit(std::min<size_t>(word_count, kMaxReserveWords) / 4);
+  Reset();
+  Reserve(word_count);
 }
 
 Tracker::IdInfo& Tracker::Ensure(uint32_t id, bool* is_new) {

@@ -406,6 +406,10 @@ class Tracker {
   // Heap bytes held by the ID map (diagnostics).
   size_t IdMapBytes() const { return ids_.Bytes(); }
   void Reset();
+  // Reset() then Reserve(word_count), reusing the existing storage. Buffers
+  // that are far larger than word_count calls for are released instead, so a
+  // small module never pays to clear a large predecessor's ID map.
+  void ResetFor(size_t word_count);
 
  private:
   // Open-addressed linear-probing table for sparse ID metadata. Uses
@@ -468,8 +472,13 @@ class Tracker {
     // (see kMaxReserveSlots in tracker.cpp); real modules past the cap just
     // pay a few doublings.
     void Reserve(size_t expected_ids);
+    // Frees the slot arrays of a map that is too small for `expected_ids` or
+    // more than four times larger than Reserve(expected_ids) would allocate.
+    // Must be followed by Clear() before the map is used again.
+    void DropMisfit(size_t expected_ids);
 
    private:
+    static size_t SlotsFor(size_t expected_ids);
     void Rehash(size_t slot_count);
     ARIXV_NOINLINE void MarkSeenSlow(uint32_t id);
 
