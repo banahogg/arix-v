@@ -280,6 +280,28 @@ By default `d` / `decompress` caps decoded output at 512 MiB (`--max-size 0`
 raises the cap to the platform maximum). Exit codes: `0` success, `1`
 runtime/codec/I/O error, `2` CLI usage error.
 
+### Preparing SPIR-V for Better Compression
+
+ARIX-V reproduces its input exactly, including result ID numbers. If your
+pipeline doesn't need the compiler's original numbering, compact the IDs with
+SPIRV-Tools before encoding:
+
+```bash
+spirv-opt --preserve-bindings --compact-ids shader.spv -o shader.compact.spv
+```
+
+This renumbers IDs without changing what the shader does. On the benchmark
+corpus, output was 16% smaller in total (median 4%) and decoded about 8%
+faster. Gains depend on the compiler: modules with sparse or scattered IDs
+shrink most, and modules that are already compact don't change. If `spirv-opt`
+rejects a module, encode the original.
+
+Don't use `spirv-opt --canonicalize-ids`. It spreads IDs over a larger range to
+help dictionary compressors, which made ARIX-V output 36% larger.
+
+Compact the IDs before computing any shader hashes or cache keys, because the
+SPIR-V bytes change.
+
 ## Decoder Binary Footprint
 
 `arixv::decoder` carries zero unused grammar name strings (diagnostic names
